@@ -31,7 +31,7 @@ import {
 } from '../services/firestoreService';
 import { ShareLinkModal } from './ShareLinkModal';
 import { useAuth } from '../lib/authContext';
-import { findExtraNonTargetAccounts, resolveAccountRates } from '../lib/accountFilters';
+import { computeCampaignProfit, findExtraNonTargetAccounts, resolveAccountRates } from '../lib/accountFilters';
 import { formatBdt, formatCurrency, formatDateShort, formatDateTime, formatTimeExact } from '../lib/format';
 import type {
   AccountStatus,
@@ -806,10 +806,24 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
                       <span aria-hidden="true">·</span>
                       <span>{acc.sourceType === 'meta_api' ? 'Meta API Synced' : 'Internal Allocation'}</span>
                       <span aria-hidden="true">·</span>
-                      <span className="tabular-nums">
-                        Buy {formatBdt(resolveAccountRates(acc, pricing).buyingRate)} · Sell{' '}
-                        {formatBdt(resolveAccountRates(acc, pricing).sellingRate)}
-                      </span>
+                      {(() => {
+                        const r = resolveAccountRates(acc, pricing);
+                        const p = computeCampaignProfit(acc.amountSpent, r.buyingRate, r.sellingRate);
+                        return (
+                          <span className="tabular-nums">
+                            Buy {formatBdt(r.buyingRate)} · Sell {formatBdt(r.sellingRate)} ·{' '}
+                            <strong
+                              className={
+                                p.profitBdt >= 0
+                                  ? 'text-emerald-700 dark:text-emerald-400'
+                                  : 'text-red-600 dark:text-red-400'
+                              }
+                            >
+                              Profit {formatBdt(p.profitBdt)}
+                            </strong>
+                          </span>
+                        );
+                      })()}
                     </div>
 
                     <div className="pt-1 flex flex-wrap items-center gap-3 text-[11px] text-slate-500 dark:text-slate-400">

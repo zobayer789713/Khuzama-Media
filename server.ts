@@ -259,6 +259,302 @@ function extractActionCount(actions: Array<{ action_type: string; value: string 
   return total;
 }
 
+async function fetchAccountOverviewFromMeta(cleanId: string) {
+  const account = await metaGraphFetch<{
+    id: string;
+    account_id: string;
+    name?: string;
+    account_status?: number;
+    currency?: string;
+    spend_cap?: string;
+    amount_spent?: string;
+    balance?: string;
+    timezone_name?: string;
+  }>(`/act_${cleanId}`, {
+    params: {
+      fields: 'id,account_id,name,account_status,currency,spend_cap,amount_spent,balance,timezone_name',
+    },
+  });
+
+  const currency = account.currency || 'USD';
+  const amountSpent = minorUnitsToMajor(account.amount_spent, currency);
+  const metaSpendCap = minorUnitsToMajor(account.spend_cap, currency);
+
+  let spentToday = 0;
+  let spentThisMonth = 0;
+  try {
+    const [todayRes, monthRes] = await Promise.all([
+      metaGraphFetch<{ data?: Array<{ spend?: string }> }>(`/act_${cleanId}/insights`, {
+        params: { date_preset: 'today', fields: 'spend' },
+      }),
+      metaGraphFetch<{ data?: Array<{ spend?: string }> }>(`/act_${cleanId}/insights`, {
+        params: { date_preset: 'this_month', fields: 'spend' },
+      }),
+    ]);
+    spentToday = Number(todayRes.data?.[0]?.spend || 0);
+    spentThisMonth = Number(monthRes.data?.[0]?.spend || 0);
+  } catch {
+    // Account insights may be empty on brand-new accounts; non-fatal
+  }
+
+  return {
+    metaAccountId: account.id || `act_${cleanId}`,
+    accountName: account.name || `Meta Ad Account ${cleanId}`,
+    status: mapMetaAccountStatus(Number(account.account_status ?? 1)),
+    currency,
+    metaActualSpendCap: metaSpendCap,
+    spendingLimit: metaSpendCap > 0 ? metaSpendCap : amountSpent,
+    amountSpent,
+    spentToday,
+    spentThisMonth,
+    timezoneName: account.timezone_name || 'UTC',
+  };
+}
+
+type RawMetaCampaign = {
+  id: string;
+  name: string;
+  status: string;
+  effective_status?: string;
+  objective?: string;
+  daily_budget?: string;
+  lifetime_budget?: string;
+  start_time?: string;
+  stop_time?: string;
+  promoted_object?: { page_id?: string };
+  adsets?: { data?: Array<{ promoted_object?: { page_id?: string } }> };
+  ads?: {
+    data?: Array<{
+      creative?: {
+        object_story_spec?: { page_id?: string };
+        effective_object_story_id?: string;
+      };
+    }>;
+  };
+};
+
+function resolvePageIdFromCampaign(c: RawMetaCampaign): string {
+  if (c.promoted_object?.page_id) return c.promoted_object.page_id;
+  const adsetPageId = c.adsets?.data?.find((a) => a.promoted_object?.page_id)?.promoted_object?.page_id;
+  if (adsetPageId) return adsetPageId;
+  const creativeSpecPageId = c.ads?.data?.find((ad) => ad.creative?.object_story_spec?.page_id)?.creative
+    ?.object_story_spec?.page_id;
+  if (creativeSpecPageId) return creativeSpecPageId;
+  const storyId = c.ads?.data?.find((ad) => ad.creative?.effective_object_story_id)?.creative
+    ?.effective_object_story_id;
+  if (storyId && storyId.includes('_')) {
+    const prefix = storyId.split('_')[0];
+    if (/^\d+$/.test(prefix)) return prefix;
+  }
+  return 'unassigned';
+}
+
+async function fetchAccountCampaignsFromMeta(
+  cleanId: string,
+  options: { datePreset?: string; since?: string; until?: string; currency?: string } = {}
+) {
+  const datePreset = options.datePreset || 'last_30d';
+  const since = options.since || '';
+  const until = options.until || '';
+  const currency = options.currency || 'USD';
+
+  const rawCampaigns: RawMetaCampaign[] = [];
+  let afterCursor: string | undefined;
+
+  for (let pageIdx = 0; pageIdx < 5; pageIdx++) {
+    const campaignsRes = await metaGraphFetch<{
+      data?: RawMetaCampaign[];
+      paging?: { cursors?: { after?: string }; next?: string };
+    }>(`/act_${cleanId}/campaigns`, {
+      params: {
+        fields:
+          'id,name,status,effective_status,objective,daily_budget,lifetime_budget,start_time,stop_time,promoted_object,adsets.limit(10){promoted_object},ads.limit(5){creative{object_story_spec,effective_object_story_id}}',
+        limit: '100',
+        ...(afterCursor ? { after: afterCursor } : {}),
+      },
+    });
+    if (Array.isArray(campaignsRes.data)) {
+      rawCampaigns.push(...campaignsRes.data);
+    }
+    const nextAfter = campaignsRes.paging?.next ? campaignsRes.paging?.cursors?.after : undefined;
+    if (!nextAfter) break;
+    afterCursor = nextAfter;
+  }
+
+  const pageIdSet = new Set<string>();
+  const campaignPageMap = new Map<string, string>();
+
+  for (const c of rawCampaigns) {
+    const pId = resolvePageIdFromCampaign(c);
+    campaignPageMap.set(c.id, pId);
+    if (pId !== 'unassigned') pageIdSet.add(pId);
+  }
+
+  const pagesMap = new Map<string, { metaPageId: string; pageName: string; profileImageUrl: string }>();
+  await Promise.all(
+    Array.from(pageIdSet).map(async (pId) => {
+      try {
+        const p = await metaGraphFetch<{ id: string; name?: string; picture?: { data?: { url?: string } } }>(`/${pId}`, {
+          params: { fields: 'id,name,picture{url}' },
+        });
+        pagesMap.set(pId, {
+          metaPageId: p.id,
+          pageName: p.name || `Page ${p.id}`,
+          profileImageUrl: p.picture?.data?.url || '',
+        });
+      } catch {
+        pagesMap.set(pId, {
+          metaPageId: pId,
+          pageName: `Facebook Page ${pId}`,
+          profileImageUrl: '',
+        });
+      }
+    })
+  );
+
+  const insightParams: Record<string, string> = {
+    fields: 'spend,impressions,reach,clicks,inline_link_clicks,actions,action_values,cpm,cpc,ctr',
+  };
+  if (since && until) {
+    insightParams.time_range = JSON.stringify({ since, until });
+  } else {
+    insightParams.date_preset = datePreset;
+  }
+
+  const syncedCampaigns = await Promise.all(
+    rawCampaigns.map(async (c) => {
+      const pId = campaignPageMap.get(c.id) || 'unassigned';
+      const pageMeta = pagesMap.get(pId) || {
+        metaPageId: pId,
+        pageName: pId === 'unassigned' ? 'General Campaigns' : `Facebook Page ${pId}`,
+        profileImageUrl: '',
+      };
+
+      let agg: any = {};
+      let dailySeries: Array<{
+        date: string;
+        spend: number;
+        impressions: number;
+        reach: number;
+        clicks: number;
+        results: number;
+      }> = [];
+
+      try {
+        const [aggRes, dailyRes] = await Promise.all([
+          metaGraphFetch<{ data?: any[] }>(`/${c.id}/insights`, { params: insightParams }),
+          metaGraphFetch<{ data?: any[] }>(`/${c.id}/insights`, {
+            params: { ...insightParams, time_increment: '1' },
+          }),
+        ]);
+        agg = aggRes.data?.[0] || {};
+        dailySeries = (dailyRes.data || []).slice(-60).map((row) => {
+          const rowMsgs = extractActionCount(row.actions, ['onsite_conversion.messaging_conversation_started_7d']);
+          const rowLeads = extractActionCount(row.actions, ['lead', 'onsite_conversion.lead_grouped']);
+          const rowPurch = extractActionCount(row.actions, ['purchase', 'omni_purchase']);
+          const rowResults = rowMsgs + rowLeads + rowPurch || Number(row.inline_link_clicks || row.clicks || 0);
+          return {
+            date: row.date_start,
+            spend: Number(row.spend || 0),
+            impressions: Number(row.impressions || 0),
+            reach: Number(row.reach || 0),
+            clicks: Number(row.clicks || 0),
+            results: rowResults,
+          };
+        });
+      } catch {
+        // Campaign may have zero delivery in range
+      }
+
+      const spend = Number(agg.spend || 0);
+      const impressions = Number(agg.impressions || 0);
+      const reach = Number(agg.reach || 0);
+      const clicks = Number(agg.clicks || 0);
+      const linkClicks = Number(agg.inline_link_clicks || 0);
+      const messagingConversations = extractActionCount(agg.actions, [
+        'onsite_conversion.messaging_conversation_started_7d',
+      ]);
+      const leads = extractActionCount(agg.actions, ['lead', 'onsite_conversion.lead_grouped']);
+      const purchases = extractActionCount(agg.actions, ['purchase', 'omni_purchase']);
+      const purchaseValue = extractActionCount(agg.action_values, ['purchase', 'omni_purchase']);
+      const results = messagingConversations + leads + purchases || linkClicks || clicks;
+      const costPerResult = results > 0 ? Number((spend / results).toFixed(2)) : 0;
+      const cpm = Number(agg.cpm || (impressions > 0 ? (spend / impressions) * 1000 : 0));
+      const cpc = Number(agg.cpc || (clicks > 0 ? spend / clicks : 0));
+      const ctr = Number(agg.ctr || (impressions > 0 ? (clicks / impressions) * 100 : 0));
+      const roas = spend > 0 && purchaseValue > 0 ? Number((purchaseValue / spend).toFixed(2)) : 0;
+
+      const hasDaily = Number(c.daily_budget || 0) > 0;
+      const budget = hasDaily
+        ? minorUnitsToMajor(c.daily_budget, currency)
+        : minorUnitsToMajor(c.lifetime_budget, currency);
+
+      return {
+        id: c.id,
+        metaCampaignId: c.id,
+        adAccountId: `act_${cleanId}`,
+        metaPageId: pageMeta.metaPageId,
+        pageName: pageMeta.pageName,
+        pageProfileImageUrl: pageMeta.profileImageUrl,
+        campaignName: c.name,
+        status: mapMetaCampaignStatus(c.effective_status || c.status, c.stop_time),
+        objective: c.objective || 'OUTCOME_ENGAGEMENT',
+        budget,
+        budgetType: (hasDaily ? 'daily' : 'lifetime') as 'daily' | 'lifetime',
+        amountSpent: spend,
+        impressions,
+        reach,
+        clicks,
+        linkClicks,
+        messagingConversations,
+        leads,
+        purchases,
+        purchaseValue,
+        results,
+        costPerResult,
+        cpm: Number(cpm.toFixed(2)),
+        cpc: Number(cpc.toFixed(2)),
+        ctr: Number(ctr.toFixed(2)),
+        roas,
+        startDate: c.start_time ? c.start_time.slice(0, 10) : '',
+        endDate: c.stop_time ? c.stop_time.slice(0, 10) : '',
+        dailySeries,
+      };
+    })
+  );
+
+  return {
+    adAccountId: `act_${cleanId}`,
+    pages: Array.from(pagesMap.values()),
+    campaigns: syncedCampaigns,
+  };
+}
+
+type FirestoreRestValue = {
+  stringValue?: string;
+  booleanValue?: boolean;
+  doubleValue?: number;
+  integerValue?: string;
+  timestampValue?: string;
+  mapValue?: { fields?: Record<string, FirestoreRestValue> };
+};
+
+function readFsString(v?: FirestoreRestValue): string {
+  return v?.stringValue || '';
+}
+
+function readFsNumber(v?: FirestoreRestValue): number | undefined {
+  if (typeof v?.doubleValue === 'number') return v.doubleValue;
+  if (v?.integerValue !== undefined) {
+    const n = Number(v.integerValue);
+    return Number.isFinite(n) ? n : undefined;
+  }
+  return undefined;
+}
+
+const SHARE_SYNC_TTL_MS = 60_000;
+const shareSyncCache = new Map<string, { fetchedAt: number; data: any }>();
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '1mb' }));
@@ -313,57 +609,10 @@ async function startServer() {
     }
 
     try {
-      const account = await metaGraphFetch<{
-        id: string;
-        account_id: string;
-        name?: string;
-        account_status?: number;
-        currency?: string;
-        spend_cap?: string;
-        amount_spent?: string;
-        balance?: string;
-        timezone_name?: string;
-      }>(`/act_${cleanId}`, {
-        params: {
-          fields: 'id,account_id,name,account_status,currency,spend_cap,amount_spent,balance,timezone_name',
-        },
-      });
-
-      const currency = account.currency || 'USD';
-      const amountSpent = minorUnitsToMajor(account.amount_spent, currency);
-      const metaSpendCap = minorUnitsToMajor(account.spend_cap, currency);
-
-      let spentToday = 0;
-      let spentThisMonth = 0;
-      try {
-        const [todayRes, monthRes] = await Promise.all([
-          metaGraphFetch<{ data?: Array<{ spend?: string }> }>(`/act_${cleanId}/insights`, {
-            params: { date_preset: 'today', fields: 'spend' },
-          }),
-          metaGraphFetch<{ data?: Array<{ spend?: string }> }>(`/act_${cleanId}/insights`, {
-            params: { date_preset: 'this_month', fields: 'spend' },
-          }),
-        ]);
-        spentToday = Number(todayRes.data?.[0]?.spend || 0);
-        spentThisMonth = Number(monthRes.data?.[0]?.spend || 0);
-      } catch {
-        // Account insights may be empty on brand-new accounts; non-fatal
-      }
-
+      const account = await fetchAccountOverviewFromMeta(cleanId);
       res.json({
         ok: true,
-        account: {
-          metaAccountId: account.id || `act_${cleanId}`,
-          accountName: account.name || `Meta Ad Account ${cleanId}`,
-          status: mapMetaAccountStatus(Number(account.account_status ?? 1)),
-          currency,
-          metaActualSpendCap: metaSpendCap,
-          spendingLimit: metaSpendCap > 0 ? metaSpendCap : amountSpent,
-          amountSpent,
-          spentToday,
-          spentThisMonth,
-          timezoneName: account.timezone_name || 'UTC',
-        },
+        account,
       });
     } catch (err: any) {
       res.status(err.status || 500).json({ error: err.message || 'Failed to import Meta Ad Account.' });
@@ -547,181 +796,193 @@ async function startServer() {
     const until = typeof req.body?.until === 'string' ? req.body.until : '';
 
     try {
-      const campaignsRes = await metaGraphFetch<{
-        data?: Array<{
-          id: string;
-          name: string;
-          status: string;
-          effective_status?: string;
-          objective?: string;
-          daily_budget?: string;
-          lifetime_budget?: string;
-          start_time?: string;
-          stop_time?: string;
-          promoted_object?: { page_id?: string };
-          adsets?: { data?: Array<{ promoted_object?: { page_id?: string } }> };
-        }>;
-      }>(`/act_${cleanId}/campaigns`, {
-        params: {
-          fields:
-            'id,name,status,effective_status,objective,daily_budget,lifetime_budget,start_time,stop_time,promoted_object,adsets.limit(10){promoted_object}',
-          limit: '50',
-        },
-      });
-
-      const rawCampaigns = campaignsRes.data || [];
-      const pageIdSet = new Set<string>();
-      const campaignPageMap = new Map<string, string>();
-
-      for (const c of rawCampaigns) {
-        const pId =
-          c.promoted_object?.page_id ||
-          c.adsets?.data?.find((a) => a.promoted_object?.page_id)?.promoted_object?.page_id ||
-          'unassigned';
-        campaignPageMap.set(c.id, pId);
-        if (pId !== 'unassigned') pageIdSet.add(pId);
-      }
-
-      const pagesMap = new Map<string, { metaPageId: string; pageName: string; profileImageUrl: string }>();
-      await Promise.all(
-        Array.from(pageIdSet).map(async (pId) => {
-          try {
-            const p = await metaGraphFetch<{ id: string; name?: string; picture?: { data?: { url?: string } } }>(`/${pId}`, {
-              params: { fields: 'id,name,picture{url}' },
-            });
-            pagesMap.set(pId, {
-              metaPageId: p.id,
-              pageName: p.name || `Page ${p.id}`,
-              profileImageUrl: p.picture?.data?.url || '',
-            });
-          } catch {
-            pagesMap.set(pId, {
-              metaPageId: pId,
-              pageName: `Facebook Page ${pId}`,
-              profileImageUrl: '',
-            });
-          }
-        })
-      );
-
-      const insightParams: Record<string, string> = {
-        fields: 'spend,impressions,reach,clicks,inline_link_clicks,actions,action_values,cpm,cpc,ctr',
-      };
-      if (since && until) {
-        insightParams.time_range = JSON.stringify({ since, until });
-      } else {
-        insightParams.date_preset = datePreset;
-      }
-
-      const syncedCampaigns = await Promise.all(
-        rawCampaigns.map(async (c) => {
-          const pId = campaignPageMap.get(c.id) || 'unassigned';
-          const pageMeta = pagesMap.get(pId) || {
-            metaPageId: pId,
-            pageName: pId === 'unassigned' ? 'General Campaigns' : `Facebook Page ${pId}`,
-            profileImageUrl: '',
-          };
-
-          let agg: any = {};
-          let dailySeries: Array<{
-            date: string;
-            spend: number;
-            impressions: number;
-            reach: number;
-            clicks: number;
-            results: number;
-          }> = [];
-
-          try {
-            const [aggRes, dailyRes] = await Promise.all([
-              metaGraphFetch<{ data?: any[] }>(`/${c.id}/insights`, { params: insightParams }),
-              metaGraphFetch<{ data?: any[] }>(`/${c.id}/insights`, {
-                params: { ...insightParams, time_increment: '1' },
-              }),
-            ]);
-            agg = aggRes.data?.[0] || {};
-            dailySeries = (dailyRes.data || []).slice(-60).map((row) => {
-              const rowMsgs = extractActionCount(row.actions, ['onsite_conversion.messaging_conversation_started_7d']);
-              const rowLeads = extractActionCount(row.actions, ['lead', 'onsite_conversion.lead_grouped']);
-              const rowPurch = extractActionCount(row.actions, ['purchase', 'omni_purchase']);
-              const rowResults = rowMsgs + rowLeads + rowPurch || Number(row.inline_link_clicks || row.clicks || 0);
-              return {
-                date: row.date_start,
-                spend: Number(row.spend || 0),
-                impressions: Number(row.impressions || 0),
-                reach: Number(row.reach || 0),
-                clicks: Number(row.clicks || 0),
-                results: rowResults,
-              };
-            });
-          } catch {
-            // Campaign may have zero delivery in range
-          }
-
-          const spend = Number(agg.spend || 0);
-          const impressions = Number(agg.impressions || 0);
-          const reach = Number(agg.reach || 0);
-          const clicks = Number(agg.clicks || 0);
-          const linkClicks = Number(agg.inline_link_clicks || 0);
-          const messagingConversations = extractActionCount(agg.actions, [
-            'onsite_conversion.messaging_conversation_started_7d',
-          ]);
-          const leads = extractActionCount(agg.actions, ['lead', 'onsite_conversion.lead_grouped']);
-          const purchases = extractActionCount(agg.actions, ['purchase', 'omni_purchase']);
-          const purchaseValue = extractActionCount(agg.action_values, ['purchase', 'omni_purchase']);
-          const results = messagingConversations + leads + purchases || linkClicks || clicks;
-          const costPerResult = results > 0 ? Number((spend / results).toFixed(2)) : 0;
-          const cpm = Number(agg.cpm || (impressions > 0 ? (spend / impressions) * 1000 : 0));
-          const cpc = Number(agg.cpc || (clicks > 0 ? spend / clicks : 0));
-          const ctr = Number(agg.ctr || (impressions > 0 ? (clicks / impressions) * 100 : 0));
-          const roas = spend > 0 && purchaseValue > 0 ? Number((purchaseValue / spend).toFixed(2)) : 0;
-
-          const hasDaily = Number(c.daily_budget || 0) > 0;
-          const budget = hasDaily
-            ? minorUnitsToMajor(c.daily_budget, 'USD')
-            : minorUnitsToMajor(c.lifetime_budget, 'USD');
-
-          return {
-            metaCampaignId: c.id,
-            adAccountId: `act_${cleanId}`,
-            metaPageId: pageMeta.metaPageId,
-            pageName: pageMeta.pageName,
-            pageProfileImageUrl: pageMeta.profileImageUrl,
-            campaignName: c.name,
-            status: mapMetaCampaignStatus(c.effective_status || c.status, c.stop_time),
-            objective: c.objective || 'OUTCOME_ENGAGEMENT',
-            budget,
-            budgetType: (hasDaily ? 'daily' : 'lifetime') as 'daily' | 'lifetime',
-            amountSpent: spend,
-            impressions,
-            reach,
-            clicks,
-            linkClicks,
-            messagingConversations,
-            leads,
-            purchases,
-            purchaseValue,
-            results,
-            costPerResult,
-            cpm: Number(cpm.toFixed(2)),
-            cpc: Number(cpc.toFixed(2)),
-            ctr: Number(ctr.toFixed(2)),
-            roas,
-            startDate: c.start_time ? c.start_time.slice(0, 10) : '',
-            endDate: c.stop_time ? c.stop_time.slice(0, 10) : '',
-            dailySeries,
-          };
-        })
-      );
-
+      const result = await fetchAccountCampaignsFromMeta(cleanId, { datePreset, since, until });
       res.json({
         ok: true,
-        adAccountId: `act_${cleanId}`,
-        pages: Array.from(pagesMap.values()),
-        campaigns: syncedCampaigns,
+        ...result,
       });
     } catch (err: any) {
       res.status(err.status || 500).json({ error: err.message || 'Failed to sync campaigns from Meta API.' });
+    }
+  });
+
+  // Fetch live campaign data for an Ad Account specifically to embed inside a private client share snapshot
+  // (never persists client Ad Account campaigns into the admin workspace collections)
+  app.post(
+    '/api/meta/share-account-data',
+    requirePermission(['manageShareLinks', 'manageAdAccounts', 'viewAdAccounts']),
+    async (req, res) => {
+      const cleanId = sanitizeAdAccountId(req.body?.adAccountId);
+      if (!cleanId) {
+        res.status(400).json({ error: 'Invalid Meta Ad Account ID.' });
+        return;
+      }
+      if (!getMetaAccessToken()) {
+        res.json({ ok: true, configured: false, account: null, campaigns: [] });
+        return;
+      }
+
+      try {
+        const account = await fetchAccountOverviewFromMeta(cleanId);
+        const cmpRes = await fetchAccountCampaignsFromMeta(cleanId, {
+          datePreset: 'last_30d',
+          currency: account.currency,
+        });
+        res.json({
+          ok: true,
+          configured: true,
+          account,
+          campaigns: cmpRes.campaigns,
+        });
+      } catch (err: any) {
+        res.status(err.status || 500).json({ error: err.message || 'Failed to fetch share campaign data.' });
+      }
+    }
+  );
+
+  // Public 15-minute live sync endpoint for active client share links (validated against Firestore shared_snapshots)
+  app.post('/api/share/sync', async (req, res) => {
+    const rawToken = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+    const force = req.body?.force === true;
+    if (!/^[a-zA-Z0-9_-]{24,128}$/.test(rawToken)) {
+      res.status(400).json({ error: 'Invalid share token.' });
+      return;
+    }
+
+    if (!getMetaAccessToken()) {
+      res.json({
+        ok: false,
+        configured: false,
+        syncedAt: new Date().toISOString(),
+        message: 'Live Meta sync token is not configured on the server.',
+      });
+      return;
+    }
+
+    const cached = shareSyncCache.get(rawToken);
+    if (!force && cached && Date.now() - cached.fetchedAt < SHARE_SYNC_TTL_MS) {
+      res.json(cached.data);
+      return;
+    }
+
+    try {
+      const dbId = firebaseConfig.firestoreDatabaseId || '(default)';
+      const docUrl = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${encodeURIComponent(
+        dbId
+      )}/documents/shared_snapshots/${encodeURIComponent(rawToken)}`;
+
+      const snapResp = await fetch(docUrl);
+      if (!snapResp.ok) {
+        res.status(403).json({ error: 'Share link is invalid, disabled, or expired.' });
+        return;
+      }
+
+      const snapJson = (await snapResp.json().catch(() => null)) as {
+        fields?: Record<string, FirestoreRestValue>;
+      } | null;
+
+      const fields = snapJson?.fields;
+      if (!fields || fields.isActive?.booleanValue !== true) {
+        res.status(403).json({ error: 'Share link is disabled.' });
+        return;
+      }
+
+      const expiresTs = fields.expiresAt?.timestampValue;
+      if (expiresTs && Number.isFinite(Date.parse(expiresTs)) && Date.parse(expiresTs) < Date.now()) {
+        res.status(403).json({ error: 'Share link has expired.' });
+        return;
+      }
+
+      const linkType = readFsString(fields.linkType);
+      const payloadFields = fields.payload?.mapValue?.fields || {};
+      const syncedAt = new Date().toISOString();
+
+      if (linkType === 'ad_account') {
+        const metaAccountId = readFsString(payloadFields.metaAccountId);
+        const cleanId = sanitizeAdAccountId(metaAccountId);
+        if (!cleanId) {
+          res.json({ ok: false, configured: true, syncedAt, message: 'No Meta Ad Account ID linked.' });
+          return;
+        }
+
+        const snapshotLimit = readFsNumber(payloadFields.spendingLimit);
+        const account = await fetchAccountOverviewFromMeta(cleanId);
+        const cmpRes = await fetchAccountCampaignsFromMeta(cleanId, {
+          datePreset: 'last_30d',
+          currency: account.currency,
+        });
+
+        const effectiveLimit =
+          account.metaActualSpendCap > 0
+            ? account.metaActualSpendCap
+            : snapshotLimit !== undefined
+              ? snapshotLimit
+              : account.spendingLimit;
+        const effectiveRemaining = Number((effectiveLimit - account.amountSpent).toFixed(2));
+        const activeCampaignCount = cmpRes.campaigns.filter((c) => c.status === 'Active').length;
+
+        const resultPayload = {
+          ok: true,
+          configured: true,
+          linkType: 'ad_account',
+          syncedAt,
+          account: {
+            accountName: account.accountName,
+            metaAccountId: account.metaAccountId,
+            status: account.status,
+            currency: account.currency,
+            spendingLimit: effectiveLimit,
+            amountSpent: account.amountSpent,
+            remainingLimit: effectiveRemaining,
+            spentToday: account.spentToday,
+            spentThisMonth: account.spentThisMonth,
+            activeCampaignCount,
+            lastSyncedAt: syncedAt,
+          },
+          campaigns: cmpRes.campaigns.slice(0, 60).map((c) => ({
+            ...c,
+            dailySeries: c.dailySeries.slice(-30),
+          })),
+        };
+
+        shareSyncCache.set(rawToken, { fetchedAt: Date.now(), data: resultPayload });
+        res.json(resultPayload);
+        return;
+      }
+
+      if (linkType === 'campaign_report') {
+        const adAccountId = readFsString(payloadFields.adAccountId);
+        const metaPageId = readFsString(payloadFields.metaPageId);
+        const cleanId = sanitizeAdAccountId(adAccountId);
+        if (!cleanId) {
+          res.json({ ok: false, configured: true, syncedAt, message: 'No Meta Ad Account ID linked.' });
+          return;
+        }
+
+        const cmpRes = await fetchAccountCampaignsFromMeta(cleanId, { datePreset: 'last_30d' });
+        const pageCampaigns = metaPageId
+          ? cmpRes.campaigns.filter((c) => c.metaPageId === metaPageId)
+          : cmpRes.campaigns;
+
+        const resultPayload = {
+          ok: true,
+          configured: true,
+          linkType: 'campaign_report',
+          syncedAt,
+          campaigns: pageCampaigns.slice(0, 60).map((c) => ({
+            ...c,
+            dailySeries: c.dailySeries.slice(-30),
+          })),
+        };
+
+        shareSyncCache.set(rawToken, { fetchedAt: Date.now(), data: resultPayload });
+        res.json(resultPayload);
+        return;
+      }
+
+      res.status(400).json({ error: 'Unsupported share link type.' });
+    } catch (err: any) {
+      res.status(err.status || 500).json({ error: err.message || 'Failed to sync share data.' });
     }
   });
 

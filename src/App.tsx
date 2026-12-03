@@ -15,7 +15,8 @@ import { SettingsModal } from './components/SettingsModal';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAComponents';
 import {
   filterAndDeduplicateTargetAccounts,
-  filterCampaignsForTargetAccounts,
+  filterCampaignsForKhuzama,
+  filterPagesForKhuzama,
   sortCampaignsByPriority,
 } from './lib/accountFilters';
 import {
@@ -161,8 +162,12 @@ const AdminWorkspace: React.FC = () => {
 
   const visibleAccounts = useMemo(() => filterAndDeduplicateTargetAccounts(accounts), [accounts]);
   const visibleCampaigns = useMemo(
-    () => sortCampaignsByPriority(filterCampaignsForTargetAccounts(campaigns, accounts)),
-    [campaigns, accounts]
+    () => sortCampaignsByPriority(filterCampaignsForKhuzama(campaigns, pages)),
+    [campaigns, pages]
+  );
+  const visiblePages = useMemo(
+    () => filterPagesForKhuzama(pages, visibleCampaigns),
+    [pages, visibleCampaigns]
   );
 
   const navItems = useMemo(() => {
@@ -436,7 +441,7 @@ const AdminWorkspace: React.FC = () => {
                 allAccounts={accounts}
                 campaigns={visibleCampaigns}
                 clients={clients}
-                pages={pages}
+                pages={visiblePages}
                 history={history}
                 pricing={pricing}
                 searchQuery={searchQuery}
@@ -460,8 +465,10 @@ const AdminWorkspace: React.FC = () => {
             {section === 'campaigns' && canAccessSection('campaigns') && (
               <AdCampaignsView
                 accounts={visibleAccounts}
-                pages={pages}
+                pages={visiblePages}
+                allPages={pages}
                 campaigns={visibleCampaigns}
+                allCampaigns={campaigns}
                 clients={clients}
                 sharedLinks={sharedLinks}
                 pricing={pricing}
@@ -483,7 +490,7 @@ const AdminWorkspace: React.FC = () => {
               <ClientsView
                 clients={clients}
                 accounts={visibleAccounts}
-                pages={pages}
+                pages={visiblePages}
                 sharedLinks={sharedLinks}
                 searchQuery={searchQuery}
               />

@@ -1,7 +1,13 @@
-import type { AdAccount, Campaign, CampaignStatus, WorkspacePricing } from '../types';
+import type { AdAccount, Campaign, CampaignStatus, FacebookPage, WorkspacePricing } from '../types';
 
 export const DEFAULT_BUYING_RATE = 122;
 export const DEFAULT_SELLING_RATE = 135;
+export const DEFAULT_CAMPAIGN_BUYING_RATE = 122;
+export const DEFAULT_CAMPAIGN_SELLING_RATE = 135;
+
+export const KHUZAMA_CAMPAIGN_ACCOUNT_ID = '1033298969800645';
+export const KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID = `act_${KHUZAMA_CAMPAIGN_ACCOUNT_ID}`;
+export const KHUZAMA_CAMPAIGN_ACCOUNT_NAME = 'Khuzama Media';
 
 export interface TargetAccountRule {
   label: string;
@@ -45,6 +51,10 @@ export function normalizeMetaAccountId(metaAccountId?: string | null): string {
   return (metaAccountId || '').trim().toLowerCase().replace(/^act_/, '');
 }
 
+export function isKhuzamaCampaignAccount(adAccountId?: string | null): boolean {
+  return normalizeMetaAccountId(adAccountId) === KHUZAMA_CAMPAIGN_ACCOUNT_ID;
+}
+
 export function isTargetAdAccount(acc: { accountName?: string | null; metaAccountId?: string | null }): boolean {
   const normId = normalizeMetaAccountId(acc.metaAccountId);
   const normName = normalizeAlphaNum(acc.accountName);
@@ -80,7 +90,6 @@ export function filterAndDeduplicateTargetAccounts(accounts: AdAccount[]): AdAcc
       byKey.set(key, acc);
       continue;
     }
-    // Prefer meta_api or more recently updated record
     const existingScore =
       (existing.sourceType === 'meta_api' ? 10 : 0) +
       (existing.dollarSellingRate != null ? 5 : 0) +
@@ -106,38 +115,48 @@ export function findExtraNonTargetAccounts(accounts: AdAccount[]): AdAccount[] {
   return accounts.filter((a) => !keptDocIds.has(a.id));
 }
 
-export function filterCampaignsForTargetAccounts(campaigns: Campaign[], allAccounts: AdAccount[]): Campaign[] {
-  if (allAccounts.length === 0) return campaigns;
-  const keptAccounts = filterAndDeduplicateTargetAccounts(allAccounts);
-  const keptIds = new Set<string>();
-  for (const a of keptAccounts) {
-    keptIds.add(a.id.toLowerCase());
-    if (a.metaAccountId) {
-      keptIds.add(a.metaAccountId.toLowerCase());
-      keptIds.add(normalizeMetaAccountId(a.metaAccountId));
-      keptIds.add(`act_${normalizeMetaAccountId(a.metaAccountId)}`);
-    }
-  }
-
-  const excludedIds = new Set<string>();
-  for (const a of allAccounts) {
-    if (!isTargetAdAccount(a) && a.metaAccountId) {
-      excludedIds.add(a.metaAccountId.toLowerCase());
-      excludedIds.add(normalizeMetaAccountId(a.metaAccountId));
-      excludedIds.add(`act_${normalizeMetaAccountId(a.metaAccountId)}`);
-    }
-  }
-
+/**
+ * Only campaigns belonging to Khuzama Media (Ad Account ID: 1033298969800645)
+ * should load in the Ad Campaign Service section. Campaigns from client Ad Accounts
+ * (Marhaba Food, Style Bazar, etc.) stay out of the admin dashboard and only render
+ * inside each client's private share link.
+ */
+export function filterCampaignsForKhuzama(campaigns: Campaign[], pages: FacebookPage[] = []): Campaign[] {
+  const pageById = new Map(pages.map((p) => [p.id, p]));
   return campaigns.filter((c) => {
-    const rawAccId = (c.adAccountId || '').trim().toLowerCase();
-    if (!rawAccId) return true;
-    const normAccId = normalizeMetaAccountId(rawAccId);
-    if (keptIds.has(rawAccId) || keptIds.has(normAccId)) return true;
-    if (excludedIds.has(rawAccId) || excludedIds.has(normAccId)) return false;
-    // Also exclude if it doesn't belong to any of the 5 kept accounts when kept accounts are loaded
-    if (keptAccounts.length > 0 && rawAccId.startsWith('act_')) return false;
-    return true;
+    if (c.adAccountId && c.adAccountId.trim()) {
+      return isKhuzamaCampaignAccount(c.adAccountId);
+    }
+    const page = pageById.get(c.pageId);
+    if (page?.designatedAccountId) {
+      return isKhuzamaCampaignAccount(page.designatedAccountId);
+    }
+    return false;
   });
+}
+
+export function filterPagesForKhuzama(pages: FacebookPage[], khuzamaCampaigns: Campaign[]): FacebookPage[] {
+  const khuzamaPageIds = new Set(khuzamaCampaigns.map((c) => c.pageId));
+  return pages.filter((p) => {
+    if (p.designatedAccountId && p.designatedAccountId.trim()) {
+      return isKhuzamaCampaignAccount(p.designatedAccountId);
+    }
+    return khuzamaPageIds.has(p.id);
+  });
+}
+
+export function findNonKhuzamaCampaigns(campaigns: Campaign[], pages: FacebookPage[] = []): Campaign[] {
+  const keptIds = new Set(filterCampaignsForKhuzama(campaigns, pages).map((c) => c.id));
+  return campaigns.filter((c) => !keptIds.has(c.id));
+}
+
+export function findNonKhuzamaPages(pages: FacebookPage[], khuzamaCampaigns: Campaign[]): FacebookPage[] {
+  const keptIds = new Set(filterPagesForKhuzama(pages, khuzamaCampaigns).map((p) => p.id));
+  return pages.filter((p) => !keptIds.has(p.id));
+}
+
+export function filterCampaignsForTargetAccounts(campaigns: Campaign[], _allAccounts: AdAccount[]): Campaign[] {
+  return filterCampaignsForKhuzama(campaigns);
 }
 
 const CAMPAIGN_STATUS_PRIORITY: Record<CampaignStatus, number> = {
@@ -175,43 +194,45 @@ export function findAccountForCampaign(
   );
 }
 
+/**
+ * Ad Account dollar rate resolution (separate from Ad Campaign rates).
+ */
 export function resolveAccountRates(
   account: Pick<AdAccount, 'dollarBuyingRate' | 'dollarSellingRate'> | undefined,
   pricing: WorkspacePricing | null
-): { buyingRate: number; sellingRate: number } {
+): { buyingRate: number; sellingRate: number; source: 'account' | 'default' } {
   const globalBuy = pricing?.defaultBuyingRate ?? DEFAULT_BUYING_RATE;
   const globalSell = pricing?.defaultSellingRate ?? DEFAULT_SELLING_RATE;
-  const buyingRate =
-    account?.dollarBuyingRate !== undefined && account?.dollarBuyingRate !== null
-      ? Number(account.dollarBuyingRate)
-      : globalBuy;
-  const sellingRate =
-    account?.dollarSellingRate !== undefined && account?.dollarSellingRate !== null
-      ? Number(account.dollarSellingRate)
-      : globalSell;
-  return { buyingRate, sellingRate };
+  const hasBuy = account?.dollarBuyingRate !== undefined && account?.dollarBuyingRate !== null;
+  const hasSell = account?.dollarSellingRate !== undefined && account?.dollarSellingRate !== null;
+  const buyingRate = hasBuy ? Number(account!.dollarBuyingRate) : globalBuy;
+  const sellingRate = hasSell ? Number(account!.dollarSellingRate) : globalSell;
+  return { buyingRate, sellingRate, source: hasBuy || hasSell ? 'account' : 'default' };
 }
 
+/**
+ * Ad Campaign dollar rate resolution (completely separate from Ad Account rates).
+ */
 export function resolveCampaignRates(
   campaign: Pick<Campaign, 'dollarBuyingRate' | 'dollarSellingRate' | 'adAccountId'>,
-  accounts: AdAccount[],
-  pricing: WorkspacePricing | null
-): { buyingRate: number; sellingRate: number; source: 'campaign' | 'account' | 'default' } {
-  const matchedAccount = findAccountForCampaign(campaign, accounts);
-  const accRates = resolveAccountRates(matchedAccount, pricing);
+  pricingOrAccounts: WorkspacePricing | null | AdAccount[],
+  maybePricing?: WorkspacePricing | null
+): { buyingRate: number; sellingRate: number; source: 'campaign' | 'default' } {
+  const pricing = Array.isArray(pricingOrAccounts) ? (maybePricing ?? null) : pricingOrAccounts;
+  const cmpDefaultBuy = pricing?.campaignBuyingRate ?? pricing?.defaultBuyingRate ?? DEFAULT_CAMPAIGN_BUYING_RATE;
+  const cmpDefaultSell = pricing?.campaignSellingRate ?? pricing?.defaultSellingRate ?? DEFAULT_CAMPAIGN_SELLING_RATE;
 
   const hasCmpBuy = campaign.dollarBuyingRate !== undefined && campaign.dollarBuyingRate !== null;
   const hasCmpSell = campaign.dollarSellingRate !== undefined && campaign.dollarSellingRate !== null;
 
-  const buyingRate = hasCmpBuy ? Number(campaign.dollarBuyingRate) : accRates.buyingRate;
-  const sellingRate = hasCmpSell ? Number(campaign.dollarSellingRate) : accRates.sellingRate;
+  const buyingRate = hasCmpBuy ? Number(campaign.dollarBuyingRate) : cmpDefaultBuy;
+  const sellingRate = hasCmpSell ? Number(campaign.dollarSellingRate) : cmpDefaultSell;
 
-  const hasAccRate =
-    (matchedAccount?.dollarBuyingRate !== undefined && matchedAccount?.dollarBuyingRate !== null) ||
-    (matchedAccount?.dollarSellingRate !== undefined && matchedAccount?.dollarSellingRate !== null);
-
-  const source = hasCmpBuy || hasCmpSell ? 'campaign' : hasAccRate ? 'account' : 'default';
-  return { buyingRate, sellingRate, source };
+  return {
+    buyingRate,
+    sellingRate,
+    source: hasCmpBuy || hasCmpSell ? 'campaign' : 'default',
+  };
 }
 
 export function computeCampaignProfit(amountSpentUsd: number, buyingRate: number, sellingRate: number) {

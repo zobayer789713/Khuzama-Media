@@ -28,6 +28,7 @@ import type {
   FacebookPage,
   MetaApiStatus,
   NotificationType,
+  SharedCampaignItem,
   SharedLink,
   SharedSnapshot,
   ShareLinkType,
@@ -43,11 +44,16 @@ import type {
 import { normalizePermissions } from '../lib/permissions';
 import {
   DEFAULT_BUYING_RATE,
+  DEFAULT_CAMPAIGN_BUYING_RATE,
+  DEFAULT_CAMPAIGN_SELLING_RATE,
   DEFAULT_SELLING_RATE,
   findExtraNonTargetAccounts,
+  findNonKhuzamaCampaigns,
+  findNonKhuzamaPages,
+  isKhuzamaCampaignAccount,
   isTargetAdAccount,
   normalizeMetaAccountId,
-  resolveAccountRates,
+  resolveCampaignRates,
 } from '../lib/accountFilters';
 
 export function makeId(prefix: string): string {
@@ -261,16 +267,22 @@ export function subscribeWorkspacePricing(onData: (pricing: WorkspacePricing | n
           id: 'pricing',
           defaultBuyingRate: DEFAULT_BUYING_RATE,
           defaultSellingRate: DEFAULT_SELLING_RATE,
+          campaignBuyingRate: DEFAULT_CAMPAIGN_BUYING_RATE,
+          campaignSellingRate: DEFAULT_CAMPAIGN_SELLING_RATE,
           currencyCode: 'BDT',
           updatedAt: new Date(),
         });
         return;
       }
       const v = snap.data();
+      const defBuy = Number(v.defaultBuyingRate ?? DEFAULT_BUYING_RATE);
+      const defSell = Number(v.defaultSellingRate ?? DEFAULT_SELLING_RATE);
       onData({
         id: 'pricing',
-        defaultBuyingRate: Number(v.defaultBuyingRate ?? DEFAULT_BUYING_RATE),
-        defaultSellingRate: Number(v.defaultSellingRate ?? DEFAULT_SELLING_RATE),
+        defaultBuyingRate: defBuy,
+        defaultSellingRate: defSell,
+        campaignBuyingRate: Number(v.campaignBuyingRate ?? defBuy ?? DEFAULT_CAMPAIGN_BUYING_RATE),
+        campaignSellingRate: Number(v.campaignSellingRate ?? defSell ?? DEFAULT_CAMPAIGN_SELLING_RATE),
         currencyCode: v.currencyCode || 'BDT',
         updatedByEmail: v.updatedByEmail || '',
         updatedAt: toDate(v.updatedAt),
@@ -281,17 +293,45 @@ export function subscribeWorkspacePricing(onData: (pricing: WorkspacePricing | n
 }
 
 export async function saveWorkspacePricing(input: {
-  defaultBuyingRate: number;
-  defaultSellingRate: number;
+  defaultBuyingRate?: number;
+  defaultSellingRate?: number;
+  campaignBuyingRate?: number;
+  campaignSellingRate?: number;
 }) {
   const user = auth.currentUser;
-  const buy = Math.max(0, Number(input.defaultBuyingRate || 0));
-  const sell = Math.max(0, Number(input.defaultSellingRate || 0));
+  const ref = doc(db, 'workspace_settings', 'pricing');
+  let cur: Record<string, any> = {};
   try {
-    await setDoc(doc(db, 'workspace_settings', 'pricing'), {
+    const existing = await getDoc(ref);
+    if (existing.exists()) cur = existing.data();
+  } catch {
+    // Fallback to defaults if unreadable
+  }
+
+  const accBuy = Math.max(
+    0,
+    Number(input.defaultBuyingRate ?? cur.defaultBuyingRate ?? DEFAULT_BUYING_RATE)
+  );
+  const accSell = Math.max(
+    0,
+    Number(input.defaultSellingRate ?? cur.defaultSellingRate ?? DEFAULT_SELLING_RATE)
+  );
+  const cmpBuy = Math.max(
+    0,
+    Number(input.campaignBuyingRate ?? cur.campaignBuyingRate ?? accBuy ?? DEFAULT_CAMPAIGN_BUYING_RATE)
+  );
+  const cmpSell = Math.max(
+    0,
+    Number(input.campaignSellingRate ?? cur.campaignSellingRate ?? accSell ?? DEFAULT_CAMPAIGN_SELLING_RATE)
+  );
+
+  try {
+    await setDoc(ref, {
       id: 'pricing',
-      defaultBuyingRate: Number(buy.toFixed(2)),
-      defaultSellingRate: Number(sell.toFixed(2)),
+      defaultBuyingRate: Number(accBuy.toFixed(2)),
+      defaultSellingRate: Number(accSell.toFixed(2)),
+      campaignBuyingRate: Number(cmpBuy.toFixed(2)),
+      campaignSellingRate: Number(cmpSell.toFixed(2)),
       currencyCode: 'BDT',
       updatedByEmail: (user?.email || 'hridoy.az789@gmail.com').slice(0, 200),
       updatedAt: serverTimestamp(),
@@ -300,8 +340,8 @@ export async function saveWorkspacePricing(input: {
       action: 'Dollar Rates Updated',
       targetType: 'workspace_settings',
       targetId: 'pricing',
-      targetName: 'Default USD Rates',
-      details: `Updated default Buying Rate: ৳${buy.toFixed(2)} / Selling Rate: ৳${sell.toFixed(2)}`,
+      targetName: 'Dynamic USD Rates',
+      details: `Ad Account Rate: Buy ৳${accBuy.toFixed(2)} / Sell ৳${accSell.toFixed(2)} · Ad Campaign Rate: Buy ৳${cmpBuy.toFixed(2)} / Sell ৳${cmpSell.toFixed(2)}`,
     });
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, 'workspace_settings/pricing');
@@ -768,6 +808,23 @@ export async function updateAdAccountDetails(
   }
 }
 
+export async function applyRatesToAdAccounts(
+  accounts: AdAccount[],
+  rates: { dollarBuyingRate: number; dollarSellingRate: number }
+) {
+  const buy = Math.max(0, Number(rates.dollarBuyingRate.toFixed(2)));
+  const sell = Math.max(0, Number(rates.dollarSellingRate.toFixed(2)));
+  await Promise.all(
+    accounts.map((acc) =>
+      updateDoc(doc(db, 'ad_accounts', acc.id), {
+        dollarBuyingRate: buy,
+        dollarSellingRate: sell,
+        updatedAt: serverTimestamp(),
+      })
+    )
+  );
+}
+
 export async function deleteAdAccount(account: AdAccount) {
   try {
     await deleteDoc(doc(db, 'ad_accounts', account.id));
@@ -1106,12 +1163,105 @@ async function buildAccountSnapshotPayload(accountId: string): Promise<AdAccount
     })
     .sort((x, y) => y.date.localeCompare(x.date));
 
-  const cmpQ = query(collection(db, 'campaigns'), where('adAccountId', '==', a.metaAccountId));
-  const cmpSnap = await getDocs(cmpQ);
-  const activeCampaignCount = cmpSnap.docs.filter((d) => d.data().status === 'Active').length;
+  let limit = Number(a.spendingLimit || 0);
+  let spent = Number(a.amountSpent || 0);
+  let spentToday = Number(a.spentToday || 0);
+  let spentThisMonth = Number(a.spentThisMonth || spent);
+  let status = (a.status as AccountStatus) || 'Active';
+  let lastSyncedAt = a.lastSyncedAt ? toDate(a.lastSyncedAt).toISOString() : null;
+  let sharedCampaigns: SharedCampaignItem[] = [];
+  let activeCampaignCount = 0;
 
-  const limit = Number(a.spendingLimit || 0);
-  const spent = Number(a.amountSpent || 0);
+  // Pull live campaign & account telemetry on share-link generation/refresh without
+  // writing client Ad Account campaigns into the admin workspace collections.
+  if (a.metaAccountId) {
+    try {
+      const liveRes = await fetchShareAccountDataApi(a.metaAccountId);
+      if (liveRes.configured) {
+        if (liveRes.account) {
+          spent = Number(liveRes.account.amountSpent ?? spent);
+          spentToday = Number(liveRes.account.spentToday ?? spentToday);
+          spentThisMonth = Number(liveRes.account.spentThisMonth ?? spentThisMonth);
+          status = liveRes.account.status || status;
+          if (liveRes.account.metaActualSpendCap > 0) {
+            limit = liveRes.account.metaActualSpendCap;
+          }
+          lastSyncedAt = new Date().toISOString();
+        }
+        sharedCampaigns = (liveRes.campaigns || []).slice(0, 60).map((c) => ({
+          id: c.id || c.metaCampaignId,
+          campaignName: c.campaignName,
+          pageName: c.pageName || '',
+          status: c.status,
+          objective: c.objective,
+          budget: Number(c.budget || 0),
+          budgetType: c.budgetType === 'lifetime' ? 'lifetime' : 'daily',
+          amountSpent: Number(c.amountSpent || 0),
+          impressions: Number(c.impressions || 0),
+          reach: Number(c.reach || 0),
+          clicks: Number(c.clicks || 0),
+          linkClicks: Number(c.linkClicks || 0),
+          messagingConversations: Number(c.messagingConversations || 0),
+          leads: Number(c.leads || 0),
+          purchases: Number(c.purchases || 0),
+          purchaseValue: Number(c.purchaseValue || 0),
+          results: Number(c.results || 0),
+          costPerResult: Number(c.costPerResult || 0),
+          cpm: Number(c.cpm || 0),
+          cpc: Number(c.cpc || 0),
+          ctr: Number(c.ctr || 0),
+          roas: Number(c.roas || 0),
+          startDate: c.startDate || '',
+          endDate: c.endDate || '',
+          dailySeries: Array.isArray(c.dailySeries) ? c.dailySeries.slice(-30) : [],
+        }));
+        activeCampaignCount = sharedCampaigns.filter((c) => c.status === 'Active').length;
+      }
+    } catch {
+      // Fallback to stored account snapshot if Meta API is temporarily unreachable
+    }
+  }
+
+  // Fallback for Khuzama Media or manual campaigns stored in Firestore
+  if (sharedCampaigns.length === 0 && a.metaAccountId) {
+    try {
+      const cmpQ = query(collection(db, 'campaigns'), where('adAccountId', '==', a.metaAccountId));
+      const cmpSnap = await getDocs(cmpQ);
+      sharedCampaigns = cmpSnap.docs.slice(0, 60).map((d) => {
+        const v = d.data();
+        return {
+          id: v.id || d.id,
+          campaignName: v.campaignName,
+          pageName: v.pageName || '',
+          status: (v.status as CampaignStatus) || 'Active',
+          objective: v.objective || 'Engagement',
+          budget: Number(v.budget || 0),
+          budgetType: (v.budgetType === 'lifetime' ? 'lifetime' : 'daily') as 'daily' | 'lifetime',
+          amountSpent: Number(v.amountSpent || 0),
+          impressions: Number(v.impressions || 0),
+          reach: Number(v.reach || 0),
+          clicks: Number(v.clicks || 0),
+          linkClicks: Number(v.linkClicks || 0),
+          messagingConversations: Number(v.messagingConversations || 0),
+          leads: Number(v.leads || 0),
+          purchases: Number(v.purchases || 0),
+          purchaseValue: Number(v.purchaseValue || 0),
+          results: Number(v.results || 0),
+          costPerResult: Number(v.costPerResult || 0),
+          cpm: Number(v.cpm || 0),
+          cpc: Number(v.cpc || 0),
+          ctr: Number(v.ctr || 0),
+          roas: Number(v.roas || 0),
+          startDate: v.startDate || '',
+          endDate: v.endDate || '',
+          dailySeries: Array.isArray(v.dailySeries) ? v.dailySeries.slice(-30) : [],
+        };
+      });
+      activeCampaignCount = sharedCampaigns.filter((c) => c.status === 'Active').length;
+    } catch {
+      // Non-fatal
+    }
+  }
 
   // Build clean chart bars from recent history + current status
   const chartPoints = histList
@@ -1141,17 +1291,18 @@ async function buildAccountSnapshotPayload(accountId: string): Promise<AdAccount
     clientName: a.clientName || '',
     accountName: a.accountName || '',
     metaAccountId: a.metaAccountId || '',
-    status: (a.status as AccountStatus) || 'Active',
+    status,
     currency: a.currency || 'USD',
     spendingLimit: limit,
     amountSpent: spent,
     remainingLimit: Number((limit - spent).toFixed(2)),
-    spentToday: Number(a.spentToday || 0),
-    spentThisMonth: Number(a.spentThisMonth || spent),
+    spentToday,
+    spentThisMonth,
     activeCampaignCount,
-    lastSyncedAt: a.lastSyncedAt ? toDate(a.lastSyncedAt).toISOString() : null,
+    lastSyncedAt,
     recentActivity: histList.slice(0, 12),
     spendingChart: chartPoints,
+    campaigns: sharedCampaigns,
   };
 }
 
@@ -1163,11 +1314,12 @@ async function buildCampaignReportPayload(pageId: string): Promise<CampaignRepor
   const cmpQ = query(collection(db, 'campaigns'), where('pageId', '==', pageId));
   const cmpSnap = await getDocs(cmpQ);
 
-  const campaigns = cmpSnap.docs.map((d) => {
+  const campaigns = cmpSnap.docs.slice(0, 60).map((d) => {
     const v = d.data();
     return {
       id: v.id || d.id,
       campaignName: v.campaignName,
+      pageName: v.pageName || p.pageName || '',
       status: (v.status as CampaignStatus) || 'Active',
       objective: v.objective || 'Engagement',
       budget: Number(v.budget || 0),
@@ -1189,12 +1341,14 @@ async function buildCampaignReportPayload(pageId: string): Promise<CampaignRepor
       roas: Number(v.roas || 0),
       startDate: v.startDate || '',
       endDate: v.endDate || '',
-      dailySeries: Array.isArray(v.dailySeries) ? v.dailySeries : [],
+      dailySeries: Array.isArray(v.dailySeries) ? v.dailySeries.slice(-30) : [],
     };
   });
 
   return {
     pageName: p.pageName || '',
+    metaPageId: p.metaPageId || '',
+    adAccountId: p.designatedAccountId || '',
     profileImageUrl: p.profileImageUrl || '',
     clientName: p.clientName || '',
     lastSyncedAt: p.lastSyncedAt ? toDate(p.lastSyncedAt).toISOString() : null,
@@ -1654,6 +1808,92 @@ export function fetchMetaCampaignInsightsApi(params: {
   });
 }
 
+export function fetchShareAccountDataApi(adAccountId: string) {
+  return apiFetch<{
+    ok: boolean;
+    configured: boolean;
+    account: {
+      metaAccountId: string;
+      accountName: string;
+      status: AccountStatus;
+      currency: string;
+      metaActualSpendCap: number;
+      spendingLimit: number;
+      amountSpent: number;
+      spentToday: number;
+      spentThisMonth: number;
+      timezoneName: string;
+    } | null;
+    campaigns: Array<SharedCampaignItem & { metaCampaignId: string; adAccountId: string; metaPageId: string }>;
+  }>('/api/meta/share-account-data', {
+    method: 'POST',
+    body: JSON.stringify({ adAccountId }),
+  });
+}
+
+export async function syncPublicShareSnapshotApi(token: string, force = false): Promise<{
+  ok: boolean;
+  configured: boolean;
+  linkType?: ShareLinkType;
+  syncedAt?: string;
+  message?: string;
+  account?: Partial<AdAccountSharePayload>;
+  campaigns?: SharedCampaignItem[];
+} | null> {
+  if (!token || token.length < 24) return null;
+  try {
+    const res = await fetch('/api/share/sync', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token, force }),
+    });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+export async function pruneNonKhuzamaCampaignData(
+  campaigns: Campaign[],
+  pages: FacebookPage[]
+): Promise<{ removedCampaigns: number; removedPages: number }> {
+  const extraCampaigns = findNonKhuzamaCampaigns(campaigns, pages);
+  const keptCampaigns = campaigns.filter((c) => isKhuzamaCampaignAccount(c.adAccountId));
+  const extraPages = findNonKhuzamaPages(pages, keptCampaigns);
+
+  let removedCampaigns = 0;
+  for (const cmp of extraCampaigns) {
+    try {
+      await deleteDoc(doc(db, 'campaigns', cmp.id));
+      removedCampaigns++;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `campaigns/${cmp.id}`);
+    }
+  }
+
+  let removedPages = 0;
+  for (const pg of extraPages) {
+    try {
+      await deleteDoc(doc(db, 'facebook_pages', pg.id));
+      removedPages++;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `facebook_pages/${pg.id}`);
+    }
+  }
+
+  if (removedCampaigns > 0 || removedPages > 0) {
+    await recordActivityLog({
+      action: 'Cleaned Non-Khuzama Campaign Data',
+      targetType: 'campaign',
+      targetName: `${removedCampaigns} campaign(s), ${removedPages} page(s)`,
+      details: `Kept only Khuzama Media (1033298969800645) campaigns & pages in Ad Campaign Service; removed ${removedCampaigns} campaign(s) and ${removedPages} page(s).`,
+    });
+  }
+
+  return { removedCampaigns, removedPages };
+}
+
 export async function syncAccountCampaignsToFirestore(params: {
   adAccountId: string;
   existingPages: FacebookPage[];
@@ -1667,19 +1907,24 @@ export async function syncAccountCampaignsToFirestore(params: {
     datePreset: params.datePreset || 'last_30d',
   });
 
-  const normSyncAccId = normalizeMetaAccountId(res.adAccountId || params.adAccountId);
-  const parentAccount = (params.accounts || []).find(
-    (a) => normalizeMetaAccountId(a.metaAccountId) === normSyncAccId || a.id === params.adAccountId
+  // Campaign dollar pricing is strictly independent from Ad Account dollar pricing.
+  const resolvedDefaultRates = resolveCampaignRates(
+    { dollarBuyingRate: null, dollarSellingRate: null, adAccountId: res.adAccountId },
+    params.pricing || null
   );
-  const resolvedDefaultRates = resolveAccountRates(parentAccount, params.pricing || null);
 
+  const pageByMetaPageId = new Map<string, FacebookPage>();
   const pageIdByMetaPageId = new Map<string, string>();
   for (const existing of params.existingPages) {
-    if (existing.metaPageId) pageIdByMetaPageId.set(existing.metaPageId, existing.id);
+    if (existing.metaPageId) {
+      pageByMetaPageId.set(existing.metaPageId, existing);
+      pageIdByMetaPageId.set(existing.metaPageId, existing.id);
+    }
   }
 
   for (const mp of res.pages) {
-    if (!pageIdByMetaPageId.has(mp.metaPageId)) {
+    const existingPg = pageByMetaPageId.get(mp.metaPageId);
+    if (!existingPg) {
       const createdId = await createFacebookPage({
         metaPageId: mp.metaPageId,
         pageName: mp.pageName,
@@ -1688,6 +1933,11 @@ export async function syncAccountCampaignsToFirestore(params: {
         designatedAccountId: res.adAccountId,
       });
       pageIdByMetaPageId.set(mp.metaPageId, createdId);
+    } else if (existingPg.designatedAccountId !== res.adAccountId) {
+      await updateFacebookPage(existingPg.id, {
+        designatedAccountId: res.adAccountId,
+        ...(mp.profileImageUrl && !existingPg.profileImageUrl ? { profileImageUrl: mp.profileImageUrl } : {}),
+      });
     }
   }
 

@@ -15,7 +15,7 @@ import {
   createFacebookPage,
   deleteCampaign,
   fetchMetaCampaignInsightsApi,
-  fetchMetaStatus,
+  pruneNonKhuzamaCampaignData,
   recordNotification,
   syncAccountCampaignsToFirestore,
   updateCampaignStatus,
@@ -25,9 +25,12 @@ import { ShareLinkModal } from './ShareLinkModal';
 import { useAuth } from '../lib/authContext';
 import {
   computeCampaignProfit,
-  findAccountForCampaign,
-  normalizeMetaAccountId,
-  resolveAccountRates,
+  findNonKhuzamaCampaigns,
+  findNonKhuzamaPages,
+  isKhuzamaCampaignAccount,
+  KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID,
+  KHUZAMA_CAMPAIGN_ACCOUNT_ID,
+  KHUZAMA_CAMPAIGN_ACCOUNT_NAME,
   resolveCampaignRates,
   sortCampaignsByPriority,
 } from '../lib/accountFilters';
@@ -46,7 +49,9 @@ import type {
 interface AdCampaignsViewProps {
   accounts: AdAccount[];
   pages: FacebookPage[];
+  allPages?: FacebookPage[];
   campaigns: Campaign[];
+  allCampaigns?: Campaign[];
   clients: Client[];
   sharedLinks: SharedLink[];
   pricing: WorkspacePricing | null;
@@ -99,9 +104,11 @@ function filterSeriesByRange(
 }
 
 export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
-  accounts,
+  accounts: _accounts,
   pages,
+  allPages,
   campaigns,
+  allCampaigns,
   clients,
   sharedLinks,
   pricing,
@@ -113,10 +120,9 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
   const canShareLinks = can('manageShareLinks');
 
   const [selectedPageId, setSelectedPageId] = useState<string>(initialPageId || '__ALL__');
-  const [accountFilter, setAccountFilter] = useState<string>('ALL');
   const [statusFilter, setStatusFilter] = useState<'All' | CampaignStatus>('All');
-  const [designatedMetaId, setDesignatedMetaId] = useState<string>('');
   const [syncing, setSyncing] = useState(false);
+  const [cleaning, setCleaning] = useState(false);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [bannerSuccess, setBannerSuccess] = useState<string | null>(null);
 
@@ -175,18 +181,15 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
     }
   }, [pages, selectedPageId]);
 
-  useEffect(() => {
-    if (!designatedMetaId && accounts.length > 0) {
-      const starred = accounts.find((a) => a.isDesignatedCampaignAccount);
-      setDesignatedMetaId((starred || accounts[0]).metaAccountId);
-    } else if (!designatedMetaId && canManageCampaigns) {
-      void fetchMetaStatus()
-        .then((res) => {
-          if (res.defaultAccountId) setDesignatedMetaId(res.defaultAccountId);
-        })
-        .catch(() => {});
-    }
-  }, [accounts, designatedMetaId, canManageCampaigns]);
+  const rawCampaignsList = allCampaigns ?? campaigns;
+  const rawPagesList = allPages ?? pages;
+
+  const nonKhuzamaStats = useMemo(() => {
+    const extraCampaigns = findNonKhuzamaCampaigns(rawCampaignsList, rawPagesList);
+    const khuzamaCampaigns = rawCampaignsList.filter((c) => isKhuzamaCampaignAccount(c.adAccountId));
+    const extraPages = findNonKhuzamaPages(rawPagesList, khuzamaCampaigns);
+    return { extraCampaigns, extraPages };
+  }, [rawCampaignsList, rawPagesList]);
 
   const isAllPagesView = selectedPageId === '__ALL__' || pages.length === 0;
   const activePage = isAllPagesView ? null : pages.find((p) => p.id === selectedPageId) || null;
@@ -198,13 +201,10 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
       return;
     }
     setCmpPageId(targetPage.id);
-    const parentAcc = accounts.find(
-      (a) =>
-        a.metaAccountId === (targetPage.designatedAccountId || designatedMetaId) ||
-        normalizeMetaAccountId(a.metaAccountId) ===
-          normalizeMetaAccountId(targetPage.designatedAccountId || designatedMetaId)
+    const resolved = resolveCampaignRates(
+      { dollarBuyingRate: null, dollarSellingRate: null, adAccountId: KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID },
+      pricing
     );
-    const resolved = resolveAccountRates(parentAcc, pricing);
     setCmpBuyRate(String(resolved.buyingRate));
     setCmpSellRate(String(resolved.sellingRate));
     setShowAddCampaign(true);
@@ -213,32 +213,25 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
   const pageAllCampaigns = useMemo(() => {
     return campaigns.filter((c) => {
       if (activePage && c.pageId !== activePage.id) return false;
-      if (accountFilter !== 'ALL') {
-        const normFilter = normalizeMetaAccountId(accountFilter);
-        const normCmpAcc = normalizeMetaAccountId(c.adAccountId);
-        if (c.adAccountId !== accountFilter && normCmpAcc !== normFilter) return false;
-      }
       return true;
     });
-  }, [campaigns, activePage, accountFilter]);
+  }, [campaigns, activePage]);
 
   // Filter + Sort Active campaigns at top, Completed campaigns at bottom
   const pageCampaigns = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const filtered = pageAllCampaigns.filter((c) => {
       const matchesStatus = statusFilter === 'All' || c.status === statusFilter;
-      const matchedAcc = findAccountForCampaign(c, accounts);
       const matchesQ =
         !q ||
         c.campaignName.toLowerCase().includes(q) ||
         c.pageName.toLowerCase().includes(q) ||
         c.objective.toLowerCase().includes(q) ||
-        (matchedAcc?.accountName || '').toLowerCase().includes(q) ||
         (c.metaCampaignId || '').toLowerCase().includes(q);
       return matchesStatus && matchesQ;
     });
     return sortCampaignsByPriority(filtered);
-  }, [pageAllCampaigns, statusFilter, searchQuery, accounts]);
+  }, [pageAllCampaigns, statusFilter, searchQuery]);
 
   const metrics = useMemo(() => {
     const spent = pageAllCampaigns.reduce((s, c) => s + c.amountSpent, 0);
@@ -255,7 +248,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
     let buyingCostBdt = 0;
     let salesRevenueBdt = 0;
     for (const cmp of pageAllCampaigns) {
-      const rates = resolveCampaignRates(cmp, accounts, pricing);
+      const rates = resolveCampaignRates(cmp, pricing);
       const calc = computeCampaignProfit(cmp.amountSpent, rates.buyingRate, rates.sellingRate);
       buyingCostBdt += calc.buyingCostBdt;
       salesRevenueBdt += calc.salesRevenueBdt;
@@ -282,84 +275,52 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
       salesRevenueBdt,
       profitBdt,
     };
-  }, [pageAllCampaigns, accounts, pricing]);
+  }, [pageAllCampaigns, pricing]);
 
   const handleSyncFromMeta = async () => {
-    if (!designatedMetaId.trim()) {
-      setBannerError('Select or enter a Meta Ad Account ID to sync campaigns.');
-      return;
-    }
     setSyncing(true);
     setBannerError(null);
     setBannerSuccess(null);
 
     try {
       const res = await syncAccountCampaignsToFirestore({
-        adAccountId: designatedMetaId,
-        existingPages: pages,
-        existingCampaigns: campaigns,
-        accounts,
+        adAccountId: KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID,
+        existingPages: rawPagesList,
+        existingCampaigns: rawCampaignsList,
         pricing,
         datePreset: 'last_30d',
       });
 
-      setBannerSuccess(`Synchronized ${res.campaignsCount} campaigns across ${res.pagesCount} Facebook Pages.`);
+      setBannerSuccess(
+        `Synchronized ${res.campaignsCount} ${KHUZAMA_CAMPAIGN_ACCOUNT_NAME} (${KHUZAMA_CAMPAIGN_ACCOUNT_ID}) campaign(s) across ${res.pagesCount} Facebook Page(s).`
+      );
     } catch (err: any) {
-      setBannerError(err?.message || 'Failed to sync campaigns from Meta Marketing API.');
+      setBannerError(err?.message || 'Failed to sync Khuzama Media campaigns from Meta Marketing API.');
       await recordNotification({
         type: 'sync_failed',
         title: 'Campaign Sync Failed',
-        message: err?.message || 'Failed to sync campaigns from Meta Marketing API.',
+        message: err?.message || 'Failed to sync Khuzama Media campaigns from Meta Marketing API.',
         targetType: 'ad_account',
-        targetId: designatedMetaId,
+        targetId: KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID,
       });
     } finally {
       setSyncing(false);
     }
   };
 
-  const handleSyncAllSelectedAccounts = async () => {
-    if (accounts.length === 0) {
-      await handleSyncFromMeta();
-      return;
-    }
-    setSyncing(true);
+  const handlePruneNonKhuzama = async () => {
+    setCleaning(true);
     setBannerError(null);
     setBannerSuccess(null);
-
-    let totalCampaigns = 0;
-    let totalPages = 0;
-    const errors: string[] = [];
-
     try {
-      for (const acc of accounts) {
-        try {
-          const res = await syncAccountCampaignsToFirestore({
-            adAccountId: acc.metaAccountId,
-            existingPages: pages,
-            existingCampaigns: campaigns,
-            accounts,
-            pricing,
-            datePreset: 'last_30d',
-          });
-          totalCampaigns += res.campaignsCount;
-          totalPages += res.pagesCount;
-        } catch (err: any) {
-          errors.push(`${acc.accountName}: ${err?.message || 'failed'}`);
-        }
-      }
-
-      if (errors.length > 0 && totalCampaigns === 0) {
-        setBannerError(errors[0]);
-      } else {
-        setBannerSuccess(
-          `Synchronized ${totalCampaigns} campaign(s) across ${accounts.length} selected Ad Account(s)${
-            errors.length > 0 ? ` (${errors.length} warning)` : '.'
-          }`
-        );
-      }
+      const res = await pruneNonKhuzamaCampaignData(rawCampaignsList, rawPagesList);
+      setBannerSuccess(
+        `Removed ${res.removedCampaigns} non-Khuzama campaign(s) and ${res.removedPages} Facebook Page(s) from Ad Campaign Service.`
+      );
+    } catch (err: any) {
+      setBannerError(err?.message || 'Failed to clean non-Khuzama campaign records.');
     } finally {
-      setSyncing(false);
+      setCleaning(false);
     }
   };
 
@@ -374,7 +335,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
         clientId: pageClientId || undefined,
         clientName: pageClientName,
         profileImageUrl: pageImageUrl,
-        designatedAccountId: designatedMetaId,
+        designatedAccountId: KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID,
       });
       setSelectedPageId(id);
       setPageName('');
@@ -405,13 +366,11 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
       const leads = Number(cmpLeads || 0);
       const purchases = Number(cmpPurchases || 0);
 
-      const adAccountId = designatedMetaId || targetPage.designatedAccountId || accounts[0]?.metaAccountId || '';
-      const matchedAcc = accounts.find(
-        (a) =>
-          a.metaAccountId === adAccountId ||
-          normalizeMetaAccountId(a.metaAccountId) === normalizeMetaAccountId(adAccountId)
+      const adAccountId = KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID;
+      const defaultRates = resolveCampaignRates(
+        { dollarBuyingRate: null, dollarSellingRate: null, adAccountId },
+        pricing
       );
-      const defaultRates = resolveAccountRates(matchedAcc, pricing);
       const parsedBuy = cmpBuyRate.trim() !== '' ? Math.max(0, Number(cmpBuyRate)) : defaultRates.buyingRate;
       const parsedSell = cmpSellRate.trim() !== '' ? Math.max(0, Number(cmpSellRate)) : defaultRates.sellingRate;
 
@@ -489,42 +448,25 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
 
   return (
     <div className="space-y-6">
-      {/* Header & Designated Ad Account Sync */}
+      {/* Header & Khuzama Media Campaign Sync */}
       <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
         <div>
           <h2 className="text-2xl font-bold text-slate-900 dark:text-white tracking-tight">Ad Campaign Service</h2>
           <p className="text-sm text-slate-500 dark:text-slate-400">
-            Campaigns isolated by Facebook Page with Meta Insights reporting and private client report links.
+            Campaigns isolated exclusively for {KHUZAMA_CAMPAIGN_ACCOUNT_NAME} ({KHUZAMA_CAMPAIGN_ACCOUNT_ID}) Facebook Pages.
           </p>
         </div>
 
         {canManageCampaigns && (
           <div className="flex flex-wrap items-center gap-2.5">
-            <div className="flex items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5">
-              <span className="text-xs font-medium text-slate-500 dark:text-slate-400 whitespace-nowrap">
-                Main Ad Account:
+            <div className="flex items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs">
+              <span className="text-slate-500 dark:text-slate-400 whitespace-nowrap">Campaign Account:</span>
+              <span className="font-semibold text-slate-900 dark:text-white whitespace-nowrap">
+                {KHUZAMA_CAMPAIGN_ACCOUNT_NAME}
               </span>
-              {accounts.length > 0 ? (
-                <select
-                  value={designatedMetaId}
-                  onChange={(e) => setDesignatedMetaId(e.target.value)}
-                  className="text-xs font-semibold text-slate-900 dark:text-white bg-transparent dark:bg-slate-900 focus:outline-none"
-                >
-                  {accounts.map((a) => (
-                    <option key={a.id} value={a.metaAccountId}>
-                      {a.accountName} ({a.metaAccountId})
-                    </option>
-                  ))}
-                </select>
-              ) : (
-                <input
-                  type="text"
-                  value={designatedMetaId}
-                  onChange={(e) => setDesignatedMetaId(e.target.value)}
-                  placeholder="act_123456789"
-                  className="w-36 text-xs font-mono text-slate-900 dark:text-white bg-transparent focus:outline-none"
-                />
-              )}
+              <span className="font-mono text-blue-700 dark:text-blue-400 whitespace-nowrap">
+                {KHUZAMA_CAMPAIGN_ACCOUNT_ID}
+              </span>
             </div>
 
             <button
@@ -534,20 +476,8 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
               className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 dark:border-blue-800/70 bg-blue-50 dark:bg-blue-950/60 px-3.5 py-2 text-xs font-semibold text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/70 disabled:opacity-50 whitespace-nowrap transition-colors"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
-              {syncing ? 'Syncing…' : 'Sync Selected'}
+              {syncing ? 'Syncing…' : `Sync ${KHUZAMA_CAMPAIGN_ACCOUNT_NAME}`}
             </button>
-
-            {accounts.length > 1 && (
-              <button
-                type="button"
-                onClick={handleSyncAllSelectedAccounts}
-                disabled={syncing}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50 dark:bg-emerald-950/60 px-3.5 py-2 text-xs font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/70 disabled:opacity-50 whitespace-nowrap transition-colors"
-              >
-                <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
-                Sync All ({accounts.length})
-              </button>
-            )}
 
             <button
               type="button"
@@ -560,6 +490,23 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
           </div>
         )}
       </div>
+
+      {(nonKhuzamaStats.extraCampaigns.length > 0 || nonKhuzamaStats.extraPages.length > 0) && canManageCampaigns && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/50 px-4 py-3 text-sm text-amber-800 dark:text-amber-300">
+          <span>
+            Hidden <strong>{nonKhuzamaStats.extraCampaigns.length}</strong> campaign(s) and{' '}
+            <strong>{nonKhuzamaStats.extraPages.length}</strong> page(s) belonging to other Ad Accounts (those load directly on client share links).
+          </span>
+          <button
+            type="button"
+            disabled={cleaning}
+            onClick={handlePruneNonKhuzama}
+            className="rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-60 whitespace-nowrap"
+          >
+            {cleaning ? 'Removing…' : 'Remove Non-Khuzama Data'}
+          </button>
+        </div>
+      )}
 
       {bannerError && (
         <div className="flex items-center justify-between gap-3 rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/50 px-4 py-3 text-sm text-red-700 dark:text-red-300">
@@ -787,22 +734,6 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                       </button>
                     ))}
                   </div>
-
-                  {accounts.length > 0 && (
-                    <select
-                      value={accountFilter}
-                      onChange={(e) => setAccountFilter(e.target.value)}
-                      aria-label="Filter by Ad Account"
-                      className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 focus:border-blue-500 focus:outline-none"
-                    >
-                      <option value="ALL">All Selected Ad Accounts ({accounts.length})</option>
-                      {accounts.map((a) => (
-                        <option key={a.id} value={a.metaAccountId}>
-                          {a.accountName}
-                        </option>
-                      ))}
-                    </select>
-                  )}
                 </div>
 
                 <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
@@ -834,8 +765,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                     </thead>
                     <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-sm">
                       {pageCampaigns.map((cmp) => {
-                        const matchedAcc = findAccountForCampaign(cmp, accounts);
-                        const rates = resolveCampaignRates(cmp, accounts, pricing);
+                        const rates = resolveCampaignRates(cmp, pricing);
                         const profit = computeCampaignProfit(cmp.amountSpent, rates.buyingRate, rates.sellingRate);
                         return (
                           <tr
@@ -852,8 +782,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                             <td className="py-3.5 px-4">
                               <div className="font-semibold text-slate-900 dark:text-white">{cmp.campaignName}</div>
                               <div className="text-xs font-mono text-slate-400 dark:text-slate-500">
-                                {cmp.pageName}
-                                {matchedAcc ? ` · ${matchedAcc.accountName}` : ''} · {cmp.metaCampaignId || cmp.id}
+                                {cmp.pageName} · {cmp.metaCampaignId || cmp.id}
                               </div>
                             </td>
                             <td className="py-3.5 px-4" onClick={(e) => e.stopPropagation()}>
@@ -1279,14 +1208,14 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                     onChange={(e) => {
                       const nextId = e.target.value;
                       setCmpPageId(nextId);
-                      const nextPage = pages.find((p) => p.id === nextId);
-                      const nextAcc = accounts.find(
-                        (a) =>
-                          a.metaAccountId === (nextPage?.designatedAccountId || designatedMetaId) ||
-                          normalizeMetaAccountId(a.metaAccountId) ===
-                            normalizeMetaAccountId(nextPage?.designatedAccountId || designatedMetaId)
+                      const resolved = resolveCampaignRates(
+                        {
+                          dollarBuyingRate: null,
+                          dollarSellingRate: null,
+                          adAccountId: KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID,
+                        },
+                        pricing
                       );
-                      const resolved = resolveAccountRates(nextAcc, pricing);
                       setCmpBuyRate(String(resolved.buyingRate));
                       setCmpSellRate(String(resolved.sellingRate));
                     }}

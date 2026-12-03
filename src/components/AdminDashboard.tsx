@@ -21,14 +21,18 @@ import { useAuth } from '../lib/authContext';
 import {
   computeCampaignProfit,
   DEFAULT_BUYING_RATE,
+  DEFAULT_CAMPAIGN_BUYING_RATE,
+  DEFAULT_CAMPAIGN_SELLING_RATE,
   DEFAULT_SELLING_RATE,
+  KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID,
+  KHUZAMA_CAMPAIGN_ACCOUNT_ID,
+  KHUZAMA_CAMPAIGN_ACCOUNT_NAME,
   resolveAccountRates,
   resolveCampaignRates,
   sortCampaignsByPriority,
 } from '../lib/accountFilters';
 import { formatBdt, formatCompact, formatCurrency, formatDateShort, formatNumber } from '../lib/format';
 import {
-  fetchMetaStatus,
   syncAccountCampaignsToFirestore,
   syncAllMetaAccountsFromToken,
 } from '../services/firestoreService';
@@ -86,7 +90,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       let importedAccounts = 0;
       let updatedAccounts = 0;
       let removedAccounts = 0;
-      let discoveredIds: string[] = [];
 
       if (canManageAccounts) {
         const accRes = await syncAllMetaAccountsFromToken(allAccounts);
@@ -94,7 +97,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         importedAccounts = accRes.importedCount;
         updatedAccounts = accRes.updatedCount;
         removedAccounts = accRes.removedCount;
-        discoveredIds = accRes.discoveredIds;
       }
 
       let syncedCampaigns = 0;
@@ -102,33 +104,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       const syncWarnings: string[] = [];
 
       if (canManageCampaigns) {
-        const metaStatus = await fetchMetaStatus().catch(() => null);
-        const targetIds = Array.from(
-          new Set(
-            [
-              ...discoveredIds,
-              ...accounts.map((a) => a.metaAccountId),
-              ...(discoveredIds.length === 0 && accounts.length === 0 && metaStatus?.defaultAccountId
-                ? [metaStatus.defaultAccountId]
-                : []),
-            ].filter(Boolean)
-          )
-        );
-
-        for (const accId of targetIds) {
-          try {
-            const cmpRes = await syncAccountCampaignsToFirestore({
-              adAccountId: accId,
-              existingPages: pages,
-              existingCampaigns: campaigns,
-              accounts,
-              pricing,
-            });
-            syncedCampaigns += cmpRes.campaignsCount;
-            syncedPages += cmpRes.pagesCount;
-          } catch (cmpErr: any) {
-            syncWarnings.push(`${accId}: ${cmpErr?.message || 'skipped'}`);
-          }
+        try {
+          const cmpRes = await syncAccountCampaignsToFirestore({
+            adAccountId: KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID,
+            existingPages: pages,
+            existingCampaigns: campaigns,
+            pricing,
+          });
+          syncedCampaigns += cmpRes.campaignsCount;
+          syncedPages += cmpRes.pagesCount;
+        } catch (cmpErr: any) {
+          syncWarnings.push(`${KHUZAMA_CAMPAIGN_ACCOUNT_NAME}: ${cmpErr?.message || 'skipped'}`);
         }
       }
 
@@ -136,8 +122,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         `Synced ${totalAccounts} selected Meta Ad Account(s) (${importedAccounts} new, ${updatedAccounts} updated${
           removedAccounts > 0 ? `, ${removedAccounts} removed` : ''
         })` +
-          (canManageCampaigns ? ` and ${syncedCampaigns} campaign(s) across ${syncedPages} Facebook Page(s)` : '') +
-          (syncWarnings.length > 0 ? ` (${syncWarnings.length} account warning).` : '.')
+          (canManageCampaigns
+            ? ` and ${syncedCampaigns} ${KHUZAMA_CAMPAIGN_ACCOUNT_NAME} (${KHUZAMA_CAMPAIGN_ACCOUNT_ID}) campaign(s) across ${syncedPages} Facebook Page(s)`
+            : '') +
+          (syncWarnings.length > 0 ? ` (${syncWarnings.length} warning).` : '.')
       );
     } catch (err: any) {
       setPullError(err?.message || 'Failed to pull data from Meta Marketing API.');
@@ -224,32 +212,38 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const recentlyUpdatedAccounts = filteredAccounts.slice(0, 5);
   const recentlyActiveCampaigns = sortCampaignsByPriority(filteredCampaigns).slice(0, 6);
 
-  // Dollar Rate & Profit Summary (BDT)
-  const defaultBuyRate = pricing?.defaultBuyingRate ?? DEFAULT_BUYING_RATE;
-  const defaultSellRate = pricing?.defaultSellingRate ?? DEFAULT_SELLING_RATE;
+  // Separate Dollar Rate & Profit Calculations (BDT)
+  const accDefaultBuyRate = pricing?.defaultBuyingRate ?? DEFAULT_BUYING_RATE;
+  const accDefaultSellRate = pricing?.defaultSellingRate ?? DEFAULT_SELLING_RATE;
+  const cmpDefaultBuyRate = pricing?.campaignBuyingRate ?? pricing?.defaultBuyingRate ?? DEFAULT_CAMPAIGN_BUYING_RATE;
+  const cmpDefaultSellRate = pricing?.campaignSellingRate ?? pricing?.defaultSellingRate ?? DEFAULT_CAMPAIGN_SELLING_RATE;
 
-  let profitBaseSpentUsd = 0;
-  let totalBuyingCostBdt = 0;
-  let totalSalesRevenueBdt = 0;
-
-  if (campaigns.length > 0) {
-    for (const cmp of campaigns) {
-      const rates = resolveCampaignRates(cmp, accounts, pricing);
-      const calc = computeCampaignProfit(cmp.amountSpent, rates.buyingRate, rates.sellingRate);
-      profitBaseSpentUsd += calc.spent;
-      totalBuyingCostBdt += calc.buyingCostBdt;
-      totalSalesRevenueBdt += calc.salesRevenueBdt;
-    }
-  } else {
-    for (const acc of accounts) {
-      const rates = resolveAccountRates(acc, pricing);
-      const calc = computeCampaignProfit(acc.amountSpent, rates.buyingRate, rates.sellingRate);
-      profitBaseSpentUsd += calc.spent;
-      totalBuyingCostBdt += calc.buyingCostBdt;
-      totalSalesRevenueBdt += calc.salesRevenueBdt;
-    }
+  let accSpentUsd = 0;
+  let accBuyingCostBdt = 0;
+  let accSalesRevenueBdt = 0;
+  for (const acc of accounts) {
+    const rates = resolveAccountRates(acc, pricing);
+    const calc = computeCampaignProfit(acc.amountSpent, rates.buyingRate, rates.sellingRate);
+    accSpentUsd += calc.spent;
+    accBuyingCostBdt += calc.buyingCostBdt;
+    accSalesRevenueBdt += calc.salesRevenueBdt;
   }
-  const totalProfitBdt = totalSalesRevenueBdt - totalBuyingCostBdt;
+  const accProfitBdt = accSalesRevenueBdt - accBuyingCostBdt;
+
+  let cmpSpentUsd = 0;
+  let cmpBuyingCostBdt = 0;
+  let cmpSalesRevenueBdt = 0;
+  for (const cmp of campaigns) {
+    const rates = resolveCampaignRates(cmp, pricing);
+    const calc = computeCampaignProfit(cmp.amountSpent, rates.buyingRate, rates.sellingRate);
+    cmpSpentUsd += calc.spent;
+    cmpBuyingCostBdt += calc.buyingCostBdt;
+    cmpSalesRevenueBdt += calc.salesRevenueBdt;
+  }
+  const cmpProfitBdt = cmpSalesRevenueBdt - cmpBuyingCostBdt;
+
+  const totalProfitBdt = accProfitBdt + cmpProfitBdt;
+  const totalSalesRevenueBdt = accSalesRevenueBdt + cmpSalesRevenueBdt;
   const profitMarginPct = totalSalesRevenueBdt > 0 ? (totalProfitBdt / totalSalesRevenueBdt) * 100 : 0;
 
   const financialStats = [
@@ -473,14 +467,25 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         </div>
       </section>
 
-      {/* Dollar Rates & Net Profit Summary (BDT) */}
-      <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6 shadow-xs">
+      {/* Separate Dollar Rates & Net Profit Summary (BDT) */}
+      <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6 shadow-xs space-y-5">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-100 dark:border-slate-800 pb-4">
           <div>
-            <h3 className="text-base font-bold text-slate-900 dark:text-white">Dollar Buying, Sales &amp; Net Profit (BDT)</h3>
+            <h3 className="text-base font-bold text-slate-900 dark:text-white">
+              Dollar Buying, Sales &amp; Net Profit (BDT)
+            </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Default rate: Buy ৳{defaultBuyRate.toFixed(2)} → Sell ৳{defaultSellRate.toFixed(2)} per $1 USD ·{' '}
-              {campaigns.length > 0 ? `Calculated across ${campaigns.length} campaigns` : 'Calculated from account lifetime spend'}
+              Combined Net Profit ({profitMarginPct.toFixed(1)}% margin):{' '}
+              <strong
+                className={`font-mono ${
+                  totalProfitBdt >= 0
+                    ? 'text-emerald-700 dark:text-emerald-400'
+                    : 'text-red-600 dark:text-red-400'
+                }`}
+              >
+                {formatBdt(totalProfitBdt)}
+              </strong>{' '}
+              · Ad Accounts &amp; Ad Campaigns are calculated separately with independent dynamic dollar prices.
             </p>
           </div>
           {canOpenProfit && (
@@ -495,35 +500,90 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           )}
         </div>
 
-        <div className="mt-4 grid grid-cols-2 lg:grid-cols-4 gap-4">
-          <div>
-            <div className="text-xs text-slate-500 dark:text-slate-400">Tracked USD Spend</div>
-            <div className="mt-1 text-xl font-bold text-slate-900 dark:text-white tabular-nums font-mono">
-              {formatCurrency(profitBaseSpentUsd)}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          {/* Ad Account Service Profit Card */}
+          <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-sm font-bold text-slate-900 dark:text-white">Ad Account Profit</div>
+              <span className="text-xs font-mono text-slate-500 dark:text-slate-400">
+                Buy ৳{accDefaultBuyRate.toFixed(2)} → Sell ৳{accDefaultSellRate.toFixed(2)}
+              </span>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">Account Spend</div>
+                <div className="mt-0.5 text-sm font-bold text-slate-900 dark:text-white tabular-nums font-mono">
+                  {formatCurrency(accSpentUsd)}
+                </div>
+              </div>
+              <div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">Buying Cost</div>
+                <div className="mt-0.5 text-sm font-bold text-slate-900 dark:text-white tabular-nums font-mono">
+                  {formatBdt(accBuyingCostBdt)}
+                </div>
+              </div>
+              <div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">Sales Bill</div>
+                <div className="mt-0.5 text-sm font-bold text-blue-700 dark:text-blue-400 tabular-nums font-mono">
+                  {formatBdt(accSalesRevenueBdt)}
+                </div>
+              </div>
+              <div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">Net Profit</div>
+                <div
+                  className={`mt-0.5 text-sm font-bold tabular-nums font-mono ${
+                    accProfitBdt >= 0
+                      ? 'text-emerald-700 dark:text-emerald-400'
+                      : 'text-red-600 dark:text-red-400'
+                  }`}
+                >
+                  {formatBdt(accProfitBdt)}
+                </div>
+              </div>
             </div>
           </div>
-          <div>
-            <div className="text-xs text-slate-500 dark:text-slate-400">Dollar Buying Cost (BDT)</div>
-            <div className="mt-1 text-xl font-bold text-slate-900 dark:text-white tabular-nums font-mono">
-              {formatBdt(totalBuyingCostBdt)}
+
+          {/* Ad Campaign Service Profit Card (Khuzama Media) */}
+          <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-sm font-bold text-slate-900 dark:text-white">
+                Ad Campaign Profit ({KHUZAMA_CAMPAIGN_ACCOUNT_NAME})
+              </div>
+              <span className="text-xs font-mono text-slate-500 dark:text-slate-400">
+                Buy ৳{cmpDefaultBuyRate.toFixed(2)} → Sell ৳{cmpDefaultSellRate.toFixed(2)}
+              </span>
             </div>
-          </div>
-          <div>
-            <div className="text-xs text-slate-500 dark:text-slate-400">Client Sales Bill (BDT)</div>
-            <div className="mt-1 text-xl font-bold text-blue-700 dark:text-blue-400 tabular-nums font-mono">
-              {formatBdt(totalSalesRevenueBdt)}
-            </div>
-          </div>
-          <div>
-            <div className="text-xs text-slate-500 dark:text-slate-400">Net Profit / লাভ ({profitMarginPct.toFixed(1)}%)</div>
-            <div
-              className={`mt-1 text-xl font-bold tabular-nums font-mono ${
-                totalProfitBdt >= 0
-                  ? 'text-emerald-700 dark:text-emerald-400'
-                  : 'text-red-600 dark:text-red-400'
-              }`}
-            >
-              {formatBdt(totalProfitBdt)}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">Campaign Spend</div>
+                <div className="mt-0.5 text-sm font-bold text-slate-900 dark:text-white tabular-nums font-mono">
+                  {formatCurrency(cmpSpentUsd)}
+                </div>
+              </div>
+              <div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">Buying Cost</div>
+                <div className="mt-0.5 text-sm font-bold text-slate-900 dark:text-white tabular-nums font-mono">
+                  {formatBdt(cmpBuyingCostBdt)}
+                </div>
+              </div>
+              <div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">Sales Bill</div>
+                <div className="mt-0.5 text-sm font-bold text-blue-700 dark:text-blue-400 tabular-nums font-mono">
+                  {formatBdt(cmpSalesRevenueBdt)}
+                </div>
+              </div>
+              <div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">Net Profit</div>
+                <div
+                  className={`mt-0.5 text-sm font-bold tabular-nums font-mono ${
+                    cmpProfitBdt >= 0
+                      ? 'text-emerald-700 dark:text-emerald-400'
+                      : 'text-red-600 dark:text-red-400'
+                  }`}
+                >
+                  {formatBdt(cmpProfitBdt)}
+                </div>
+              </div>
             </div>
           </div>
         </div>

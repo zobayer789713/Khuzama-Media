@@ -159,6 +159,8 @@ export interface WorkspacePricing {
   id: 'pricing';
   defaultBuyingRate: number;
   defaultSellingRate: number;
+  campaignBuyingRate: number;
+  campaignSellingRate: number;
   currencyCode: string;
   updatedByEmail?: string;
   updatedAt: Date;
@@ -176,6 +178,34 @@ export interface SharedLink {
   createdByEmail: string;
   createdAt: Date;
   updatedAt: Date;
+}
+
+export interface SharedCampaignItem {
+  id: string;
+  campaignName: string;
+  pageName?: string;
+  status: CampaignStatus;
+  objective: string;
+  budget: number;
+  budgetType: 'daily' | 'lifetime';
+  amountSpent: number;
+  impressions: number;
+  reach: number;
+  clicks: number;
+  linkClicks: number;
+  messagingConversations: number;
+  leads: number;
+  purchases: number;
+  purchaseValue: number;
+  results: number;
+  costPerResult: number;
+  cpm: number;
+  cpc: number;
+  ctr: number;
+  roas: number;
+  startDate: string;
+  endDate: string;
+  dailySeries: DailyPoint[];
 }
 
 export interface AdAccountSharePayload {
@@ -203,39 +233,17 @@ export interface AdAccountSharePayload {
     spent: number;
     limit: number;
   }>;
+  campaigns?: SharedCampaignItem[];
 }
 
 export interface CampaignReportSharePayload {
   pageName: string;
+  metaPageId?: string;
+  adAccountId?: string;
   profileImageUrl: string;
   clientName: string;
   lastSyncedAt: string | null;
-  campaigns: Array<{
-    id: string;
-    campaignName: string;
-    status: CampaignStatus;
-    objective: string;
-    budget: number;
-    budgetType: 'daily' | 'lifetime';
-    amountSpent: number;
-    impressions: number;
-    reach: number;
-    clicks: number;
-    linkClicks: number;
-    messagingConversations: number;
-    leads: number;
-    purchases: number;
-    purchaseValue: number;
-    results: number;
-    costPerResult: number;
-    cpm: number;
-    cpc: number;
-    ctr: number;
-    roas: number;
-    startDate: string;
-    endDate: string;
-    dailySeries: DailyPoint[];
-  }>;
+  campaigns: SharedCampaignItem[];
 }
 
 export interface SharedSnapshot {
