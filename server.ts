@@ -16,7 +16,7 @@ if (!getApps().length) {
 }
 
 const adminAuth = getAuth();
-const BOOTSTRAP_ADMIN_EMAIL = 'hridoy.az789@gmail.com';
+const BOOTSTRAP_ADMIN_EMAILS = new Set(['hridoy.az789@gmail.com', 'bunonghar17@gmail.com']);
 const META_GRAPH_VERSION = 'v21.0';
 const META_GRAPH_BASE = `https://graph.facebook.com/${META_GRAPH_VERSION}`;
 
@@ -46,7 +46,7 @@ const requirePermission = (allowedPerms: string[]) => {
       }
 
       const emailLower = decoded.email.toLowerCase();
-      if (emailLower === BOOTSTRAP_ADMIN_EMAIL.toLowerCase()) {
+      if (BOOTSTRAP_ADMIN_EMAILS.has(emailLower)) {
         req.user = decoded;
         next();
         return;

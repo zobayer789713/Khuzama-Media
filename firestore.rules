@@ -43,7 +43,8 @@ service cloud.firestore {
     }
 
     function isSuperAdmin() {
-      return isVerifiedUser() && request.auth.token.email.lower() == 'hridoy.az789@gmail.com';
+      return isVerifiedUser() &&
+        request.auth.token.email.lower() in ['hridoy.az789@gmail.com', 'bunonghar17@gmail.com'];
     }
 
     function hasTeamUserDoc() {
@@ -420,7 +421,7 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt && (
           (
             hasPerm('manageUsers') &&
-            (emailId != 'hridoy.az789@gmail.com' || isSuperAdmin()) &&
+            (!(emailId in ['hridoy.az789@gmail.com', 'bunonghar17@gmail.com']) || isSuperAdmin()) &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'displayName', 'role', 'status', 'permissions', 'notes', 'updatedAt'
             ]) &&
@@ -436,7 +437,7 @@ service cloud.firestore {
         );
       allow delete: if hasPerm('manageUsers') &&
         isValidEmailId(emailId) &&
-        emailId != 'hridoy.az789@gmail.com';
+        !(emailId in ['hridoy.az789@gmail.com', 'bunonghar17@gmail.com']);
     }
 
     match /clients/{clientId} {

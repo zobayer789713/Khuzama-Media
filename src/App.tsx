@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Bell, LogIn, Search, Settings, ShieldAlert, UserX } from 'lucide-react';
+import { Bell, Search, Settings, ShieldAlert, UserX } from 'lucide-react';
 import { AuthProvider, useAuth } from './lib/authContext';
 import { ThemeProvider, ThemeToggleButton } from './lib/themeContext';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -12,6 +12,7 @@ import { UsersView } from './components/UsersView';
 import { ActivityLogView } from './components/ActivityLogView';
 import { ClientSharePortal } from './components/ClientSharePortal';
 import { SettingsModal } from './components/SettingsModal';
+import { EmailVerificationGate, LoginScreen } from './components/LoginScreen';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAComponents';
 import {
   filterAndDeduplicateTargetAccounts,
@@ -45,7 +46,7 @@ import type {
 } from './types';
 
 const AdminWorkspace: React.FC = () => {
-  const { user, loading, hasAccess, isSuspended, teamUser, can, authError, signIn, signOut } = useAuth();
+  const { user, loading, hasAccess, isSuspended, needsEmailVerification, teamUser, can, signOut } = useAuth();
   const [section, setSection] = useState<AdminSection>('dashboard');
   const [navAccountId, setNavAccountId] = useState<string | undefined>(undefined);
   const [navPageId, setNavPageId] = useState<string | undefined>(undefined);
@@ -215,47 +216,11 @@ const AdminWorkspace: React.FC = () => {
   }
 
   if (!user) {
-    return (
-      <div className="min-h-screen bg-[#F4F7FB] dark:bg-slate-950 flex items-center justify-center p-6 relative overflow-hidden">
-        <div className="pointer-events-none absolute -top-32 -left-32 h-96 w-96 rounded-full bg-blue-500/10 blur-3xl" />
-        <div className="pointer-events-none absolute -bottom-32 -right-32 h-96 w-96 rounded-full bg-indigo-500/10 blur-3xl" />
+    return <LoginScreen />;
+  }
 
-        <div className="relative w-full max-w-md rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-8 shadow-xl text-center">
-          <div className="absolute right-5 top-5">
-            <ThemeToggleButton />
-          </div>
-
-          <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-gradient-to-br from-[#1877F2] to-indigo-600 text-white shadow-md shadow-blue-500/20">
-            <svg viewBox="0 0 36 36" className="h-8 w-8" fill="none" stroke="currentColor" strokeWidth="2.6">
-              <path d="M8 21c0-4 2.8-7.5 6.4-7.5 2.2 0 3.7 1.2 5.1 3.3 1.4-2.1 2.9-3.3 5.1-3.3C28.2 13.5 31 17 31 21c0 2.9-1.8 4.7-4.2 4.7-2 0-3.3-1.1-4.6-2.9L19.5 19l-2.7 3.8c-1.3 1.8-2.6 2.9-4.6 2.9-2.4 0-4.2-1.8-4.2-4.7z" strokeLinecap="round" strokeLinejoin="round" />
-            </svg>
-          </div>
-          <h1 className="mt-5 text-2xl font-bold text-slate-900 dark:text-white tracking-tight">Khuzama Media</h1>
-          <p className="mt-2 text-sm text-slate-500 dark:text-slate-400">
-            Sign in with your authorized Google account to access Meta Ad Accounts, spending limits, and campaign reports.
-          </p>
-
-          {authError && (
-            <div className="mt-4 rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/50 p-3 text-xs text-red-700 dark:text-red-300 text-left">
-              {authError}
-            </div>
-          )}
-
-          <button
-            type="button"
-            onClick={signIn}
-            className="mt-6 w-full inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-[#1877F2] to-indigo-600 px-5 py-3 text-sm font-semibold text-white shadow-md shadow-blue-500/20 hover:brightness-110 transition-all"
-          >
-            <LogIn className="h-4 w-4" />
-            Sign in with Google
-          </button>
-
-          <div className="mt-4 flex justify-center">
-            <PWAInstallButton />
-          </div>
-        </div>
-      </div>
-    );
+  if (needsEmailVerification) {
+    return <EmailVerificationGate />;
   }
 
   if (!hasAccess) {

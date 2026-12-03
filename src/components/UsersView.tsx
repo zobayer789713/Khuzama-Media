@@ -14,7 +14,7 @@ import {
   UserX,
   X,
 } from 'lucide-react';
-import { BOOTSTRAP_ADMIN_EMAIL, useAuth } from '../lib/authContext';
+import { isBootstrapAdminEmail, useAuth } from '../lib/authContext';
 import {
   countEnabledPermissions,
   EMPTY_PERMISSIONS,
@@ -162,7 +162,7 @@ export const UsersView: React.FC<UsersViewProps> = ({ teamUsers, searchQuery }) 
   };
 
   const handleToggleStatus = async (target: TeamUser) => {
-    const isOwner = target.email.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL.toLowerCase();
+    const isOwner = isBootstrapAdminEmail(target.email);
     if (isOwner) {
       setBannerError('The primary workspace owner cannot be suspended.');
       return;
@@ -189,7 +189,7 @@ export const UsersView: React.FC<UsersViewProps> = ({ teamUsers, searchQuery }) 
   };
 
   const handleDelete = async (target: TeamUser) => {
-    if (target.email.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL.toLowerCase()) {
+    if (isBootstrapAdminEmail(target.email)) {
       setBannerError('The primary workspace owner cannot be deleted.');
       return;
     }
@@ -377,7 +377,7 @@ export const UsersView: React.FC<UsersViewProps> = ({ teamUsers, searchQuery }) 
       ) : (
         <div className="space-y-4">
           {filteredUsers.map((member) => {
-            const isOwner = member.email.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL.toLowerCase();
+            const isOwner = isBootstrapAdminEmail(member.email);
             const isSelf = member.email.toLowerCase() === currentUserEmail;
             const canEditMember = !isOwner || isSuperAdmin;
             const enabledList = PERMISSION_DEFINITIONS.filter((def) => member.permissions[def.key]);
@@ -607,7 +607,7 @@ export const UsersView: React.FC<UsersViewProps> = ({ teamUsers, searchQuery }) 
                 </label>
                 <select
                   value={status}
-                  disabled={editingUser?.email.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL.toLowerCase()}
+                  disabled={isBootstrapAdminEmail(editingUser?.email)}
                   onChange={(e) => setStatus(e.target.value as TeamUserStatus)}
                   className={inputCls}
                 >

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Check, CheckCircle2, LogOut, RefreshCw, Shield, ShieldAlert, X } from 'lucide-react';
+import { Check, CheckCircle2, KeyRound, LogOut, RefreshCw, Shield, ShieldAlert, X } from 'lucide-react';
 import { useAuth } from '../lib/authContext';
 import { PERMISSION_DEFINITIONS, ROLE_LABELS } from '../lib/permissions';
 import { fetchMetaStatus } from '../services/firestoreService';
@@ -11,9 +11,15 @@ interface SettingsModalProps {
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose }) => {
-  const { user, teamUser, permissions, isSuperAdmin, can, signOut } = useAuth();
+  const { user, teamUser, permissions, isSuperAdmin, hasPasswordProvider, linkOrUpdatePassword, can, signOut } =
+    useAuth();
   const [status, setStatus] = useState<MetaApiStatus | null>(null);
   const [checking, setChecking] = useState(false);
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [pwBusy, setPwBusy] = useState(false);
+  const [pwError, setPwError] = useState<string | null>(null);
+  const [pwSuccess, setPwSuccess] = useState<string | null>(null);
 
   const canCheckMeta = isSuperAdmin || can('manageAdAccounts') || can('manageCampaigns');
 
@@ -34,7 +40,41 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose }) =
     if (open && canCheckMeta) void checkStatus();
   }, [open, canCheckMeta]);
 
+  useEffect(() => {
+    if (!open) {
+      setNewPassword('');
+      setConfirmPassword('');
+      setPwError(null);
+      setPwSuccess(null);
+    }
+  }, [open]);
+
   if (!open) return null;
+
+  const handleSavePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPwError(null);
+    setPwSuccess(null);
+    if (newPassword.length < 6) {
+      setPwError('Password must be at least 6 characters.');
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setPwError('Passwords do not match.');
+      return;
+    }
+    setPwBusy(true);
+    try {
+      await linkOrUpdatePassword(newPassword);
+      setNewPassword('');
+      setConfirmPassword('');
+      setPwSuccess(`Password saved. You can now sign in anytime using ${user?.email} and this password.`);
+    } catch (err: any) {
+      setPwError(err?.message || 'Unable to save password.');
+    } finally {
+      setPwBusy(false);
+    }
+  };
 
   const activeRoleLabel = isSuperAdmin
     ? 'Workspace Owner (Full Access)'
@@ -120,6 +160,71 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose }) =
             </p>
           )}
         </div>
+
+        {/* Email + Password Login Setup */}
+        <form
+          onSubmit={handleSavePassword}
+          className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-3"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <h4 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+              <KeyRound className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+              Gmail &amp; Password Login
+            </h4>
+            <span
+              className={`rounded-md px-2 py-0.5 text-[10px] font-bold uppercase ${
+                hasPasswordProvider
+                  ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              {hasPasswordProvider ? 'Password Linked' : 'Google Only'}
+            </span>
+          </div>
+          <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+            {hasPasswordProvider
+              ? `Update the password used alongside ${user?.email} on the Email & Password sign-in tab.`
+              : `Set a password for ${user?.email} so you can log in directly with your Gmail & password in addition to One-Click Google Sign-In.`}
+          </p>
+
+          {pwError && (
+            <div className="rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/50 px-3 py-2 text-xs text-red-700 dark:text-red-300">
+              {pwError}
+            </div>
+          )}
+          {pwSuccess && (
+            <div className="rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/50 px-3 py-2 text-xs text-emerald-800 dark:text-emerald-300">
+              {pwSuccess}
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <input
+              type="password"
+              value={newPassword}
+              onChange={(e) => setNewPassword(e.target.value)}
+              placeholder="New password (6+ chars)"
+              autoComplete="new-password"
+              className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 px-3 py-2 text-xs text-slate-900 dark:text-white placeholder:text-slate-400 focus:bg-white dark:focus:bg-slate-800 focus:border-blue-500 focus:outline-none"
+            />
+            <input
+              type="password"
+              value={confirmPassword}
+              onChange={(e) => setConfirmPassword(e.target.value)}
+              placeholder="Confirm password"
+              autoComplete="new-password"
+              className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 px-3 py-2 text-xs text-slate-900 dark:text-white placeholder:text-slate-400 focus:bg-white dark:focus:bg-slate-800 focus:border-blue-500 focus:outline-none"
+            />
+          </div>
+
+          <button
+            type="submit"
+            disabled={pwBusy}
+            className="rounded-xl bg-slate-900 dark:bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 dark:hover:bg-blue-700 disabled:opacity-60"
+          >
+            {pwBusy ? 'Saving…' : hasPasswordProvider ? 'Update Password' : 'Set Password for Gmail Login'}
+          </button>
+        </form>
 
         {/* Meta Marketing API Server Status (only for Meta API authorized roles) */}
         {canCheckMeta && (
