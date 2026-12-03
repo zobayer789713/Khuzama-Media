@@ -56,6 +56,26 @@ export function formatDateTime(date: Date | string | null | undefined): string {
   return `${formatDateShort(d)} · ${d.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' })}`;
 }
 
+export function formatScheduleDateTime(value: string | null | undefined, emptyLabel = '—'): string {
+  const raw = (value || '').trim();
+  if (!raw) return emptyLabel;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+    const d = new Date(`${raw}T00:00:00`);
+    return Number.isNaN(d.getTime()) ? raw : formatDateShort(d);
+  }
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return raw;
+  return `${formatDateShort(d)} · ${d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}`;
+}
+
+export function formatScheduleTimeOnly(value: string | null | undefined): string {
+  const raw = (value || '').trim();
+  if (!raw || /^\d{4}-\d{2}-\d{2}$/.test(raw)) return '';
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
+}
+
 export function buildShareUrl(token: string): string {
   if (typeof window === 'undefined') return `/?share=${token}`;
   return `${window.location.origin}/?share=${encodeURIComponent(token)}`;

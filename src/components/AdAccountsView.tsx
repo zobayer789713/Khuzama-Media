@@ -31,8 +31,8 @@ import {
 } from '../services/firestoreService';
 import { ShareLinkModal } from './ShareLinkModal';
 import { useAuth } from '../lib/authContext';
-import { computeCampaignProfit, findExtraNonTargetAccounts, resolveAccountRates } from '../lib/accountFilters';
-import { formatBdt, formatCurrency, formatDateShort, formatDateTime, formatTimeExact } from '../lib/format';
+import { findExtraNonTargetAccounts } from '../lib/accountFilters';
+import { formatCurrency, formatDateShort, formatDateTime, formatNumber, formatTimeExact } from '../lib/format';
 import type {
   AccountStatus,
   AdAccount,
@@ -69,11 +69,11 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
   clients,
   history,
   sharedLinks,
-  pricing,
+  pricing: _pricing,
   searchQuery,
   initialAccountId,
 }) => {
-  const { can } = useAuth();
+  const { can, isAdmin } = useAuth();
   const canManageAccounts = can('manageAdAccounts');
   const canShareLinks = can('manageShareLinks');
   const extraAccounts = findExtraNonTargetAccounts(allAccounts);
@@ -123,6 +123,8 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
         accountName: res.account.accountName,
         status: res.account.status,
         amountSpent: res.account.amountSpent,
+        outstandingBalance: res.account.outstandingBalance,
+        activeCampaignCount: res.account.activeCampaignCount,
         spentToday: res.account.spentToday,
         spentThisMonth: res.account.spentThisMonth,
         metaActualSpendCap: res.account.metaActualSpendCap,
@@ -160,6 +162,8 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
           accountName: res.account.accountName,
           status: res.account.status,
           amountSpent: res.account.amountSpent,
+          outstandingBalance: res.account.outstandingBalance,
+          activeCampaignCount: res.account.activeCampaignCount,
           spentToday: res.account.spentToday,
           spentThisMonth: res.account.spentThisMonth,
           metaActualSpendCap: res.account.metaActualSpendCap,
@@ -260,6 +264,8 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
         metaAccountId: res.account.metaAccountId,
         spendingLimit: res.account.spendingLimit,
         amountSpent: res.account.amountSpent,
+        outstandingBalance: res.account.outstandingBalance,
+        activeCampaignCount: res.account.activeCampaignCount,
         spentToday: res.account.spentToday,
         spentThisMonth: res.account.spentThisMonth,
         status: res.account.status,
@@ -283,20 +289,22 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
   const handleSubmitAdjustment = async (e: React.FormEvent) => {
     e.preventDefault();
     if (modal?.type !== 'adjust') return;
-    const { account, action } = modal;
+    const account = accounts.find((a) => a.id === modal.account.id) || modal.account;
+    const action = modal.action;
     const rawVal = Number(adjustAmount);
     if (!Number.isFinite(rawVal) || rawVal <= 0) {
       setBannerError('Please enter a valid positive USD amount.');
       return;
     }
 
-    let nextLimit = account.spendingLimit;
+    const deltaUsd = Number(rawVal.toFixed(2));
+    let nextLimit = Number(account.spendingLimit.toFixed(2));
     if (action === 'Increase') {
-      nextLimit = adjustMode === 'delta' ? account.spendingLimit + rawVal : rawVal;
+      nextLimit = adjustMode === 'delta' ? Number((account.spendingLimit + deltaUsd).toFixed(2)) : deltaUsd;
     } else if (action === 'Decrease') {
-      nextLimit = adjustMode === 'delta' ? account.spendingLimit - rawVal : rawVal;
+      nextLimit = adjustMode === 'delta' ? Number((account.spendingLimit - deltaUsd).toFixed(2)) : deltaUsd;
     } else if (action === 'Pull Back') {
-      nextLimit = Math.max(account.amountSpent, account.spendingLimit - rawVal);
+      nextLimit = Number(Math.max(account.amountSpent, account.spendingLimit - deltaUsd).toFixed(2));
     }
 
     if (nextLimit < 0) {
@@ -313,7 +321,7 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
     }
     if (nextLimit < account.amountSpent) {
       setBannerError(
-        `Cannot set spending limit (${formatCurrency(nextLimit)}) below already spent amount (${formatCurrency(account.amountSpent)}).`
+        `Cannot set spending limit (${formatCurrency(nextLimit, 'USD')}) below already spent amount (${formatCurrency(account.amountSpent, 'USD')}).`
       );
       return;
     }
@@ -323,9 +331,14 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
     try {
       let syncMode: 'meta_api' | 'internal_allocation' = 'internal_allocation';
       let extraNote = adjustNotes.trim();
+      let finalNewLimit = nextLimit;
+
       if (account.sourceType === 'meta_api') {
-        const metaRes = await updateMetaSpendCapApi(account.metaAccountId, nextLimit, account.currency);
+        const metaRes = await updateMetaSpendCapApi(account.metaAccountId, nextLimit, account.currency || 'USD');
         syncMode = metaRes.mode;
+        if (metaRes.metaSynced && typeof metaRes.confirmedSpendCap === 'number' && metaRes.confirmedSpendCap > 0) {
+          finalNewLimit = Number(metaRes.confirmedSpendCap.toFixed(2));
+        }
         if (!metaRes.metaSynced && metaRes.metaError) {
           extraNote = extraNote ? `${extraNote} (${metaRes.metaError})` : metaRes.metaError;
         }
@@ -333,7 +346,7 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
 
       await adjustAdAccountLimit({
         account,
-        newLimit: nextLimit,
+        newLimit: finalNewLimit,
         updateType: action,
         syncMode,
         notes: extraNote,
@@ -343,7 +356,7 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
       setAdjustNotes('');
       setModal(null);
       setBannerSuccess(
-        `${action} applied to ${account.accountName}: ${formatCurrency(account.spendingLimit)} -> ${formatCurrency(nextLimit)}.`
+        `${action} applied to ${account.accountName} (${account.metaAccountId}): ${formatCurrency(account.spendingLimit, 'USD')} -> ${formatCurrency(finalNewLimit, 'USD')}.`
       );
     } catch (err: any) {
       setBannerError(err?.message || 'Failed to update spending limit.');
@@ -659,13 +672,15 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
         const totalSpendingLimit = accounts.reduce((sum, a) => sum + a.spendingLimit, 0);
         const totalAmountSpent = accounts.reduce((sum, a) => sum + a.amountSpent, 0);
         const totalRemainingSpending = accounts.reduce((sum, a) => sum + Math.max(0, a.remainingLimit), 0);
+        const totalOutstandingBalance = accounts.reduce((sum, a) => sum + Number(a.outstandingBalance || 0), 0);
+        const totalActiveCampaigns = accounts.reduce((sum, a) => sum + Number(a.activeCampaignCount || 0), 0);
         const totalSpentToday = accounts.reduce((sum, a) => sum + (a.spentToday || 0), 0);
         const totalSpentThisMonth = accounts.reduce((sum, a) => sum + (a.spentThisMonth || 0), 0);
         const remainingPct =
           totalSpendingLimit > 0 ? Math.max(0, Math.round((totalRemainingSpending / totalSpendingLimit) * 100)) : 0;
 
         return (
-          <section className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+          <section className={`grid grid-cols-2 ${isAdmin ? 'lg:grid-cols-5' : 'lg:grid-cols-4'} gap-4`}>
             <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs">
               <div className="text-xs font-medium text-slate-500 dark:text-slate-400">Total Spending Limit</div>
               <div className="mt-1.5 text-2xl font-bold text-slate-900 dark:text-white tabular-nums font-mono">
@@ -682,7 +697,7 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
                 {formatCurrency(totalAmountSpent)}
               </div>
               <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                Total consumed so far
+                Month: {formatCurrency(totalSpentThisMonth)} · Today: {formatCurrency(totalSpentToday)}
               </div>
             </div>
 
@@ -696,15 +711,27 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
               </div>
             </div>
 
-            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs">
-              <div className="text-xs font-medium text-slate-500 dark:text-slate-400">This Month / Today</div>
-              <div className="mt-1.5 text-2xl font-bold text-slate-900 dark:text-white tabular-nums font-mono">
-                {formatCurrency(totalSpentThisMonth)}
+            <div className="rounded-2xl border border-emerald-200/80 dark:border-emerald-900/60 bg-emerald-50/50 dark:bg-emerald-950/20 p-4 shadow-xs">
+              <div className="text-xs font-medium text-emerald-700 dark:text-emerald-300">Active Campaigns</div>
+              <div className="mt-1.5 text-2xl font-bold text-emerald-700 dark:text-emerald-400 tabular-nums font-mono">
+                {formatNumber(totalActiveCampaigns)}
               </div>
-              <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                Today: {formatCurrency(totalSpentToday)}
+              <div className="mt-0.5 text-[11px] text-emerald-700/80 dark:text-emerald-300/80 tabular-nums">
+                Currently running across accounts
               </div>
             </div>
+
+            {isAdmin && (
+              <div className="rounded-2xl border border-violet-200/80 dark:border-violet-900/60 bg-violet-50/70 dark:bg-violet-950/30 p-4 shadow-xs">
+                <div className="text-xs font-medium text-violet-700 dark:text-violet-300">Outstanding Balance</div>
+                <div className="mt-1.5 text-2xl font-bold text-violet-700 dark:text-violet-300 tabular-nums font-mono">
+                  {formatCurrency(totalOutstandingBalance)}
+                </div>
+                <div className="mt-0.5 text-[11px] text-violet-600/80 dark:text-violet-400/80 tabular-nums">
+                  Admin-only Meta billing balance
+                </div>
+              </div>
+            )}
           </section>
         );
       })()}
@@ -805,25 +832,6 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
                       <span className="font-mono text-slate-600 dark:text-slate-300">{acc.metaAccountId}</span>
                       <span aria-hidden="true">·</span>
                       <span>{acc.sourceType === 'meta_api' ? 'Meta API Synced' : 'Internal Allocation'}</span>
-                      <span aria-hidden="true">·</span>
-                      {(() => {
-                        const r = resolveAccountRates(acc, pricing);
-                        const p = computeCampaignProfit(acc.amountSpent, r.buyingRate, r.sellingRate);
-                        return (
-                          <span className="tabular-nums">
-                            Buy {formatBdt(r.buyingRate)} · Sell {formatBdt(r.sellingRate)} ·{' '}
-                            <strong
-                              className={
-                                p.profitBdt >= 0
-                                  ? 'text-emerald-700 dark:text-emerald-400'
-                                  : 'text-red-600 dark:text-red-400'
-                              }
-                            >
-                              Profit {formatBdt(p.profitBdt)}
-                            </strong>
-                          </span>
-                        );
-                      })()}
                     </div>
 
                     <div className="pt-1 flex flex-wrap items-center gap-3 text-[11px] text-slate-500 dark:text-slate-400">
@@ -845,7 +853,7 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
                   </div>
 
                   {/* Middle: Financial Metrics & Progress */}
-                  <div className="flex-1 grid grid-cols-3 gap-4 items-center">
+                  <div className={`flex-1 grid grid-cols-2 sm:grid-cols-3 ${isAdmin ? 'xl:grid-cols-5' : 'xl:grid-cols-4'} gap-3 items-stretch`}>
                     <div className="rounded-xl bg-slate-50/80 dark:bg-slate-800/50 p-3">
                       <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Total Spending Limit</div>
                       <div className="mt-0.5 text-base sm:text-lg font-bold text-slate-900 dark:text-white tabular-nums">
@@ -873,8 +881,28 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
                         {Math.max(0, 100 - pct)}% remaining
                       </div>
                     </div>
+                    <div className="rounded-xl bg-emerald-50/60 dark:bg-emerald-950/30 p-3">
+                      <div className="text-[11px] font-medium text-emerald-700/90 dark:text-emerald-300">Active Campaigns</div>
+                      <div className="mt-0.5 text-base sm:text-lg font-bold text-emerald-700 dark:text-emerald-400 tabular-nums">
+                        {formatNumber(acc.activeCampaignCount ?? 0)}
+                      </div>
+                      <div className="mt-0.5 text-[10px] text-emerald-700/75 dark:text-emerald-300/75">
+                        Running now
+                      </div>
+                    </div>
+                    {isAdmin && (
+                      <div className="rounded-xl border border-violet-200/70 dark:border-violet-900/50 bg-violet-50/70 dark:bg-violet-950/30 p-3">
+                        <div className="text-[11px] font-medium text-violet-700 dark:text-violet-300">Outstanding Balance</div>
+                        <div className="mt-0.5 text-base sm:text-lg font-bold text-violet-700 dark:text-violet-300 tabular-nums font-mono">
+                          {formatCurrency(acc.outstandingBalance ?? 0, acc.currency)}
+                        </div>
+                        <div className="mt-0.5 text-[10px] text-violet-600/80 dark:text-violet-400/80">
+                          Admin only
+                        </div>
+                      </div>
+                    )}
 
-                    <div className="col-span-3">
+                    <div className="col-span-full">
                       <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 mb-1.5">
                         <span>Budget utilization</span>
                         <span className="tabular-nums font-mono font-semibold text-slate-700 dark:text-slate-300">
@@ -1074,7 +1102,7 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
                 type="text"
                 value={formClientName}
                 onChange={(e) => setFormClientName(e.target.value)}
-                placeholder="e.g. Zarvi Studio"
+                placeholder="e.g. Style Bazar"
                 className={inputCls}
               />
             </div>
@@ -1262,129 +1290,177 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
       )}
 
       {/* Modal: Increase / Decrease / Pull Back */}
-      {modal?.type === 'adjust' && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-4">
-          <form
-            onSubmit={handleSubmitAdjustment}
-            className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-2xl space-y-4"
-          >
-            <div className="flex items-center justify-between">
-              <div>
-                <h3 className="text-lg font-bold text-slate-900 dark:text-white">
-                  {modal.action === 'Pull Back' ? 'Pull Back Budget' : `${modal.action} Spending Limit`}
-                </h3>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  {modal.account.accountName} · {modal.account.clientName}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setModal(null)}
-                className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+      {modal?.type === 'adjust' &&
+        (() => {
+          const targetAcc = accounts.find((a) => a.id === modal.account.id) || modal.account;
+          const parsedVal = Number(adjustAmount);
+          const hasValidVal = Number.isFinite(parsedVal) && parsedVal > 0;
+          const deltaPreview = hasValidVal ? Number(parsedVal.toFixed(2)) : 0;
+          let previewLimit = targetAcc.spendingLimit;
+          if (hasValidVal) {
+            if (modal.action === 'Increase') {
+              previewLimit = adjustMode === 'delta' ? targetAcc.spendingLimit + deltaPreview : deltaPreview;
+            } else if (modal.action === 'Decrease') {
+              previewLimit = adjustMode === 'delta' ? targetAcc.spendingLimit - deltaPreview : deltaPreview;
+            } else {
+              previewLimit = Math.max(targetAcc.amountSpent, targetAcc.spendingLimit - deltaPreview);
+            }
+          }
+          previewLimit = Math.max(0, Number(previewLimit.toFixed(2)));
+          const previewRemaining = Number((previewLimit - targetAcc.amountSpent).toFixed(2));
+          const previewDelta = Number((previewLimit - targetAcc.spendingLimit).toFixed(2));
+
+          return (
+            <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-4">
+              <form
+                onSubmit={handleSubmitAdjustment}
+                className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-2xl space-y-4"
               >
-                <X className="h-5 w-5" />
-              </button>
-            </div>
-
-            <div className="grid grid-cols-3 gap-3 rounded-xl bg-slate-50 dark:bg-slate-800/70 p-3.5 text-xs">
-              <div>
-                <div className="text-slate-500 dark:text-slate-400">Current Limit</div>
-                <div className="mt-0.5 font-bold text-slate-900 dark:text-white tabular-nums">
-                  {formatCurrency(modal.account.spendingLimit)}
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <h3 className="text-lg font-bold text-slate-900 dark:text-white">
+                      {modal.action === 'Pull Back' ? 'Pull Back Budget' : `${modal.action} Spending Limit`}
+                    </h3>
+                    <p className="text-xs font-semibold text-blue-700 dark:text-blue-400 mt-0.5">
+                      {targetAcc.accountName} · <span className="font-mono">{targetAcc.metaAccountId}</span>
+                    </p>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                      Updates ONLY this single Ad Account in USD ($)
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setModal(null)}
+                    className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                  >
+                    <X className="h-5 w-5" />
+                  </button>
                 </div>
-              </div>
-              <div>
-                <div className="text-slate-500 dark:text-slate-400">Spent</div>
-                <div className="mt-0.5 font-bold text-slate-800 dark:text-slate-200 tabular-nums">
-                  {formatCurrency(modal.account.amountSpent)}
+
+                <div className="grid grid-cols-3 gap-3 rounded-xl bg-slate-50 dark:bg-slate-800/70 p-3.5 text-xs">
+                  <div>
+                    <div className="text-slate-500 dark:text-slate-400">Current Limit</div>
+                    <div className="mt-0.5 font-bold text-slate-900 dark:text-white tabular-nums">
+                      {formatCurrency(targetAcc.spendingLimit, 'USD')}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-slate-500 dark:text-slate-400">Spent</div>
+                    <div className="mt-0.5 font-bold text-slate-800 dark:text-slate-200 tabular-nums">
+                      {formatCurrency(targetAcc.amountSpent, 'USD')}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-slate-500 dark:text-slate-400">Remaining</div>
+                    <div className="mt-0.5 font-bold text-blue-700 dark:text-blue-400 tabular-nums">
+                      {formatCurrency(targetAcc.remainingLimit, 'USD')}
+                    </div>
+                  </div>
                 </div>
-              </div>
-              <div>
-                <div className="text-slate-500 dark:text-slate-400">Remaining</div>
-                <div className="mt-0.5 font-bold text-blue-700 dark:text-blue-400 tabular-nums">
-                  {formatCurrency(modal.account.remainingLimit)}
+
+                {modal.action !== 'Pull Back' && (
+                  <div className="flex rounded-xl bg-slate-100 dark:bg-slate-800 p-1">
+                    <button
+                      type="button"
+                      onClick={() => setAdjustMode('delta')}
+                      className={`flex-1 rounded-lg py-1.5 text-xs font-semibold transition-colors ${
+                        adjustMode === 'delta'
+                          ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
+                          : 'text-slate-600 dark:text-slate-400'
+                      }`}
+                    >
+                      {modal.action} By USD ($)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAdjustMode('absolute')}
+                      className={`flex-1 rounded-lg py-1.5 text-xs font-semibold transition-colors ${
+                        adjustMode === 'absolute'
+                          ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
+                          : 'text-slate-600 dark:text-slate-400'
+                      }`}
+                    >
+                      Set New Total (USD)
+                    </button>
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    {modal.action === 'Pull Back'
+                      ? 'Amount to Pull Back (USD $)'
+                      : adjustMode === 'delta'
+                        ? 'Amount to Add / Subtract (USD $)'
+                        : 'New Total Spending Limit (USD $)'}
+                  </label>
+                  <input
+                    required
+                    type="number"
+                    min="0.01"
+                    step="0.01"
+                    max={modal.action === 'Pull Back' ? Math.max(0.01, targetAcc.remainingLimit) : undefined}
+                    value={adjustAmount}
+                    onChange={(e) => setAdjustAmount(e.target.value)}
+                    placeholder="e.g. 50"
+                    className={`${inputCls} tabular-nums`}
+                  />
                 </div>
-              </div>
-            </div>
 
-            {modal.action !== 'Pull Back' && (
-              <div className="flex rounded-xl bg-slate-100 dark:bg-slate-800 p-1">
-                <button
-                  type="button"
-                  onClick={() => setAdjustMode('delta')}
-                  className={`flex-1 rounded-lg py-1.5 text-xs font-semibold transition-colors ${
-                    adjustMode === 'delta'
-                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
-                      : 'text-slate-600 dark:text-slate-400'
-                  }`}
-                >
-                  {modal.action} By Amount
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setAdjustMode('absolute')}
-                  className={`flex-1 rounded-lg py-1.5 text-xs font-semibold transition-colors ${
-                    adjustMode === 'absolute'
-                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
-                      : 'text-slate-600 dark:text-slate-400'
-                  }`}
-                >
-                  Set New Total Limit
-                </button>
-              </div>
-            )}
+                {hasValidVal && (
+                  <div className="rounded-xl border border-blue-200/80 dark:border-blue-900/60 bg-blue-50/70 dark:bg-blue-950/30 p-3 text-xs space-y-1">
+                    <div className="flex items-center justify-between text-slate-600 dark:text-slate-300">
+                      <span>Calculation (USD):</span>
+                      <span className="font-mono font-semibold tabular-nums">
+                        {formatCurrency(targetAcc.spendingLimit, 'USD')}{' '}
+                        {previewDelta >= 0 ? `+ ${formatCurrency(previewDelta, 'USD')}` : `- ${formatCurrency(Math.abs(previewDelta), 'USD')}`}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between font-bold text-slate-900 dark:text-white">
+                      <span>New Total Limit:</span>
+                      <span className="font-mono tabular-nums text-blue-700 dark:text-blue-400">
+                        {formatCurrency(previewLimit, 'USD')}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between text-slate-600 dark:text-slate-300">
+                      <span>New Remaining:</span>
+                      <span className="font-mono font-semibold tabular-nums">
+                        {formatCurrency(previewRemaining, 'USD')}
+                      </span>
+                    </div>
+                  </div>
+                )}
 
-            <div>
-              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                {modal.action === 'Pull Back'
-                  ? 'Amount to Pull Back (USD)'
-                  : adjustMode === 'delta'
-                    ? `Adjustment Amount (USD)`
-                    : 'New Spending Limit (USD)'}
-              </label>
-              <input
-                required
-                type="number"
-                min="0.01"
-                step="0.01"
-                max={modal.action === 'Pull Back' ? Math.max(0.01, modal.account.remainingLimit) : undefined}
-                value={adjustAmount}
-                onChange={(e) => setAdjustAmount(e.target.value)}
-                placeholder="e.g. 200"
-                className={`${inputCls} tabular-nums`}
-              />
-            </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Reason / Audit Note</label>
+                  <input
+                    type="text"
+                    value={adjustNotes}
+                    onChange={(e) => setAdjustNotes(e.target.value)}
+                    placeholder="Optional note recorded in permanent history"
+                    className={inputCls}
+                  />
+                </div>
 
-            <div>
-              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Reason / Audit Note</label>
-              <input
-                type="text"
-                value={adjustNotes}
-                onChange={(e) => setAdjustNotes(e.target.value)}
-                placeholder="Optional note recorded in permanent history"
-                className={inputCls}
-              />
+                <div className="flex justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setModal(null)}
+                    className="rounded-xl border border-slate-200 dark:border-slate-700 px-4 py-2 text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={formBusy}
+                    className="rounded-xl bg-blue-600 px-5 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
+                  >
+                    {formBusy ? 'Updating…' : `Confirm ${modal.action}`}
+                  </button>
+                </div>
+              </form>
             </div>
-
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => setModal(null)}
-                className="rounded-xl border border-slate-200 dark:border-slate-700 px-4 py-2 text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={formBusy}
-                className="rounded-xl bg-blue-600 px-5 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
-              >
-                {formBusy ? 'Updating…' : `Confirm ${modal.action}`}
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
+          );
+        })()}
 
       {/* Modal: Share Link Manager */}
       <ShareLinkModal

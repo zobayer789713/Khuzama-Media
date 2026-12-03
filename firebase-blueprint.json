@@ -35,11 +35,14 @@
     },
     "Client": {
       "title": "Client",
-      "description": "Agency client who owns assigned Ad Accounts and Facebook Pages.",
+      "description": "Agency client typed by Ad Account or Campaign Facebook Page with client-specific BDT selling rate and optional ordered merged page IDs.",
       "type": "object",
       "properties": {
         "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
         "name": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "clientType": { "type": "string", "enum": ["ad_account", "campaign_page"] },
+        "sellingRateBdt": { "type": "number" },
+        "mergedPageIds": { "type": "array" },
         "phone": { "type": "string", "maxLength": 40 },
         "email": { "type": "string", "maxLength": 200 },
         "notes": { "type": "string", "maxLength": 2000 },
@@ -50,7 +53,7 @@
     },
     "AdAccount": {
       "title": "AdAccount",
-      "description": "Meta Ad Account managed by the agency with spending limits and sync status.",
+      "description": "Meta Ad Account managed by the agency with spending limits, monthly spend breakdown, and sync status.",
       "type": "object",
       "properties": {
         "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
@@ -65,9 +68,12 @@
         "remainingLimit": { "type": "number" },
         "spentToday": { "type": "number" },
         "spentThisMonth": { "type": "number" },
+        "monthlySpend": { "type": "object" },
         "budgetEditsCount": { "type": "number" },
         "sourceType": { "type": "string", "enum": ["meta_api", "manual"] },
         "metaActualSpendCap": { "type": "number" },
+        "outstandingBalance": { "type": "number" },
+        "activeCampaignCount": { "type": "number" },
         "isDesignatedCampaignAccount": { "type": "boolean" },
         "dollarBuyingRate": { "type": "number" },
         "dollarSellingRate": { "type": "number" },
@@ -132,6 +138,8 @@
         "campaignName": { "type": "string", "minLength": 1, "maxLength": 200 },
         "status": { "type": "string", "enum": ["Active", "Paused", "Completed"] },
         "objective": { "type": "string", "maxLength": 100 },
+        "destinationType": { "type": "string", "maxLength": 60 },
+        "optimizationGoal": { "type": "string", "maxLength": 60 },
         "budget": { "type": "number" },
         "budgetType": { "type": "string", "enum": ["daily", "lifetime"] },
         "amountSpent": { "type": "number" },
@@ -161,15 +169,34 @@
       },
       "required": ["id", "pageId", "pageName", "campaignName", "status", "objective", "budget", "amountSpent", "impressions", "reach", "clicks", "results", "costPerResult", "sourceType", "createdAt", "updatedAt"]
     },
+    "DollarPurchase": {
+      "title": "DollarPurchase",
+      "description": "Timestamped USD purchase batch with exact USD bought and BDT buying rate for monthly profit calculation.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "purchaseDate": { "type": "string", "maxLength": 20 },
+        "monthKey": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}$", "maxLength": 10 },
+        "usdAmount": { "type": "number" },
+        "buyingRateBdt": { "type": "number" },
+        "totalCostBdt": { "type": "number" },
+        "notes": { "type": "string", "maxLength": 500 },
+        "createdByEmail": { "type": "string", "maxLength": 200 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "purchaseDate", "monthKey", "usdAmount", "buyingRateBdt", "totalCostBdt", "createdByEmail", "createdAt", "updatedAt"]
+    },
     "SharedLink": {
       "title": "SharedLink",
-      "description": "Admin-managed private share link metadata.",
+      "description": "Admin-managed private share link metadata, supporting merged multi-page campaign reports.",
       "type": "object",
       "properties": {
         "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
         "token": { "type": "string", "minLength": 24, "maxLength": 128 },
         "linkType": { "type": "string", "enum": ["ad_account", "campaign_report"] },
         "targetId": { "type": "string", "maxLength": 128 },
+        "mergedPageIds": { "type": "array" },
         "targetName": { "type": "string", "maxLength": 160 },
         "clientName": { "type": "string", "maxLength": 140 },
         "isActive": { "type": "boolean" },
@@ -230,7 +257,7 @@
     },
     "WorkspacePricing": {
       "title": "WorkspacePricing",
-      "description": "Dynamic agency default USD buying and client selling rates in BDT separated for Ad Accounts and Ad Campaigns.",
+      "description": "Agency default BDT rate configuration.",
       "type": "object",
       "properties": {
         "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
@@ -256,7 +283,7 @@
     },
     "/clients/{clientId}": {
       "schema": { "$ref": "#/entities/Client" },
-      "description": "Client profiles."
+      "description": "Client profiles typed by Ad Account or Campaign Facebook Page with client-specific BDT rates."
     },
     "/ad_accounts/{accountId}": {
       "schema": { "$ref": "#/entities/AdAccount" },
@@ -273,6 +300,10 @@
     "/campaigns/{campaignId}": {
       "schema": { "$ref": "#/entities/Campaign" },
       "description": "Meta advertising campaigns linked to Facebook Pages."
+    },
+    "/dollar_purchases/{purchaseId}": {
+      "schema": { "$ref": "#/entities/DollarPurchase" },
+      "description": "Timestamped USD buying batches for exact monthly dollar cost and profit tracking."
     },
     "/shared_links/{linkId}": {
       "schema": { "$ref": "#/entities/SharedLink" },
@@ -292,7 +323,7 @@
     },
     "/workspace_settings/{settingId}": {
       "schema": { "$ref": "#/entities/WorkspacePricing" },
-      "description": "Workspace configuration documents including dynamic dollar buying and selling rates."
+      "description": "Workspace configuration documents."
     }
   }
 }

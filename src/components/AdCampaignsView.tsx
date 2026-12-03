@@ -1,8 +1,11 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowUp,
   BarChart2,
   Calendar,
   Facebook,
+  Layers,
   Link2,
   Plus,
   RefreshCw,
@@ -20,21 +23,31 @@ import {
   syncAccountCampaignsToFirestore,
   updateCampaignStatus,
 } from '../services/firestoreService';
+import { PageAvatar } from './PageAvatar';
 import { TrendAreaChart } from './Charts';
 import { ShareLinkModal } from './ShareLinkModal';
 import { useAuth } from '../lib/authContext';
 import {
-  computeCampaignProfit,
+  DEFAULT_SELLING_RATE,
   findNonKhuzamaCampaigns,
   findNonKhuzamaPages,
   isKhuzamaCampaignAccount,
   KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID,
   KHUZAMA_CAMPAIGN_ACCOUNT_ID,
   KHUZAMA_CAMPAIGN_ACCOUNT_NAME,
-  resolveCampaignRates,
+  resolveCampaignResultMetric,
+  resolveClientForPage,
   sortCampaignsByPriority,
+  summarizeCampaignCostMetric,
 } from '../lib/accountFilters';
-import { formatBdt, formatCompact, formatCurrency, formatDateTime, formatNumber } from '../lib/format';
+import {
+  formatBdt,
+  formatCompact,
+  formatCurrency,
+  formatDateTime,
+  formatNumber,
+  formatScheduleDateTime,
+} from '../lib/format';
 import type {
   AdAccount,
   Campaign,
@@ -60,6 +73,10 @@ interface AdCampaignsViewProps {
 }
 
 type DateFilterPreset = 'all' | 'today' | 'yesterday' | 'last_7d' | 'last_30d' | 'this_month' | 'custom';
+
+const AUTO_CAMPAIGN_SYNC_COOLDOWN_MS = 3 * 60 * 1000;
+const AUTO_CAMPAIGN_SYNC_INTERVAL_MS = 5 * 60 * 1000;
+let lastAutoCampaignSyncAt = 0;
 
 const inputCls =
   'w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-blue-500 dark:focus:border-blue-400 focus:outline-none';
@@ -129,7 +146,15 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
   // Modals
   const [showAddPage, setShowAddPage] = useState(false);
   const [showAddCampaign, setShowAddCampaign] = useState(false);
-  const [sharePage, setSharePage] = useState<FacebookPage | null>(null);
+  const [shareConfig, setShareConfig] = useState<{
+    targetId: string;
+    targetName: string;
+    clientName: string;
+    mergedPageIds?: string[];
+  } | null>(null);
+  const [showMergeModal, setShowMergeModal] = useState(false);
+  const [mergeSelectedIds, setMergeSelectedIds] = useState<string[]>([]);
+  const [mergeClientLabel, setMergeClientLabel] = useState('');
   const [selectedCampaign, setSelectedCampaign] = useState<Campaign | null>(null);
 
   // Campaign detail date filter
@@ -152,7 +177,8 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
   const [cmpName, setCmpName] = useState('');
   const [cmpMetaId, setCmpMetaId] = useState('');
   const [cmpStatus, setCmpStatus] = useState<CampaignStatus>('Active');
-  const [cmpObjective, setCmpObjective] = useState('Messaging Conversations');
+  const [cmpObjective, setCmpObjective] = useState('OUTCOME_ENGAGEMENT');
+  const [cmpDestinationType, setCmpDestinationType] = useState<'MESSENGER' | 'WEBSITE' | 'LEAD_GENERATION'>('MESSENGER');
   const [cmpBudget, setCmpBudget] = useState('50');
   const [cmpBudgetType, setCmpBudgetType] = useState<'daily' | 'lifetime'>('daily');
   const [cmpSpent, setCmpSpent] = useState('0');
@@ -166,8 +192,6 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
   const [cmpPurchaseVal, setCmpPurchaseVal] = useState('0');
   const [cmpStartDate, setCmpStartDate] = useState(new Date().toISOString().slice(0, 10));
   const [cmpEndDate, setCmpEndDate] = useState('');
-  const [cmpBuyRate, setCmpBuyRate] = useState('');
-  const [cmpSellRate, setCmpSellRate] = useState('');
 
   useEffect(() => {
     if (initialPageId) {
@@ -183,6 +207,47 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
 
   const rawCampaignsList = allCampaigns ?? campaigns;
   const rawPagesList = allPages ?? pages;
+
+  const latestSyncInputsRef = useRef({ rawPagesList, rawCampaignsList, pricing });
+  latestSyncInputsRef.current = { rawPagesList, rawCampaignsList, pricing };
+
+  // Automatically pull newly launched campaigns and new Facebook Pages for Khuzama Media
+  useEffect(() => {
+    if (!canManageCampaigns) return;
+
+    const runSilentSync = async () => {
+      const now = Date.now();
+      if (now - lastAutoCampaignSyncAt < AUTO_CAMPAIGN_SYNC_COOLDOWN_MS) return;
+      lastAutoCampaignSyncAt = now;
+      setSyncing(true);
+      try {
+        await syncAccountCampaignsToFirestore({
+          adAccountId: KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID,
+          existingPages: latestSyncInputsRef.current.rawPagesList,
+          existingCampaigns: latestSyncInputsRef.current.rawCampaignsList,
+          pricing: latestSyncInputsRef.current.pricing,
+          datePreset: 'last_30d',
+        });
+      } catch {
+        // Silent background check; manual Sync button surfaces detailed diagnostics if needed
+      } finally {
+        setSyncing(false);
+      }
+    };
+
+    const initialTimer = window.setTimeout(() => {
+      void runSilentSync();
+    }, 600);
+
+    const intervalId = window.setInterval(() => {
+      void runSilentSync();
+    }, AUTO_CAMPAIGN_SYNC_INTERVAL_MS);
+
+    return () => {
+      window.clearTimeout(initialTimer);
+      window.clearInterval(intervalId);
+    };
+  }, [canManageCampaigns]);
 
   const nonKhuzamaStats = useMemo(() => {
     const extraCampaigns = findNonKhuzamaCampaigns(rawCampaignsList, rawPagesList);
@@ -201,13 +266,49 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
       return;
     }
     setCmpPageId(targetPage.id);
-    const resolved = resolveCampaignRates(
-      { dollarBuyingRate: null, dollarSellingRate: null, adAccountId: KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID },
-      pricing
-    );
-    setCmpBuyRate(String(resolved.buyingRate));
-    setCmpSellRate(String(resolved.sellingRate));
     setShowAddCampaign(true);
+  };
+
+  const openMergeModal = () => {
+    const initial = activePage
+      ? [activePage.id, ...pages.filter((p) => p.id !== activePage.id).slice(0, 1).map((p) => p.id)]
+      : pages.slice(0, 2).map((p) => p.id);
+    setMergeSelectedIds(initial);
+    setMergeClientLabel(activePage?.clientName || '');
+    setShowMergeModal(true);
+  };
+
+  const toggleMergePage = (pageId: string) => {
+    setMergeSelectedIds((prev) =>
+      prev.includes(pageId) ? prev.filter((id) => id !== pageId) : [...prev, pageId]
+    );
+  };
+
+  const moveMergePage = (index: number, dir: -1 | 1) => {
+    setMergeSelectedIds((prev) => {
+      const target = index + dir;
+      if (target < 0 || target >= prev.length) return prev;
+      const next = [...prev];
+      const tmp = next[index];
+      next[index] = next[target];
+      next[target] = tmp;
+      return next;
+    });
+  };
+
+  const handleConfirmMergeShare = () => {
+    if (mergeSelectedIds.length < 2) return;
+    const pageMap = new Map(pages.map((p) => [p.id, p]));
+    const orderedPages = mergeSelectedIds.map((id) => pageMap.get(id)).filter((p): p is FacebookPage => Boolean(p));
+    const joinedNames = orderedPages.map((p) => p.pageName).join(' + ');
+    const resolvedClient = mergeClientLabel.trim() || orderedPages[0]?.clientName || joinedNames;
+    setShowMergeModal(false);
+    setShareConfig({
+      targetId: mergeSelectedIds[0],
+      targetName: joinedNames,
+      clientName: resolvedClient,
+      mergedPageIds: mergeSelectedIds,
+    });
   };
 
   const pageAllCampaigns = useMemo(() => {
@@ -233,6 +334,19 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
     return sortCampaignsByPriority(filtered);
   }, [pageAllCampaigns, statusFilter, searchQuery]);
 
+  const pageById = useMemo(() => new Map(pages.map((p) => [p.id, p])), [pages]);
+
+  const getPageSellingRate = (pageId: string): number => {
+    const page = pageById.get(pageId);
+    if (page) {
+      const client = resolveClientForPage(page, clients);
+      if (client?.sellingRateBdt != null && Number(client.sellingRateBdt) >= 0) {
+        return Number(client.sellingRateBdt);
+      }
+    }
+    return DEFAULT_SELLING_RATE;
+  };
+
   const metrics = useMemo(() => {
     const spent = pageAllCampaigns.reduce((s, c) => s + c.amountSpent, 0);
     const impressions = pageAllCampaigns.reduce((s, c) => s + c.impressions, 0);
@@ -245,15 +359,13 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
     const purchaseVal = pageAllCampaigns.reduce((s, c) => s + c.purchaseValue, 0);
     const results = pageAllCampaigns.reduce((s, c) => s + c.results, 0);
 
-    let buyingCostBdt = 0;
-    let salesRevenueBdt = 0;
+    let clientBillBdt = 0;
     for (const cmp of pageAllCampaigns) {
-      const rates = resolveCampaignRates(cmp, pricing);
-      const calc = computeCampaignProfit(cmp.amountSpent, rates.buyingRate, rates.sellingRate);
-      buyingCostBdt += calc.buyingCostBdt;
-      salesRevenueBdt += calc.salesRevenueBdt;
+      const sellRate = getPageSellingRate(cmp.pageId);
+      clientBillBdt += Math.max(0, cmp.amountSpent) * sellRate;
     }
-    const profitBdt = salesRevenueBdt - buyingCostBdt;
+
+    const costSummary = summarizeCampaignCostMetric(pageAllCampaigns);
 
     return {
       spent,
@@ -267,20 +379,20 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
       purchaseVal,
       results,
       costPerResult: results > 0 ? spent / results : 0,
+      costSummary,
       cpm: impressions > 0 ? (spent / impressions) * 1000 : 0,
       cpc: clicks > 0 ? spent / clicks : 0,
       ctr: impressions > 0 ? (clicks / impressions) * 100 : 0,
       roas: spent > 0 && purchaseVal > 0 ? purchaseVal / spent : 0,
-      buyingCostBdt,
-      salesRevenueBdt,
-      profitBdt,
+      clientBillBdt,
     };
-  }, [pageAllCampaigns, pricing]);
+  }, [pageAllCampaigns, pages, clients]);
 
   const handleSyncFromMeta = async () => {
     setSyncing(true);
     setBannerError(null);
     setBannerSuccess(null);
+    lastAutoCampaignSyncAt = Date.now();
 
     try {
       const res = await syncAccountCampaignsToFirestore({
@@ -367,13 +479,6 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
       const purchases = Number(cmpPurchases || 0);
 
       const adAccountId = KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID;
-      const defaultRates = resolveCampaignRates(
-        { dollarBuyingRate: null, dollarSellingRate: null, adAccountId },
-        pricing
-      );
-      const parsedBuy = cmpBuyRate.trim() !== '' ? Math.max(0, Number(cmpBuyRate)) : defaultRates.buyingRate;
-      const parsedSell = cmpSellRate.trim() !== '' ? Math.max(0, Number(cmpSellRate)) : defaultRates.sellingRate;
-
       const today = cmpStartDate || new Date().toISOString().slice(0, 10);
       const results = msgs + leads + purchases || linkClicks || clicks;
       const initialSeries: DailyPoint[] = [
@@ -388,6 +493,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
         campaignName: cmpName,
         status: cmpStatus,
         objective: cmpObjective,
+        destinationType: cmpDestinationType,
         budget: Number(cmpBudget || 0),
         budgetType: cmpBudgetType,
         amountSpent: spent,
@@ -402,8 +508,6 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
         startDate: cmpStartDate,
         endDate: cmpEndDate,
         dailySeries: initialSeries,
-        dollarBuyingRate: Number.isFinite(parsedBuy) ? parsedBuy : defaultRates.buyingRate,
-        dollarSellingRate: Number.isFinite(parsedSell) ? parsedSell : defaultRates.sellingRate,
         sourceType: 'manual',
       });
       setCmpName('');
@@ -593,18 +697,12 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                       : 'border-slate-200 dark:border-slate-800 bg-white/80 dark:bg-slate-900/60 hover:bg-white dark:hover:bg-slate-900'
                   }`}
                 >
-                  {p.profileImageUrl ? (
-                    <img
-                      src={p.profileImageUrl}
-                      alt={p.pageName}
-                      referrerPolicy="no-referrer"
-                      className="h-8 w-8 rounded-full object-cover border border-slate-200 dark:border-slate-700"
-                    />
-                  ) : (
-                    <div className="flex h-8 w-8 items-center justify-center rounded-full bg-gradient-to-br from-[#1877F2] to-indigo-600 text-xs font-bold text-white">
-                      {p.pageName.slice(0, 2).toUpperCase()}
-                    </div>
-                  )}
+                  <PageAvatar
+                    pageName={p.pageName}
+                    metaPageId={p.metaPageId}
+                    imageUrl={p.profileImageUrl}
+                    size="sm"
+                  />
                   <div>
                     <div className="text-sm font-bold text-slate-900 dark:text-white whitespace-nowrap">{p.pageName}</div>
                     <div className="text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap">
@@ -621,18 +719,12 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
             <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               {activePage ? (
                 <div className="flex items-center gap-3.5">
-                  {activePage.profileImageUrl ? (
-                    <img
-                      src={activePage.profileImageUrl}
-                      alt={activePage.pageName}
-                      referrerPolicy="no-referrer"
-                      className="h-12 w-12 rounded-full object-cover border border-slate-200 dark:border-slate-700"
-                    />
-                  ) : (
-                    <div className="flex h-12 w-12 items-center justify-center rounded-full bg-gradient-to-br from-[#1877F2] to-indigo-600 text-base font-bold text-white shadow-sm">
-                      {activePage.pageName.slice(0, 2).toUpperCase()}
-                    </div>
-                  )}
+                  <PageAvatar
+                    pageName={activePage.pageName}
+                    metaPageId={activePage.metaPageId}
+                    imageUrl={activePage.profileImageUrl}
+                    size="lg"
+                  />
                   <div>
                     <h3 className="text-lg font-bold text-slate-900 dark:text-white">{activePage.pageName}</h3>
                     <div className="text-xs text-slate-500 dark:text-slate-400">
@@ -654,10 +746,26 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
               )}
 
               <div className="flex flex-wrap items-center gap-2.5">
+                {canShareLinks && pages.length >= 2 && (
+                  <button
+                    type="button"
+                    onClick={openMergeModal}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 dark:border-indigo-800/70 bg-indigo-50 dark:bg-indigo-950/60 px-3.5 py-2 text-xs font-semibold text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900/70 whitespace-nowrap transition-colors"
+                  >
+                    <Layers className="h-3.5 w-3.5" />
+                    Merge Pages &amp; Share Link
+                  </button>
+                )}
                 {activePage && canShareLinks && (
                   <button
                     type="button"
-                    onClick={() => setSharePage(activePage)}
+                    onClick={() =>
+                      setShareConfig({
+                        targetId: activePage.id,
+                        targetName: activePage.pageName,
+                        clientName: activePage.clientName,
+                      })
+                    }
                     className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 dark:border-blue-800/70 bg-blue-50 dark:bg-blue-950/60 px-3.5 py-2 text-xs font-semibold text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/70 whitespace-nowrap transition-colors"
                   >
                     <Link2 className="h-3.5 w-3.5" />
@@ -681,15 +789,27 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6 gap-3.5">
               {[
                 { label: 'Amount Spent', value: formatCurrency(metrics.spent) },
-                { label: 'Net Profit (লাভ)', value: formatBdt(metrics.profitBdt), tone: metrics.profitBdt >= 0 ? 'emerald' : 'red' },
+                { label: 'Client Bill (BDT)', value: formatBdt(metrics.clientBillBdt), tone: 'blue' as const },
                 { label: 'Impressions', value: formatNumber(metrics.impressions) },
                 { label: 'Reach', value: formatNumber(metrics.reach) },
                 { label: 'Total Clicks', value: formatNumber(metrics.clicks) },
                 { label: 'Link Clicks', value: formatNumber(metrics.linkClicks) },
-                { label: 'Messaging Conv.', value: formatNumber(metrics.msgs) },
-                { label: 'Leads', value: formatNumber(metrics.leads) },
-                { label: 'Purchases', value: formatNumber(metrics.purchases) },
-                { label: 'Cost Per Result', value: formatCurrency(metrics.costPerResult) },
+                ...(metrics.costSummary.hasMsgCampaigns || metrics.msgs > 0
+                  ? [
+                      { label: 'Messages', value: formatNumber(metrics.msgs) },
+                      { label: 'Cost / Message', value: formatCurrency(metrics.costSummary.costPerMessage) },
+                    ]
+                  : []),
+                ...(metrics.costSummary.hasOrderCampaigns || metrics.purchases > 0
+                  ? [
+                      { label: 'Orders (Website)', value: formatNumber(metrics.purchases) },
+                      { label: 'Cost / Order', value: formatCurrency(metrics.costSummary.costPerOrder) },
+                    ]
+                  : []),
+                ...(metrics.leads > 0 ? [{ label: 'Leads', value: formatNumber(metrics.leads) }] : []),
+                ...(!metrics.costSummary.hasMsgCampaigns && !metrics.costSummary.hasOrderCampaigns
+                  ? [{ label: metrics.costSummary.primaryCostLabel, value: formatCurrency(metrics.costSummary.primaryCostValue) }]
+                  : []),
                 { label: 'CPM', value: formatCurrency(metrics.cpm) },
                 { label: 'CTR', value: `${metrics.ctr.toFixed(2)}%` },
                 ...(metrics.purchaseVal > 0 ? [{ label: 'ROAS', value: `${metrics.roas.toFixed(2)}x` }] : []),
@@ -701,11 +821,9 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                   <div className="text-xs text-slate-500 dark:text-slate-400">{kpi.label}</div>
                   <div
                     className={`mt-1 text-lg font-bold tabular-nums ${
-                      'tone' in kpi && kpi.tone === 'emerald'
-                        ? 'text-emerald-700 dark:text-emerald-400'
-                        : 'tone' in kpi && kpi.tone === 'red'
-                          ? 'text-red-600 dark:text-red-400'
-                          : 'text-slate-900 dark:text-white'
+                      'tone' in kpi && kpi.tone === 'blue'
+                        ? 'text-blue-700 dark:text-blue-400'
+                        : 'text-slate-900 dark:text-white'
                     }`}
                   >
                     {kpi.value}
@@ -719,7 +837,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 px-5 py-4">
                 <div className="flex flex-wrap items-center gap-3">
                   <div className="inline-flex items-center gap-1 rounded-xl bg-slate-100 dark:bg-slate-800 p-1">
-                    {(['All', 'Active', 'Paused', 'Completed'] as const).map((st) => (
+                    {(['Active', 'All', 'Paused', 'Completed'] as const).map((st) => (
                       <button
                         key={st}
                         type="button"
@@ -755,18 +873,19 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                         <th className="py-3 px-4">Objective</th>
                         <th className="py-3 px-4 text-right">Budget</th>
                         <th className="py-3 px-4 text-right">Spent</th>
-                        <th className="py-3 px-4 text-right">Buy / Sell &amp; Profit</th>
+                        <th className="py-3 px-4 text-right">Client Rate &amp; Bill</th>
                         <th className="py-3 px-4 text-right">Impressions</th>
                         <th className="py-3 px-4 text-right">Results</th>
-                        <th className="py-3 px-4 text-right">CPR</th>
-                        <th className="py-3 px-4">Schedule</th>
+                        <th className="py-3 px-4 text-right">Cost / Result</th>
+                        <th className="py-3 px-4">Start &amp; End Schedule</th>
                         <th className="py-3 px-4 text-right">Actions</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-sm">
                       {pageCampaigns.map((cmp) => {
-                        const rates = resolveCampaignRates(cmp, pricing);
-                        const profit = computeCampaignProfit(cmp.amountSpent, rates.buyingRate, rates.sellingRate);
+                        const sellRate = getPageSellingRate(cmp.pageId);
+                        const clientBill = Math.max(0, cmp.amountSpent) * sellRate;
+                        const resultMetric = resolveCampaignResultMetric(cmp);
                         return (
                           <tr
                             key={cmp.id}
@@ -825,30 +944,37 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                               {formatCurrency(cmp.amountSpent)}
                             </td>
                             <td className="py-3.5 px-4 text-right whitespace-nowrap">
-                              <div
-                                className={`text-xs font-mono font-bold tabular-nums ${
-                                  profit.profitBdt >= 0
-                                    ? 'text-emerald-700 dark:text-emerald-400'
-                                    : 'text-red-600 dark:text-red-400'
-                                }`}
-                              >
-                                {formatBdt(profit.profitBdt)}
+                              <div className="text-xs font-mono font-bold tabular-nums text-blue-700 dark:text-blue-400">
+                                {formatBdt(clientBill)}
                               </div>
                               <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
-                                ৳{rates.buyingRate} → ৳{rates.sellingRate}
+                                Sell ৳{sellRate.toFixed(2)}/$
                               </div>
                             </td>
                             <td className="py-3.5 px-4 text-right tabular-nums font-mono text-slate-700 dark:text-slate-300">
                               {formatCompact(cmp.impressions)}
                             </td>
-                            <td className="py-3.5 px-4 text-right tabular-nums font-mono font-semibold text-blue-700 dark:text-blue-400">
-                              {formatNumber(cmp.results)}
+                            <td className="py-3.5 px-4 text-right tabular-nums">
+                              <div className="font-mono font-semibold text-blue-700 dark:text-blue-400">
+                                {formatNumber(resultMetric.resultCount)}
+                              </div>
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                                {resultMetric.resultLabel}
+                              </div>
                             </td>
-                            <td className="py-3.5 px-4 text-right tabular-nums font-mono text-slate-700 dark:text-slate-300">
-                              {formatCurrency(cmp.costPerResult)}
+                            <td className="py-3.5 px-4 text-right tabular-nums">
+                              <div className="font-mono font-semibold text-slate-900 dark:text-white">
+                                {formatCurrency(resultMetric.costValue)}
+                              </div>
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                                {resultMetric.costLabel}
+                              </div>
                             </td>
-                            <td className="py-3.5 px-4 text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap">
-                              {cmp.startDate || '—'} {cmp.endDate ? `to ${cmp.endDate}` : ''}
+                            <td className="py-3.5 px-4 text-xs text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                              <div>Start: {formatScheduleDateTime(cmp.startDate, '—')}</div>
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                                End: {cmp.endDate ? formatScheduleDateTime(cmp.endDate) : 'Ongoing'}
+                              </div>
                             </td>
                             <td className="py-3.5 px-4 text-right" onClick={(e) => e.stopPropagation()}>
                               <div className="inline-flex items-center gap-1.5">
@@ -900,8 +1026,9 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
               <div>
                 <h3 className="text-lg font-bold text-slate-900 dark:text-white">{selectedCampaign.campaignName}</h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  {selectedCampaign.pageName} · {selectedCampaign.objective} · {selectedCampaign.startDate || 'N/A'}
-                  {selectedCampaign.endDate ? ` -> ${selectedCampaign.endDate}` : ' (Ongoing)'}
+                  {selectedCampaign.pageName} · {selectedCampaign.objective} · Start:{' '}
+                  {formatScheduleDateTime(selectedCampaign.startDate, 'N/A')} · End:{' '}
+                  {selectedCampaign.endDate ? formatScheduleDateTime(selectedCampaign.endDate) : 'Ongoing'}
                 </p>
               </div>
               <button
@@ -969,33 +1096,40 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
               </div>
 
               {/* Campaign KPI Strip */}
-              <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
-                <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/50 p-3.5">
-                  <div className="text-xs text-slate-500 dark:text-slate-400">Spent</div>
-                  <div className="mt-1 text-base font-bold text-slate-900 dark:text-white tabular-nums">
-                    {formatCurrency(
-                      detailSeries.length > 0
-                        ? detailSeries.reduce((s, d) => s + d.spend, 0)
-                        : selectedCampaign.amountSpent
-                    )}
-                  </div>
-                </div>
-                <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/50 p-3.5">
-                  <div className="text-xs text-slate-500 dark:text-slate-400">Results</div>
-                  <div className="mt-1 text-base font-bold text-blue-700 dark:text-blue-400 tabular-nums">
-                    {formatNumber(
-                      detailSeries.length > 0
-                        ? detailSeries.reduce((s, d) => s + d.results, 0)
-                        : selectedCampaign.results
-                    )}
-                  </div>
-                </div>
-                <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/50 p-3.5">
-                  <div className="text-xs text-slate-500 dark:text-slate-400">Cost Per Result</div>
-                  <div className="mt-1 text-base font-bold text-slate-900 dark:text-white tabular-nums">
-                    {formatCurrency(selectedCampaign.costPerResult)}
-                  </div>
-                </div>
+              {(() => {
+                const selMetric = resolveCampaignResultMetric(selectedCampaign);
+                const seriesSpent =
+                  detailSeries.length > 0
+                    ? detailSeries.reduce((s, d) => s + d.spend, 0)
+                    : selectedCampaign.amountSpent;
+                const seriesResults =
+                  detailSeries.length > 0
+                    ? detailSeries.reduce((s, d) => s + d.results, 0)
+                    : selMetric.resultCount;
+                const seriesCost =
+                  detailSeries.length > 0 && seriesResults > 0
+                    ? seriesSpent / seriesResults
+                    : selMetric.costValue;
+                return (
+                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+                    <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/50 p-3.5">
+                      <div className="text-xs text-slate-500 dark:text-slate-400">Spent</div>
+                      <div className="mt-1 text-base font-bold text-slate-900 dark:text-white tabular-nums">
+                        {formatCurrency(seriesSpent)}
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/50 p-3.5">
+                      <div className="text-xs text-slate-500 dark:text-slate-400">{selMetric.resultLabel}</div>
+                      <div className="mt-1 text-base font-bold text-blue-700 dark:text-blue-400 tabular-nums">
+                        {formatNumber(seriesResults)}
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/50 p-3.5">
+                      <div className="text-xs text-slate-500 dark:text-slate-400">{selMetric.costLabel}</div>
+                      <div className="mt-1 text-base font-bold text-slate-900 dark:text-white tabular-nums">
+                        {formatCurrency(seriesCost)}
+                      </div>
+                    </div>
                 <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/50 p-3.5">
                   <div className="text-xs text-slate-500 dark:text-slate-400">Impressions</div>
                   <div className="mt-1 text-base font-bold text-slate-900 dark:text-white tabular-nums">
@@ -1017,6 +1151,8 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                   </div>
                 </div>
               </div>
+                );
+              })()}
 
               {insightsLoading ? (
                 <div className="py-10 text-center text-sm text-slate-500 dark:text-slate-400">
@@ -1109,7 +1245,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                 type="text"
                 value={pageName}
                 onChange={(e) => setPageName(e.target.value)}
-                placeholder="e.g. Zarvi Studio"
+                placeholder="e.g. Style Bazar"
                 className={inputCls}
               />
             </div>
@@ -1121,7 +1257,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                 type="text"
                 value={pageClientName}
                 onChange={(e) => setPageClientName(e.target.value)}
-                placeholder="e.g. Zarvi Studio"
+                placeholder="e.g. Style Bazar"
                 className={inputCls}
               />
             </div>
@@ -1185,7 +1321,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                   Add Campaign {(activePage || pages.find((p) => p.id === cmpPageId)) ? `for ${(activePage || pages.find((p) => p.id === cmpPageId))?.pageName}` : ''}
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Campaign metrics are isolated strictly to the selected Facebook Page with dynamic dollar rate profit tracking.
+                  Campaign metrics are isolated strictly to the selected Facebook Page and tracked in the Monthly Profit Ledger.
                 </p>
               </div>
               <button
@@ -1205,20 +1341,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                   </label>
                   <select
                     value={cmpPageId}
-                    onChange={(e) => {
-                      const nextId = e.target.value;
-                      setCmpPageId(nextId);
-                      const resolved = resolveCampaignRates(
-                        {
-                          dollarBuyingRate: null,
-                          dollarSellingRate: null,
-                          adAccountId: KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID,
-                        },
-                        pricing
-                      );
-                      setCmpBuyRate(String(resolved.buyingRate));
-                      setCmpSellRate(String(resolved.sellingRate));
-                    }}
+                    onChange={(e) => setCmpPageId(e.target.value)}
                     className={inputCls}
                   >
                     {pages.map((p) => (
@@ -1357,7 +1480,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                     min="0"
                     value={cmpMsgs}
                     onChange={(e) => setCmpMsgs(e.target.value)}
-                    placeholder="Msgs"
+                    placeholder="Messages"
                     className={`${inputCls} px-2 tabular-nums`}
                   />
                   <input
@@ -1393,18 +1516,18 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
               </div>
               <div className="grid grid-cols-2 gap-2">
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Start Date</label>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Start Date &amp; Time</label>
                   <input
-                    type="date"
+                    type="datetime-local"
                     value={cmpStartDate}
                     onChange={(e) => setCmpStartDate(e.target.value)}
                     className={`${inputCls} px-2 text-xs`}
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">End Date</label>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">End Date &amp; Time</label>
                   <input
-                    type="date"
+                    type="datetime-local"
                     value={cmpEndDate}
                     onChange={(e) => setCmpEndDate(e.target.value)}
                     className={`${inputCls} px-2 text-xs`}
@@ -1414,60 +1537,20 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
 
               <div>
                 <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                  Dollar Buying Rate (৳ / $1)
+                  Campaign Type (Messages vs Website Orders)
                 </label>
-                <input
-                  type="number"
-                  min="0"
-                  step="0.01"
-                  value={cmpBuyRate}
-                  onChange={(e) => setCmpBuyRate(e.target.value)}
-                  className={`${inputCls} tabular-nums font-mono`}
-                />
+                <select
+                  value={cmpDestinationType}
+                  onChange={(e) =>
+                    setCmpDestinationType(e.target.value as 'MESSENGER' | 'WEBSITE' | 'LEAD_GENERATION')
+                  }
+                  className={inputCls}
+                >
+                  <option value="MESSENGER">Messenger / WhatsApp (Messages)</option>
+                  <option value="WEBSITE">Website / Pixel (Orders)</option>
+                  <option value="LEAD_GENERATION">Lead Form (Leads)</option>
+                </select>
               </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                  Dollar Sales Rate (৳ / $1)
-                </label>
-                <input
-                  type="number"
-                  min="0"
-                  step="0.01"
-                  value={cmpSellRate}
-                  onChange={(e) => setCmpSellRate(e.target.value)}
-                  className={`${inputCls} tabular-nums font-mono`}
-                />
-              </div>
-
-              {(() => {
-                const preview = computeCampaignProfit(
-                  Number(cmpSpent || 0),
-                  Number(cmpBuyRate || 0),
-                  Number(cmpSellRate || 0)
-                );
-                return (
-                  <div className="sm:col-span-2 rounded-xl bg-slate-50 dark:bg-slate-800/70 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <span className="text-slate-500 dark:text-slate-400">
-                      Est. Cost: <strong className="font-mono text-slate-800 dark:text-slate-200">{formatBdt(preview.buyingCostBdt)}</strong>
-                    </span>
-                    <span className="text-slate-500 dark:text-slate-400">
-                      Client Bill: <strong className="font-mono text-blue-700 dark:text-blue-400">{formatBdt(preview.salesRevenueBdt)}</strong>
-                    </span>
-                    <span className="text-slate-500 dark:text-slate-400">
-                      Est. Profit (লাভ):{' '}
-                      <strong
-                        className={`font-mono ${
-                          preview.profitBdt >= 0
-                            ? 'text-emerald-700 dark:text-emerald-400'
-                            : 'text-red-600 dark:text-red-400'
-                        }`}
-                      >
-                        {formatBdt(preview.profitBdt)}
-                      </strong>
-                    </span>
-                  </div>
-                );
-              })()}
             </div>
 
             <div className="flex justify-end gap-2 pt-2">
@@ -1490,14 +1573,153 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
         </div>
       )}
 
+      {/* Modal: Merge 2 or Multiple Facebook Pages into Share Link */}
+      {showMergeModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-4">
+          <div className="w-full max-w-lg rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-2xl space-y-5 max-h-[88vh] overflow-y-auto">
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-lg font-bold text-slate-900 dark:text-white">
+                  Merge Facebook Pages &amp; Share Link
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Select 2 or more pages and set their display order (#1 appears on top, #2 below).
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowMergeModal(false)}
+                className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Client / Group Name (Optional)
+              </label>
+              <input
+                type="text"
+                value={mergeClientLabel}
+                onChange={(e) => setMergeClientLabel(e.target.value)}
+                placeholder="e.g. Khuzama Client Bundle"
+                className={inputCls}
+              />
+            </div>
+
+            <div className="space-y-2">
+              <div className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                Select Pages to Include ({mergeSelectedIds.length} selected)
+              </div>
+              <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+                {pages.map((pg) => {
+                  const checked = mergeSelectedIds.includes(pg.id);
+                  return (
+                    <label
+                      key={pg.id}
+                      className={`flex items-center justify-between rounded-xl border px-3 py-2 text-xs cursor-pointer transition-colors ${
+                        checked
+                          ? 'border-blue-500 bg-blue-50/70 dark:bg-blue-950/40 dark:border-blue-700'
+                          : 'border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800/60'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2 min-w-0">
+                        <PageAvatar pageName={pg.pageName} metaPageId={pg.metaPageId} imageUrl={pg.profileImageUrl} size="sm" />
+                        <span className="font-semibold text-slate-900 dark:text-white truncate">{pg.pageName}</span>
+                      </span>
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleMergePage(pg.id)}
+                        className="h-4 w-4 accent-blue-600"
+                      />
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+
+            {mergeSelectedIds.length > 0 && (
+              <div className="space-y-2">
+                <div className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  Display Order (Top to Bottom)
+                </div>
+                <div className="space-y-1.5">
+                  {mergeSelectedIds.map((pid, idx) => {
+                    const pg = pageById.get(pid);
+                    if (!pg) return null;
+                    return (
+                      <div
+                        key={pid}
+                        className="flex items-center justify-between rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/60 px-3 py-2 text-xs"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="font-mono font-bold text-blue-700 dark:text-blue-400">#{idx + 1}</span>
+                          <span className="font-semibold text-slate-900 dark:text-white truncate">{pg.pageName}</span>
+                          <span className="text-[11px] text-slate-400">
+                            {idx === 0 ? '(Top Section)' : '(Below)'}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            disabled={idx === 0}
+                            onClick={() => moveMergePage(idx, -1)}
+                            className="rounded border border-slate-200 dark:border-slate-700 p-1 text-slate-600 dark:text-slate-300 disabled:opacity-30 hover:bg-white dark:hover:bg-slate-700"
+                            aria-label="Move page up"
+                          >
+                            <ArrowUp className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={idx === mergeSelectedIds.length - 1}
+                            onClick={() => moveMergePage(idx, 1)}
+                            className="rounded border border-slate-200 dark:border-slate-700 p-1 text-slate-600 dark:text-slate-300 disabled:opacity-30 hover:bg-white dark:hover:bg-slate-700"
+                            aria-label="Move page down"
+                          >
+                            <ArrowDown className="h-3 w-3" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowMergeModal(false)}
+                className="rounded-xl border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={mergeSelectedIds.length < 2}
+                onClick={handleConfirmMergeShare}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+              >
+                <Link2 className="h-3.5 w-3.5" />
+                Generate Merged Link ({mergeSelectedIds.length})
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Share Report Link Modal */}
       <ShareLinkModal
-        open={!!sharePage}
-        onClose={() => setSharePage(null)}
+        open={!!shareConfig}
+        onClose={() => setShareConfig(null)}
         linkType="campaign_report"
-        targetId={sharePage?.id || ''}
-        targetName={sharePage?.pageName || ''}
-        clientName={sharePage?.clientName || ''}
+        targetId={shareConfig?.targetId || ''}
+        mergedPageIds={shareConfig?.mergedPageIds}
+        pages={pages}
+        targetName={shareConfig?.targetName || ''}
+        clientName={shareConfig?.clientName || ''}
         existingLinks={sharedLinks}
       />
     </div>

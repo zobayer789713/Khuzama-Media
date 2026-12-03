@@ -1,4 +1,12 @@
-import type { AdAccount, Campaign, CampaignStatus, FacebookPage, WorkspacePricing } from '../types';
+import type {
+  AdAccount,
+  Campaign,
+  CampaignStatus,
+  Client,
+  DollarPurchase,
+  FacebookPage,
+  WorkspacePricing,
+} from '../types';
 
 export const DEFAULT_BUYING_RATE = 122;
 export const DEFAULT_SELLING_RATE = 135;
@@ -55,9 +63,15 @@ export function isKhuzamaCampaignAccount(adAccountId?: string | null): boolean {
   return normalizeMetaAccountId(adAccountId) === KHUZAMA_CAMPAIGN_ACCOUNT_ID;
 }
 
+export const EXCLUDED_ACCOUNT_NAME_TOKENS = ['zarvistudio', 'b036marhabafood', 'b036marhaba'];
+
 export function isTargetAdAccount(acc: { accountName?: string | null; metaAccountId?: string | null }): boolean {
   const normId = normalizeMetaAccountId(acc.metaAccountId);
   const normName = normalizeAlphaNum(acc.accountName);
+
+  if (normName && EXCLUDED_ACCOUNT_NAME_TOKENS.some((tok) => normName.includes(tok))) {
+    return false;
+  }
 
   return TARGET_AD_ACCOUNTS.some((rule) => {
     if (normId && rule.metaIds.includes(normId)) return true;
@@ -256,3 +270,623 @@ export function computeCampaignProfit(amountSpentUsd: number, buyingRate: number
     marginPct,
   };
 }
+
+export interface CampaignResultMetric {
+  mode: 'order' | 'message' | 'lead' | 'result';
+  resultCount: number;
+  costValue: number;
+  resultLabel: string;
+  resultShortLabel: string;
+  costLabel: string;
+  costShortLabel: string;
+}
+
+export function resolveCampaignResultMetric(
+  campaign: Pick<
+    Campaign,
+    | 'objective'
+    | 'destinationType'
+    | 'optimizationGoal'
+    | 'campaignName'
+    | 'amountSpent'
+    | 'purchases'
+    | 'messagingConversations'
+    | 'leads'
+    | 'results'
+    | 'costPerResult'
+  >
+): CampaignResultMetric {
+  const obj = (campaign.objective || '').toUpperCase();
+  const dest = (campaign.destinationType || '').toUpperCase();
+  const optGoal = (campaign.optimizationGoal || '').toUpperCase();
+  const name = (campaign.campaignName || '').toLowerCase();
+  const spent = Math.max(0, Number(campaign.amountSpent || 0));
+  const purchases = Math.max(0, Number(campaign.purchases || 0));
+  const msgs = Math.max(0, Number(campaign.messagingConversations || 0));
+  const leads = Math.max(0, Number(campaign.leads || 0));
+  const totalResults = Math.max(0, Number(campaign.results || 0));
+  const fallbackCpr = Math.max(0, Number(campaign.costPerResult || 0));
+
+  const buildOrder = (countInput?: number): CampaignResultMetric => {
+    const count = countInput !== undefined ? countInput : purchases > 0 ? purchases : totalResults;
+    const cost = count > 0 && spent > 0 ? Number((spent / count).toFixed(2)) : fallbackCpr;
+    return {
+      mode: 'order',
+      resultCount: count,
+      costValue: cost,
+      resultLabel: 'Orders',
+      resultShortLabel: 'Orders',
+      costLabel: 'Cost / Order',
+      costShortLabel: 'Cost/Order',
+    };
+  };
+
+  const buildMessage = (countInput?: number): CampaignResultMetric => {
+    const count = countInput !== undefined ? countInput : msgs > 0 ? msgs : totalResults;
+    const cost = count > 0 && spent > 0 ? Number((spent / count).toFixed(2)) : fallbackCpr;
+    return {
+      mode: 'message',
+      resultCount: count,
+      costValue: cost,
+      resultLabel: 'Messages',
+      resultShortLabel: 'Messages',
+      costLabel: 'Cost / Message',
+      costShortLabel: 'Cost / Message',
+    };
+  };
+
+  const buildLead = (countInput?: number): CampaignResultMetric => {
+    const count = countInput !== undefined ? countInput : leads > 0 ? leads : totalResults;
+    const cost = count > 0 && spent > 0 ? Number((spent / count).toFixed(2)) : fallbackCpr;
+    return {
+      mode: 'lead',
+      resultCount: count,
+      costValue: cost,
+      resultLabel: 'Leads',
+      resultShortLabel: 'Leads',
+      costLabel: 'Cost / Lead',
+      costShortLabel: 'Cost/Lead',
+    };
+  };
+
+  // 1. Explicit Meta Ad Set Destination / Optimization Goal (most reliable!)
+  const isExplicitMsgDest =
+    dest.includes('MESSAG') ||
+    dest.includes('WHATSAPP') ||
+    dest.includes('INSTAGRAM_DIRECT') ||
+    dest.includes('DIRECT') ||
+    optGoal === 'CONVERSATIONS' ||
+    optGoal === 'MESSAGING_PURCHASE_CONVERSION' ||
+    obj.includes('MESSAG') ||
+    obj.includes('INBOX');
+
+  const isExplicitWebsiteDest =
+    dest === 'WEBSITE' ||
+    dest === 'SHOP_AND_WEBSITE' ||
+    dest === 'APP' ||
+    optGoal === 'OFFSITE_CONVERSIONS' ||
+    optGoal === 'VALUE' ||
+    obj === 'CONVERSIONS' ||
+    obj === 'PRODUCT_CATALOG_SALES';
+
+  if (isExplicitMsgDest && !isExplicitWebsiteDest) {
+    // Even if Messenger triggered omni_purchase ("Orders in Messenger"), messaging campaigns show Messages unless purchases dominate on an explicit website campaign
+    return buildMessage(msgs > 0 ? msgs : totalResults);
+  }
+
+  if (isExplicitWebsiteDest && !isExplicitMsgDest) {
+    // Website objective, but if zero purchases and actual messaging started (fallback), check carefully:
+    if (purchases > 0 || msgs === 0) {
+      return buildOrder(purchases > 0 ? purchases : totalResults);
+    }
+    return buildMessage(msgs);
+  }
+
+  // 2. When Meta adset metadata is missing or ambiguous (e.g., older synced OUTCOME_SALES / OUTCOME_ENGAGEMENT campaigns):
+  // If messages were recorded and zero purchases -> ALWAYS Messages (fixes OUTCOME_SALES -> Messenger showing Orders!)
+  if (msgs > 0 && purchases === 0) {
+    return buildMessage(msgs);
+  }
+
+  // If purchases were recorded and zero messages -> ALWAYS Orders
+  if (purchases > 0 && msgs === 0) {
+    return buildOrder(purchases);
+  }
+
+  // If BOTH messages and purchases > 0 (e.g., Messenger campaigns that also fire omni_purchase):
+  if (msgs > 0 && purchases > 0) {
+    const nameLooksWeb = /\b(web|website|site|pixel|catalog|cart|checkout|landing|shop|ecom)\b/.test(name);
+    const nameLooksMsg = /\b(msg|message|messages|inbox|whatsapp|wa|chat|dm)\b/.test(name);
+    if (nameLooksMsg && !nameLooksWeb) return buildMessage(msgs);
+    if (nameLooksWeb && !nameLooksMsg) return buildOrder(purchases);
+    // In Bangladesh Messenger commerce, messagingConversations is usually >= purchases; if msgs > purchases show Messages
+    return msgs >= purchases ? buildMessage(msgs) : buildOrder(purchases);
+  }
+
+  // 3. Zero-action / objective fallbacks when both msgs === 0 && purchases === 0
+  const nameLooksMsg = /\b(msg|message|messages|inbox|whatsapp|wa|chat|dm)\b/.test(name);
+  const nameLooksWeb = /\b(web|website|site|pixel|catalog|cart|checkout|order|landing)\b/.test(name);
+
+  if (nameLooksMsg && !nameLooksWeb) {
+    return buildMessage(totalResults);
+  }
+
+  const isSalesObj =
+    obj.includes('SALES') ||
+    obj.includes('CONVERSION') ||
+    obj.includes('PURCHASE') ||
+    obj.includes('CATALOG') ||
+    obj.includes('WEBSITE') ||
+    obj.includes('ORDER');
+
+  if (isSalesObj && (nameLooksWeb || !obj.includes('ENGAGEMENT'))) {
+    // Only assume Order if name looks like website or it's explicit website objective
+    if (nameLooksWeb || obj === 'CONVERSIONS' || obj === 'PRODUCT_CATALOG_SALES') {
+      return buildOrder(totalResults);
+    }
+  }
+
+  if (leads > 0 || obj.includes('LEAD')) {
+    return buildLead(leads > 0 ? leads : totalResults);
+  }
+
+  if (obj.includes('ENGAGEMENT') || nameLooksMsg) {
+    return buildMessage(totalResults);
+  }
+
+  if (isSalesObj) {
+    return buildOrder(totalResults);
+  }
+
+  const cost = totalResults > 0 && spent > 0 ? Number((spent / totalResults).toFixed(2)) : fallbackCpr;
+  return {
+    mode: 'result',
+    resultCount: totalResults,
+    costValue: cost,
+    resultLabel: 'Results',
+    resultShortLabel: 'Results',
+    costLabel: 'Cost / Result',
+    costShortLabel: 'Cost/Res',
+  };
+}
+
+export function summarizeCampaignCostMetric<
+  T extends Pick<
+    Campaign,
+    | 'objective'
+    | 'destinationType'
+    | 'optimizationGoal'
+    | 'campaignName'
+    | 'amountSpent'
+    | 'purchases'
+    | 'messagingConversations'
+    | 'leads'
+    | 'results'
+    | 'costPerResult'
+  >
+>(campaigns: T[]) {
+  let orderCount = 0;
+  let orderSpent = 0;
+  let msgCount = 0;
+  let msgSpent = 0;
+  let leadCount = 0;
+  let leadSpent = 0;
+  let totalResults = 0;
+  let totalSpent = 0;
+  let hasOrderCampaigns = false;
+  let hasMsgCampaigns = false;
+  let hasLeadCampaigns = false;
+
+  for (const c of campaigns) {
+    const metric = resolveCampaignResultMetric(c);
+    const spent = Math.max(0, Number(c.amountSpent || 0));
+    totalSpent += spent;
+    totalResults += metric.resultCount;
+
+    if (metric.mode === 'order') {
+      hasOrderCampaigns = true;
+      orderCount += metric.resultCount;
+      orderSpent += spent;
+    } else if (metric.mode === 'message') {
+      hasMsgCampaigns = true;
+      msgCount += metric.resultCount;
+      msgSpent += spent;
+    } else if (metric.mode === 'lead') {
+      hasLeadCampaigns = true;
+      leadCount += metric.resultCount;
+      leadSpent += spent;
+    }
+  }
+
+  const costPerOrder = orderCount > 0 ? orderSpent / orderCount : 0;
+  const costPerMessage = msgCount > 0 ? msgSpent / msgCount : 0;
+  const costPerLead = leadCount > 0 ? leadSpent / leadCount : 0;
+  const fallbackCpr = totalResults > 0 ? totalSpent / totalResults : 0;
+
+  if (hasOrderCampaigns && !hasMsgCampaigns) {
+    return {
+      mode: 'order' as const,
+      primaryResultLabel: 'Orders',
+      primaryResultCount: orderCount || totalResults,
+      primaryCostLabel: 'Cost / Order',
+      primaryCostValue: costPerOrder || fallbackCpr,
+      hasOrderCampaigns,
+      hasMsgCampaigns,
+      hasLeadCampaigns,
+      orderCount,
+      costPerOrder,
+      msgCount,
+      costPerMessage,
+      leadCount,
+      costPerLead,
+    };
+  }
+
+  if (hasMsgCampaigns && !hasOrderCampaigns) {
+    return {
+      mode: 'message' as const,
+      primaryResultLabel: 'Messages',
+      primaryResultCount: msgCount || totalResults,
+      primaryCostLabel: 'Cost / Message',
+      primaryCostValue: costPerMessage || fallbackCpr,
+      hasOrderCampaigns,
+      hasMsgCampaigns,
+      hasLeadCampaigns,
+      orderCount,
+      costPerOrder,
+      msgCount,
+      costPerMessage,
+      leadCount,
+      costPerLead,
+    };
+  }
+
+  if (hasLeadCampaigns && !hasOrderCampaigns && !hasMsgCampaigns) {
+    return {
+      mode: 'lead' as const,
+      primaryResultLabel: 'Leads',
+      primaryResultCount: leadCount || totalResults,
+      primaryCostLabel: 'Cost / Lead',
+      primaryCostValue: costPerLead || fallbackCpr,
+      hasOrderCampaigns,
+      hasMsgCampaigns,
+      hasLeadCampaigns,
+      orderCount,
+      costPerOrder,
+      msgCount,
+      costPerMessage,
+      leadCount,
+      costPerLead,
+    };
+  }
+
+  return {
+    mode: 'mixed' as const,
+    primaryResultLabel: 'Results',
+    primaryResultCount: totalResults,
+    primaryCostLabel: 'Cost Per Result',
+    primaryCostValue: fallbackCpr,
+    hasOrderCampaigns,
+    hasMsgCampaigns,
+    hasLeadCampaigns,
+    orderCount,
+    costPerOrder,
+    msgCount,
+    costPerMessage,
+    leadCount,
+    costPerLead,
+  };
+}
+
+// --- Monthly Dollar Purchase & Profit Ledger Helpers ---
+
+export function getCurrentMonthKey(date = new Date()): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  return `${y}-${m}`;
+}
+
+export function formatMonthLabel(monthKey: string): string {
+  if (monthKey === 'ALL') return 'All Months';
+  const match = /^(\d{4})-(\d{2})$/.exec(monthKey);
+  if (!match) return monthKey;
+  const dt = new Date(Number(match[1]), Number(match[2]) - 1, 1);
+  return dt.toLocaleDateString('en-US', { month: 'short', year: 'numeric' });
+}
+
+export function resolveClientForAccount(
+  account: Pick<AdAccount, 'id' | 'clientId' | 'clientName' | 'accountName'>,
+  clients: Client[]
+): Client | undefined {
+  if (account.clientId) {
+    const exact = clients.find((c) => c.id === account.clientId);
+    if (exact) return exact;
+  }
+  const normAcc = normalizeAlphaNum(account.accountName);
+  const normCli = normalizeAlphaNum(account.clientName);
+  const adClients = clients.filter((c) => c.clientType !== 'campaign_page');
+  const pool = adClients.length > 0 ? [...adClients, ...clients.filter((c) => c.clientType === 'campaign_page')] : clients;
+  return pool.find((c) => {
+    const nc = normalizeAlphaNum(c.name);
+    if (!nc) return false;
+    return nc === normAcc || nc === normCli || (normAcc && (normAcc.includes(nc) || nc.includes(normAcc)));
+  });
+}
+
+export function resolveClientForPage(
+  page: Pick<FacebookPage, 'id' | 'clientId' | 'clientName' | 'pageName'>,
+  clients: Client[]
+): Client | undefined {
+  if (page.clientId) {
+    const exact = clients.find((c) => c.id === page.clientId);
+    if (exact) return exact;
+  }
+  const mergedOwner = clients.find((c) => Array.isArray(c.mergedPageIds) && c.mergedPageIds.includes(page.id));
+  if (mergedOwner) return mergedOwner;
+
+  const normPage = normalizeAlphaNum(page.pageName);
+  const normCli = normalizeAlphaNum(page.clientName);
+  const cmpClients = clients.filter((c) => c.clientType !== 'ad_account');
+  const pool = cmpClients.length > 0 ? [...cmpClients, ...clients.filter((c) => c.clientType === 'ad_account')] : clients;
+  return pool.find((c) => {
+    const nc = normalizeAlphaNum(c.name);
+    if (!nc) return false;
+    return nc === normPage || nc === normCli;
+  });
+}
+
+export function getAccountMonthlySpend(account: AdAccount, monthKey: string): number {
+  if (monthKey === 'ALL') {
+    return Math.max(0, Number(account.amountSpent || 0));
+  }
+  const mapVal = account.monthlySpend?.[monthKey];
+  if (mapVal !== undefined && mapVal !== null && Number.isFinite(Number(mapVal))) {
+    return Math.max(0, Number(mapVal));
+  }
+  if (monthKey === getCurrentMonthKey()) {
+    return Math.max(0, Number(account.spentThisMonth || 0));
+  }
+  return 0;
+}
+
+export function getCampaignMonthlySpend(campaign: Campaign, monthKey: string): number {
+  if (monthKey === 'ALL') {
+    return Math.max(0, Number(campaign.amountSpent || 0));
+  }
+  const series = Array.isArray(campaign.dailySeries) ? campaign.dailySeries : [];
+  if (series.length > 0) {
+    let sum = 0;
+    let hasMonthPoint = false;
+    for (const pt of series) {
+      if ((pt.date || '').slice(0, 7) === monthKey) {
+        hasMonthPoint = true;
+        sum += Math.max(0, Number(pt.spend || 0));
+      }
+    }
+    if (hasMonthPoint) return Number(sum.toFixed(2));
+    // If series exists but covers other dates, check whether campaign ran in this month
+    return 0;
+  }
+  const startMonth = (campaign.startDate || '').slice(0, 7);
+  const currentMonth = getCurrentMonthKey();
+  if (startMonth === monthKey || (!startMonth && monthKey === currentMonth)) {
+    return Math.max(0, Number(campaign.amountSpent || 0));
+  }
+  return 0;
+}
+
+export function getAvailableMonths(
+  accounts: AdAccount[],
+  campaigns: Campaign[],
+  dollarPurchases: DollarPurchase[]
+): string[] {
+  const keys = new Set<string>([getCurrentMonthKey()]);
+  for (const dp of dollarPurchases) {
+    if (/^\d{4}-\d{2}$/.test(dp.monthKey)) keys.add(dp.monthKey);
+  }
+  for (const acc of accounts) {
+    if (acc.monthlySpend) {
+      for (const k of Object.keys(acc.monthlySpend)) {
+        if (/^\d{4}-\d{2}$/.test(k)) keys.add(k);
+      }
+    }
+  }
+  for (const cmp of campaigns) {
+    for (const pt of cmp.dailySeries || []) {
+      const mk = (pt.date || '').slice(0, 7);
+      if (/^\d{4}-\d{2}$/.test(mk)) keys.add(mk);
+    }
+    const sm = (cmp.startDate || '').slice(0, 7);
+    if (/^\d{4}-\d{2}$/.test(sm)) keys.add(sm);
+  }
+  return Array.from(keys).sort((a, b) => b.localeCompare(a));
+}
+
+export interface MonthlyAccountRow {
+  account: AdAccount;
+  client?: Client;
+  spentUsd: number;
+  sellingRateBdt: number;
+  buyingRateBdt: number;
+  salesRevenueBdt: number;
+  buyingCostBdt: number;
+  profitBdt: number;
+  hasCustomSellingRate: boolean;
+}
+
+export interface MonthlyPageRow {
+  page: FacebookPage;
+  client?: Client;
+  campaignCount: number;
+  spentUsd: number;
+  sellingRateBdt: number;
+  buyingRateBdt: number;
+  salesRevenueBdt: number;
+  buyingCostBdt: number;
+  profitBdt: number;
+  hasCustomSellingRate: boolean;
+}
+
+export interface MonthlyLedgerSummary {
+  monthKey: string;
+  monthPurchases: DollarPurchase[];
+  totalPurchasedUsd: number;
+  totalPurchasedCostBdt: number;
+  weightedBuyingRateBdt: number;
+  rateSource: 'month' | 'cumulative' | 'none';
+  accountRows: MonthlyAccountRow[];
+  pageRows: MonthlyPageRow[];
+  accountSpendUsd: number;
+  accountSalesBdt: number;
+  accountCostBdt: number;
+  accountProfitBdt: number;
+  campaignSpendUsd: number;
+  campaignSalesBdt: number;
+  campaignCostBdt: number;
+  campaignProfitBdt: number;
+  totalSpendUsd: number;
+  totalSalesBdt: number;
+  totalCostBdt: number;
+  totalProfitBdt: number;
+}
+
+export function computeMonthlyLedger(params: {
+  monthKey: string;
+  dollarPurchases: DollarPurchase[];
+  accounts: AdAccount[];
+  campaigns: Campaign[];
+  pages: FacebookPage[];
+  clients: Client[];
+}): MonthlyLedgerSummary {
+  const { monthKey, dollarPurchases, accounts, campaigns, pages, clients } = params;
+
+  const monthPurchases =
+    monthKey === 'ALL' ? dollarPurchases : dollarPurchases.filter((dp) => dp.monthKey === monthKey);
+
+  let totalPurchasedUsd = monthPurchases.reduce((s, p) => s + Math.max(0, Number(p.usdAmount || 0)), 0);
+  let totalPurchasedCostBdt = monthPurchases.reduce(
+    (s, p) => s + Math.max(0, Number(p.totalCostBdt || p.usdAmount * p.buyingRateBdt || 0)),
+    0
+  );
+
+  let rateSource: 'month' | 'cumulative' | 'none' = totalPurchasedUsd > 0 ? 'month' : 'none';
+  let weightedBuyingRateBdt = totalPurchasedUsd > 0 ? totalPurchasedCostBdt / totalPurchasedUsd : 0;
+
+  if (weightedBuyingRateBdt === 0 && dollarPurchases.length > 0) {
+    const priorOrAll =
+      monthKey === 'ALL'
+        ? dollarPurchases
+        : dollarPurchases.filter((dp) => dp.monthKey <= monthKey);
+    const pool = priorOrAll.length > 0 ? priorOrAll : dollarPurchases;
+    const poolUsd = pool.reduce((s, p) => s + Math.max(0, Number(p.usdAmount || 0)), 0);
+    const poolCost = pool.reduce(
+      (s, p) => s + Math.max(0, Number(p.totalCostBdt || p.usdAmount * p.buyingRateBdt || 0)),
+      0
+    );
+    if (poolUsd > 0) {
+      weightedBuyingRateBdt = poolCost / poolUsd;
+      rateSource = 'cumulative';
+    }
+  }
+
+  const accountRows: MonthlyAccountRow[] = accounts.map((account) => {
+    const client = resolveClientForAccount(account, clients);
+    const clientRate = client?.sellingRateBdt;
+    const accRate = account.dollarSellingRate;
+    const hasCustomSellingRate =
+      (clientRate !== undefined && clientRate !== null && Number(clientRate) > 0) ||
+      (accRate !== undefined && accRate !== null && Number(accRate) > 0);
+    const sellingRateBdt =
+      clientRate !== undefined && clientRate !== null
+        ? Number(clientRate)
+        : accRate !== undefined && accRate !== null
+          ? Number(accRate)
+          : DEFAULT_SELLING_RATE;
+    const spentUsd = getAccountMonthlySpend(account, monthKey);
+    const buyingRateBdt = weightedBuyingRateBdt;
+    const salesRevenueBdt = spentUsd * sellingRateBdt;
+    const buyingCostBdt = spentUsd * buyingRateBdt;
+    const profitBdt = buyingRateBdt > 0 ? salesRevenueBdt - buyingCostBdt : 0;
+
+    return {
+      account,
+      client,
+      spentUsd,
+      sellingRateBdt,
+      buyingRateBdt,
+      salesRevenueBdt,
+      buyingCostBdt,
+      profitBdt,
+      hasCustomSellingRate,
+    };
+  });
+
+  const pageRows: MonthlyPageRow[] = pages.map((page) => {
+    const client = resolveClientForPage(page, clients);
+    const pageCampaigns = campaigns.filter((c) => c.pageId === page.id);
+    const spentUsd = pageCampaigns.reduce((s, c) => s + getCampaignMonthlySpend(c, monthKey), 0);
+    const firstCmpRate = pageCampaigns.find((c) => c.dollarSellingRate != null)?.dollarSellingRate;
+    const clientRate = client?.sellingRateBdt;
+    const hasCustomSellingRate =
+      (clientRate !== undefined && clientRate !== null && Number(clientRate) > 0) ||
+      (firstCmpRate !== undefined && firstCmpRate !== null && Number(firstCmpRate) > 0);
+    const sellingRateBdt =
+      clientRate !== undefined && clientRate !== null
+        ? Number(clientRate)
+        : firstCmpRate !== undefined && firstCmpRate !== null
+          ? Number(firstCmpRate)
+          : DEFAULT_SELLING_RATE;
+    const buyingRateBdt = weightedBuyingRateBdt;
+    const salesRevenueBdt = spentUsd * sellingRateBdt;
+    const buyingCostBdt = spentUsd * buyingRateBdt;
+    const profitBdt = buyingRateBdt > 0 ? salesRevenueBdt - buyingCostBdt : 0;
+
+    return {
+      page,
+      client,
+      campaignCount: pageCampaigns.length,
+      spentUsd,
+      sellingRateBdt,
+      buyingRateBdt,
+      salesRevenueBdt,
+      buyingCostBdt,
+      profitBdt,
+      hasCustomSellingRate,
+    };
+  });
+
+  const accountSpendUsd = accountRows.reduce((s, r) => s + r.spentUsd, 0);
+  const accountSalesBdt = accountRows.reduce((s, r) => s + r.salesRevenueBdt, 0);
+  const accountCostBdt = accountRows.reduce((s, r) => s + r.buyingCostBdt, 0);
+  const accountProfitBdt = accountRows.reduce((s, r) => s + r.profitBdt, 0);
+
+  const campaignSpendUsd = pageRows.reduce((s, r) => s + r.spentUsd, 0);
+  const campaignSalesBdt = pageRows.reduce((s, r) => s + r.salesRevenueBdt, 0);
+  const campaignCostBdt = pageRows.reduce((s, r) => s + r.buyingCostBdt, 0);
+  const campaignProfitBdt = pageRows.reduce((s, r) => s + r.profitBdt, 0);
+
+  return {
+    monthKey,
+    monthPurchases,
+    totalPurchasedUsd,
+    totalPurchasedCostBdt,
+    weightedBuyingRateBdt,
+    rateSource,
+    accountRows,
+    pageRows,
+    accountSpendUsd,
+    accountSalesBdt,
+    accountCostBdt,
+    accountProfitBdt,
+    campaignSpendUsd,
+    campaignSalesBdt,
+    campaignCostBdt,
+    campaignProfitBdt,
+    totalSpendUsd: accountSpendUsd + campaignSpendUsd,
+    totalSalesBdt: accountSalesBdt + campaignSalesBdt,
+    totalCostBdt: accountCostBdt + campaignCostBdt,
+    totalProfitBdt: accountProfitBdt + campaignProfitBdt,
+  };
+}
+
+

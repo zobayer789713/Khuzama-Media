@@ -1,9 +1,10 @@
 import 'dotenv/config';
-import express, { Request, Response, NextFunction } from 'express';
+import express, { type Request, type Response, type NextFunction } from 'express';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { initializeApp, getApps } from 'firebase-admin/app';
-import { getAuth, DecodedIdToken } from 'firebase-admin/auth';
+import { getAuth, type DecodedIdToken } from 'firebase-admin/auth';
 import firebaseConfig from './firebase-applet-config.json' with { type: 'json' };
 
 const __filename = fileURLToPath(import.meta.url);
@@ -217,10 +218,15 @@ const TARGET_ACCOUNT_NAME_TOKENS = [
   'tasnimbusiness',
 ];
 
+const EXCLUDED_ACCOUNT_NAME_TOKENS = ['zarvistudio', 'b036marhabafood', 'b036marhaba'];
+
 function isAllowedTargetMetaAccount(acc: { id?: string; account_id?: string; name?: string }): boolean {
   const cleanId = (acc.account_id || acc.id || '').trim().toLowerCase().replace(/^act_/, '');
-  if (cleanId && TARGET_ACCOUNT_IDS.has(cleanId)) return true;
   const normName = (acc.name || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
+  if (normName && EXCLUDED_ACCOUNT_NAME_TOKENS.some((tok) => normName.includes(tok))) {
+    return false;
+  }
+  if (cleanId && TARGET_ACCOUNT_IDS.has(cleanId)) return true;
   if (!normName) return false;
   return TARGET_ACCOUNT_NAME_TOKENS.some((tok) => normName === tok || normName.includes(tok));
 }
@@ -247,16 +253,103 @@ function mapMetaCampaignStatus(effectiveStatus?: string, stopTime?: string): 'Ac
   return 'Paused';
 }
 
-function extractActionCount(actions: Array<{ action_type: string; value: string }> | undefined, types: string[]): number {
+const PURCHASE_ACTION_TYPES = [
+  'omni_purchase',
+  'offsite_conversion.fb_pixel_purchase',
+  'purchase',
+  'onsite_web_purchase',
+  'onsite_web_app_purchase',
+];
+const MESSAGE_ACTION_TYPES = [
+  'onsite_conversion.messaging_conversation_started_7d',
+  'onsite_conversion.total_messaging_connection',
+  'onsite_conversion.messaging_first_reply',
+  'onsite_conversion.messaging_user_depth_2_message_send',
+  'messaging_conversation_started_7d',
+];
+const LEAD_ACTION_TYPES = [
+  'onsite_conversion.lead_grouped',
+  'offsite_conversion.fb_pixel_lead',
+  'lead',
+];
+
+function pickActionCount(actions: Array<{ action_type: string; value: string }> | undefined, priorityTypes: string[]): number {
   if (!Array.isArray(actions)) return 0;
-  let total = 0;
-  for (const t of types) {
+  for (const t of priorityTypes) {
     const match = actions.find((a) => a.action_type === t);
     if (match) {
-      total += Number(match.value || 0);
+      const val = Number(match.value || 0);
+      if (Number.isFinite(val) && val > 0) return val;
     }
   }
-  return total;
+  return 0;
+}
+
+async function fetchActiveCampaignCount(cleanId: string): Promise<number> {
+  try {
+    let activeCount = 0;
+    let afterCursor: string | undefined;
+    const filtering = JSON.stringify([
+      { field: 'effective_status', operator: 'IN', value: ['ACTIVE', 'IN_PROCESS', 'WITH_ISSUES'] },
+    ]);
+    for (let pageIdx = 0; pageIdx < 3; pageIdx++) {
+      const res = await metaGraphFetch<{
+        data?: Array<{ id: string; effective_status?: string; stop_time?: string }>;
+        paging?: { cursors?: { after?: string }; next?: string };
+      }>(`/act_${cleanId}/campaigns`, {
+        params: {
+          fields: 'id,effective_status,stop_time',
+          filtering,
+          limit: '200',
+          ...(afterCursor ? { after: afterCursor } : {}),
+        },
+      });
+      if (Array.isArray(res.data)) {
+        for (const c of res.data) {
+          if (mapMetaCampaignStatus(c.effective_status, c.stop_time) === 'Active') {
+            activeCount++;
+          }
+        }
+      }
+      const nextAfter = res.paging?.next ? res.paging?.cursors?.after : undefined;
+      if (!nextAfter) break;
+      afterCursor = nextAfter;
+    }
+    return activeCount;
+  } catch {
+    return 0;
+  }
+}
+
+async function fetchMonthlySpendMap(cleanId: string): Promise<Record<string, number>> {
+  const monthlySpend: Record<string, number> = {};
+  try {
+    const now = new Date();
+    const start = new Date(now.getFullYear(), now.getMonth() - 11, 1);
+    const since = `${start.getFullYear()}-${String(start.getMonth() + 1).padStart(2, '0')}-01`;
+    const until = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    const res = await metaGraphFetch<{ data?: Array<{ date_start?: string; spend?: string }> }>(
+      `/act_${cleanId}/insights`,
+      {
+        params: {
+          time_increment: 'monthly',
+          time_range: JSON.stringify({ since, until }),
+          fields: 'spend',
+          limit: '24',
+        },
+      }
+    );
+    for (const row of res.data || []) {
+      const mk = (row.date_start || '').slice(0, 7);
+      const spend = Number(row.spend || 0);
+      if (/^\d{4}-\d{2}$/.test(mk) && Number.isFinite(spend)) {
+        monthlySpend[mk] = Number(spend.toFixed(2));
+      }
+    }
+  } catch {
+    // Non-fatal fallback
+  }
+  return monthlySpend;
 }
 
 async function fetchAccountOverviewFromMeta(cleanId: string) {
@@ -279,22 +372,30 @@ async function fetchAccountOverviewFromMeta(cleanId: string) {
   const currency = account.currency || 'USD';
   const amountSpent = minorUnitsToMajor(account.amount_spent, currency);
   const metaSpendCap = minorUnitsToMajor(account.spend_cap, currency);
+  const outstandingBalance = minorUnitsToMajor(account.balance, currency);
 
   let spentToday = 0;
   let spentThisMonth = 0;
-  try {
-    const [todayRes, monthRes] = await Promise.all([
+  const [insightsOutcome, activeCampaignCount, monthlySpend] = await Promise.all([
+    Promise.all([
       metaGraphFetch<{ data?: Array<{ spend?: string }> }>(`/act_${cleanId}/insights`, {
         params: { date_preset: 'today', fields: 'spend' },
       }),
       metaGraphFetch<{ data?: Array<{ spend?: string }> }>(`/act_${cleanId}/insights`, {
         params: { date_preset: 'this_month', fields: 'spend' },
       }),
-    ]);
-    spentToday = Number(todayRes.data?.[0]?.spend || 0);
-    spentThisMonth = Number(monthRes.data?.[0]?.spend || 0);
-  } catch {
-    // Account insights may be empty on brand-new accounts; non-fatal
+    ]).catch(() => null),
+    fetchActiveCampaignCount(cleanId),
+    fetchMonthlySpendMap(cleanId),
+  ]);
+
+  if (insightsOutcome) {
+    spentToday = Number(insightsOutcome[0].data?.[0]?.spend || 0);
+    spentThisMonth = Number(insightsOutcome[1].data?.[0]?.spend || 0);
+  }
+  const nowMk = `${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}`;
+  if (spentThisMonth > 0 && monthlySpend[nowMk] === undefined) {
+    monthlySpend[nowMk] = Number(spentThisMonth.toFixed(2));
   }
 
   return {
@@ -305,8 +406,11 @@ async function fetchAccountOverviewFromMeta(cleanId: string) {
     metaActualSpendCap: metaSpendCap,
     spendingLimit: metaSpendCap > 0 ? metaSpendCap : amountSpent,
     amountSpent,
+    outstandingBalance,
+    activeCampaignCount,
     spentToday,
     spentThisMonth,
+    monthlySpend,
     timezoneName: account.timezone_name || 'UTC',
   };
 }
@@ -322,10 +426,19 @@ type RawMetaCampaign = {
   start_time?: string;
   stop_time?: string;
   promoted_object?: { page_id?: string };
-  adsets?: { data?: Array<{ promoted_object?: { page_id?: string } }> };
+  adsets?: {
+    data?: Array<{
+      promoted_object?: { page_id?: string };
+      start_time?: string;
+      end_time?: string;
+      optimization_goal?: string;
+      destination_type?: string;
+    }>;
+  };
   ads?: {
     data?: Array<{
       creative?: {
+        actor_id?: string;
         object_story_spec?: { page_id?: string };
         effective_object_story_id?: string;
       };
@@ -340,6 +453,8 @@ function resolvePageIdFromCampaign(c: RawMetaCampaign): string {
   const creativeSpecPageId = c.ads?.data?.find((ad) => ad.creative?.object_story_spec?.page_id)?.creative
     ?.object_story_spec?.page_id;
   if (creativeSpecPageId) return creativeSpecPageId;
+  const actorId = c.ads?.data?.find((ad) => ad.creative?.actor_id)?.creative?.actor_id;
+  if (actorId && /^\d+$/.test(actorId)) return actorId;
   const storyId = c.ads?.data?.find((ad) => ad.creative?.effective_object_story_id)?.creative
     ?.effective_object_story_id;
   if (storyId && storyId.includes('_')) {
@@ -347,6 +462,31 @@ function resolvePageIdFromCampaign(c: RawMetaCampaign): string {
     if (/^\d+$/.test(prefix)) return prefix;
   }
   return 'unassigned';
+}
+
+function resolveCampaignSchedule(c: RawMetaCampaign): { startTime: string; stopTime: string } {
+  const adsetStarts = (c.adsets?.data || [])
+    .map((a) => a.start_time)
+    .filter((v): v is string => Boolean(v))
+    .sort((a, b) => Date.parse(a) - Date.parse(b));
+  const adsetEnds = (c.adsets?.data || [])
+    .map((a) => a.end_time)
+    .filter((v): v is string => Boolean(v))
+    .sort((a, b) => Date.parse(b) - Date.parse(a));
+  return {
+    startTime: c.start_time || adsetStarts[0] || '',
+    stopTime: c.stop_time || adsetEnds[0] || '',
+  };
+}
+
+function resolveAdSetRouting(c: RawMetaCampaign): { destinationType: string; optimizationGoal: string } {
+  const adsets = c.adsets?.data || [];
+  const dest = adsets.map((a) => a.destination_type).find((v) => Boolean(v)) || '';
+  const opt = adsets.map((a) => a.optimization_goal).find((v) => Boolean(v)) || '';
+  return {
+    destinationType: dest.slice(0, 60),
+    optimizationGoal: opt.slice(0, 60),
+  };
 }
 
 async function fetchAccountCampaignsFromMeta(
@@ -368,7 +508,7 @@ async function fetchAccountCampaignsFromMeta(
     }>(`/act_${cleanId}/campaigns`, {
       params: {
         fields:
-          'id,name,status,effective_status,objective,daily_budget,lifetime_budget,start_time,stop_time,promoted_object,adsets.limit(10){promoted_object},ads.limit(5){creative{object_story_spec,effective_object_story_id}}',
+          'id,name,status,effective_status,objective,daily_budget,lifetime_budget,start_time,stop_time,promoted_object,adsets.limit(10){promoted_object,start_time,end_time,optimization_goal,destination_type},ads.limit(5){creative{actor_id,object_story_spec,effective_object_story_id}}',
         limit: '100',
         ...(afterCursor ? { after: afterCursor } : {}),
       },
@@ -394,13 +534,18 @@ async function fetchAccountCampaignsFromMeta(
   await Promise.all(
     Array.from(pageIdSet).map(async (pId) => {
       try {
-        const p = await metaGraphFetch<{ id: string; name?: string; picture?: { data?: { url?: string } } }>(`/${pId}`, {
-          params: { fields: 'id,name,picture{url}' },
+        const p = await metaGraphFetch<{
+          id: string;
+          name?: string;
+          picture?: { data?: { url?: string; is_silhouette?: boolean } };
+        }>(`/${pId}`, {
+          params: { fields: 'id,name,picture.type(large){url,is_silhouette}' },
         });
+        const picUrl = p.picture?.data?.is_silhouette ? '' : p.picture?.data?.url || '';
         pagesMap.set(pId, {
           metaPageId: p.id,
           pageName: p.name || `Page ${p.id}`,
-          profileImageUrl: p.picture?.data?.url || '',
+          profileImageUrl: picUrl,
         });
       } catch {
         pagesMap.set(pId, {
@@ -419,6 +564,16 @@ async function fetchAccountCampaignsFromMeta(
     insightParams.time_range = JSON.stringify({ since, until });
   } else {
     insightParams.date_preset = datePreset;
+  }
+
+  const dailyParams: Record<string, string> = {
+    fields: 'spend,impressions,reach,clicks,inline_link_clicks,actions,action_values,cpm,cpc,ctr',
+    time_increment: '1',
+  };
+  if (since && until) {
+    dailyParams.time_range = JSON.stringify({ since, until });
+  } else {
+    dailyParams.date_preset = 'last_90d';
   }
 
   const syncedCampaigns = await Promise.all(
@@ -444,14 +599,14 @@ async function fetchAccountCampaignsFromMeta(
         const [aggRes, dailyRes] = await Promise.all([
           metaGraphFetch<{ data?: any[] }>(`/${c.id}/insights`, { params: insightParams }),
           metaGraphFetch<{ data?: any[] }>(`/${c.id}/insights`, {
-            params: { ...insightParams, time_increment: '1' },
+            params: dailyParams,
           }),
         ]);
         agg = aggRes.data?.[0] || {};
-        dailySeries = (dailyRes.data || []).slice(-60).map((row) => {
-          const rowMsgs = extractActionCount(row.actions, ['onsite_conversion.messaging_conversation_started_7d']);
-          const rowLeads = extractActionCount(row.actions, ['lead', 'onsite_conversion.lead_grouped']);
-          const rowPurch = extractActionCount(row.actions, ['purchase', 'omni_purchase']);
+        dailySeries = (dailyRes.data || []).slice(-90).map((row) => {
+          const rowMsgs = pickActionCount(row.actions, MESSAGE_ACTION_TYPES);
+          const rowLeads = pickActionCount(row.actions, LEAD_ACTION_TYPES);
+          const rowPurch = pickActionCount(row.actions, PURCHASE_ACTION_TYPES);
           const rowResults = rowMsgs + rowLeads + rowPurch || Number(row.inline_link_clicks || row.clicks || 0);
           return {
             date: row.date_start,
@@ -471,12 +626,10 @@ async function fetchAccountCampaignsFromMeta(
       const reach = Number(agg.reach || 0);
       const clicks = Number(agg.clicks || 0);
       const linkClicks = Number(agg.inline_link_clicks || 0);
-      const messagingConversations = extractActionCount(agg.actions, [
-        'onsite_conversion.messaging_conversation_started_7d',
-      ]);
-      const leads = extractActionCount(agg.actions, ['lead', 'onsite_conversion.lead_grouped']);
-      const purchases = extractActionCount(agg.actions, ['purchase', 'omni_purchase']);
-      const purchaseValue = extractActionCount(agg.action_values, ['purchase', 'omni_purchase']);
+      const messagingConversations = pickActionCount(agg.actions, MESSAGE_ACTION_TYPES);
+      const leads = pickActionCount(agg.actions, LEAD_ACTION_TYPES);
+      const purchases = pickActionCount(agg.actions, PURCHASE_ACTION_TYPES);
+      const purchaseValue = pickActionCount(agg.action_values, PURCHASE_ACTION_TYPES);
       const results = messagingConversations + leads + purchases || linkClicks || clicks;
       const costPerResult = results > 0 ? Number((spend / results).toFixed(2)) : 0;
       const cpm = Number(agg.cpm || (impressions > 0 ? (spend / impressions) * 1000 : 0));
@@ -488,6 +641,8 @@ async function fetchAccountCampaignsFromMeta(
       const budget = hasDaily
         ? minorUnitsToMajor(c.daily_budget, currency)
         : minorUnitsToMajor(c.lifetime_budget, currency);
+      const { startTime, stopTime } = resolveCampaignSchedule(c);
+      const { destinationType, optimizationGoal } = resolveAdSetRouting(c);
 
       return {
         id: c.id,
@@ -497,8 +652,10 @@ async function fetchAccountCampaignsFromMeta(
         pageName: pageMeta.pageName,
         pageProfileImageUrl: pageMeta.profileImageUrl,
         campaignName: c.name,
-        status: mapMetaCampaignStatus(c.effective_status || c.status, c.stop_time),
+        status: mapMetaCampaignStatus(c.effective_status || c.status, stopTime),
         objective: c.objective || 'OUTCOME_ENGAGEMENT',
+        destinationType,
+        optimizationGoal,
         budget,
         budgetType: (hasDaily ? 'daily' : 'lifetime') as 'daily' | 'lifetime',
         amountSpent: spend,
@@ -516,12 +673,24 @@ async function fetchAccountCampaignsFromMeta(
         cpc: Number(cpc.toFixed(2)),
         ctr: Number(ctr.toFixed(2)),
         roas,
-        startDate: c.start_time ? c.start_time.slice(0, 10) : '',
-        endDate: c.stop_time ? c.stop_time.slice(0, 10) : '',
+        startDate: startTime ? startTime.slice(0, 40) : '',
+        endDate: stopTime ? stopTime.slice(0, 40) : '',
         dailySeries,
       };
     })
   );
+
+  const statusPriority: Record<'Active' | 'Paused' | 'Completed', number> = {
+    Active: 0,
+    Paused: 1,
+    Completed: 2,
+  };
+  syncedCampaigns.sort((a, b) => {
+    const pa = statusPriority[a.status] ?? 1;
+    const pb = statusPriority[b.status] ?? 1;
+    if (pa !== pb) return pa - pb;
+    return (b.startDate || '').localeCompare(a.startDate || '');
+  });
 
   return {
     adAccountId: `act_${cleanId}`,
@@ -537,6 +706,7 @@ type FirestoreRestValue = {
   integerValue?: string;
   timestampValue?: string;
   mapValue?: { fields?: Record<string, FirestoreRestValue> };
+  arrayValue?: { values?: FirestoreRestValue[] };
 };
 
 function readFsString(v?: FirestoreRestValue): string {
@@ -557,6 +727,42 @@ const shareSyncCache = new Map<string, { fetchedAt: number; data: any }>();
 
 async function startServer() {
   const app = express();
+
+  const defaultAllowedOrigins = new Set([
+    `https://${firebaseConfig.projectId}.web.app`,
+    `https://${firebaseConfig.projectId}.firebaseapp.com`,
+    'http://localhost:3000',
+    'http://127.0.0.1:3000',
+    'http://localhost:5173',
+    'http://127.0.0.1:5173',
+  ]);
+  const envOriginsRaw = (process.env.CORS_ALLOWED_ORIGINS || '').trim();
+  const allowAllOrigins = envOriginsRaw === '*';
+  const configuredOrigins = new Set(
+    envOriginsRaw
+      .split(',')
+      .map((s) => s.trim().replace(/\/+$/, ''))
+      .filter(Boolean)
+  );
+
+  app.use((req, res, next) => {
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin.replace(/\/+$/, '') : '';
+    if (
+      origin &&
+      (allowAllOrigins || configuredOrigins.has(origin) || defaultAllowedOrigins.has(origin))
+    ) {
+      res.setHeader('Access-Control-Allow-Origin', allowAllOrigins ? '*' : origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization');
+    }
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
   app.use(express.json({ limit: '1mb' }));
 
   app.get('/api/health', (_req, res) => {
@@ -694,22 +900,30 @@ async function startServer() {
           const currency = account.currency || 'USD';
           const amountSpent = minorUnitsToMajor(account.amount_spent, currency);
           const metaSpendCap = minorUnitsToMajor(account.spend_cap, currency);
+          const outstandingBalance = minorUnitsToMajor(account.balance, currency);
 
           let spentToday = 0;
           let spentThisMonth = 0;
-          try {
-            const [todayRes, monthRes] = await Promise.all([
+          const [insightsOutcome, activeCampaignCount, monthlySpend] = await Promise.all([
+            Promise.all([
               metaGraphFetch<{ data?: Array<{ spend?: string }> }>(`/act_${cleanId}/insights`, {
                 params: { date_preset: 'today', fields: 'spend' },
               }),
               metaGraphFetch<{ data?: Array<{ spend?: string }> }>(`/act_${cleanId}/insights`, {
                 params: { date_preset: 'this_month', fields: 'spend' },
               }),
-            ]);
-            spentToday = Number(todayRes.data?.[0]?.spend || 0);
-            spentThisMonth = Number(monthRes.data?.[0]?.spend || 0);
-          } catch {
-            // Non-fatal if insights are empty
+            ]).catch(() => null),
+            fetchActiveCampaignCount(cleanId),
+            fetchMonthlySpendMap(cleanId),
+          ]);
+
+          if (insightsOutcome) {
+            spentToday = Number(insightsOutcome[0].data?.[0]?.spend || 0);
+            spentThisMonth = Number(insightsOutcome[1].data?.[0]?.spend || 0);
+          }
+          const nowMk = `${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}`;
+          if (spentThisMonth > 0 && monthlySpend[nowMk] === undefined) {
+            monthlySpend[nowMk] = Number(spentThisMonth.toFixed(2));
           }
 
           return {
@@ -720,8 +934,11 @@ async function startServer() {
             metaActualSpendCap: metaSpendCap,
             spendingLimit: metaSpendCap > 0 ? metaSpendCap : amountSpent,
             amountSpent,
+            outstandingBalance,
+            activeCampaignCount,
             spentToday,
             spentThisMonth,
+            monthlySpend,
             timezoneName: account.timezone_name || 'UTC',
           };
         })
@@ -738,45 +955,82 @@ async function startServer() {
     }
   });
 
-  // Attempt official Meta Ad Account spend_cap update
+  // Attempt official Meta Ad Account spend_cap update (strictly single account, in major currency units / USD)
   app.post('/api/meta/update-spend-cap', requirePermission(['manageAdAccounts']), async (req, res) => {
     const cleanId = sanitizeAdAccountId(req.body?.adAccountId);
     const spendCapUsd = Number(req.body?.spendCapUsd);
-    const currency = typeof req.body?.currency === 'string' ? req.body.currency : 'USD';
+    const currency = typeof req.body?.currency === 'string' && req.body.currency.trim() ? req.body.currency.trim() : 'USD';
 
     if (!cleanId || !Number.isFinite(spendCapUsd) || spendCapUsd < 0) {
       res.status(400).json({ error: 'Valid adAccountId and non-negative spendCapUsd are required.' });
       return;
     }
 
+    const targetMajor = Number(spendCapUsd.toFixed(2));
+
     if (!getMetaAccessToken()) {
       res.json({
         ok: true,
         metaSynced: false,
         mode: 'internal_allocation',
+        confirmedSpendCap: targetMajor,
         metaError: 'META_ACCESS_TOKEN is not configured; saved as internal client spending allocation.',
       });
       return;
     }
 
     try {
+      // Meta POST /act_<id> spend_cap expects major currency units (e.g. "50" for $50 USD),
+      // unlike GET /act_<id> which returns minor units ("5000"). Sending minor units causes a 100x cap jump.
       const form = new URLSearchParams();
-      form.set('spend_cap', String(majorToMinorUnits(spendCapUsd, currency)));
+      form.set('spend_cap', String(targetMajor));
       await metaGraphFetch(`/act_${cleanId}`, {
         method: 'POST',
         body: form,
       });
 
+      // Read-after-write verification so the returned spend cap matches exact dollars
+      let confirmedSpendCap = targetMajor;
+      try {
+        const verified = await metaGraphFetch<{ spend_cap?: string; currency?: string }>(`/act_${cleanId}`, {
+          params: { fields: 'spend_cap,currency' },
+        });
+        const actualCurrency = verified.currency || currency;
+        let verifiedMajor = minorUnitsToMajor(verified.spend_cap, actualCurrency);
+
+        // Safety fallback: if a specific currency/account endpoint treated the POST value as minor units (1/100th)
+        if (targetMajor > 5 && verifiedMajor > 0 && Math.abs(verifiedMajor * 100 - targetMajor) <= 1) {
+          const minorForm = new URLSearchParams();
+          minorForm.set('spend_cap', String(majorToMinorUnits(targetMajor, actualCurrency)));
+          await metaGraphFetch(`/act_${cleanId}`, {
+            method: 'POST',
+            body: minorForm,
+          });
+          const recheck = await metaGraphFetch<{ spend_cap?: string; currency?: string }>(`/act_${cleanId}`, {
+            params: { fields: 'spend_cap,currency' },
+          });
+          verifiedMajor = minorUnitsToMajor(recheck.spend_cap, recheck.currency || actualCurrency);
+        }
+
+        if (targetMajor === 0 || verifiedMajor > 0) {
+          confirmedSpendCap = Number(verifiedMajor.toFixed(2));
+        }
+      } catch {
+        // Non-fatal verification fallback; keep targetMajor
+      }
+
       res.json({
         ok: true,
         metaSynced: true,
         mode: 'meta_api',
+        confirmedSpendCap,
       });
     } catch (err: any) {
       res.json({
         ok: true,
         metaSynced: false,
         mode: 'internal_allocation',
+        confirmedSpendCap: targetMajor,
         metaError: err.message || 'Meta API did not allow updating spend_cap; tracked as internal allocation.',
       });
     }
@@ -960,6 +1214,49 @@ async function startServer() {
         }
 
         const cmpRes = await fetchAccountCampaignsFromMeta(cleanId, { datePreset: 'last_30d' });
+        const rawGroups = payloadFields.pageGroups?.arrayValue?.values || [];
+
+        if (rawGroups.length > 0) {
+          const pageGroups = rawGroups.map((gv) => {
+            const gf = gv.mapValue?.fields || {};
+            const groupPageId = readFsString(gf.pageId);
+            const groupMetaPageId = readFsString(gf.metaPageId);
+            const groupPageName = readFsString(gf.pageName);
+            const groupProfileImg = readFsString(gf.profileImageUrl);
+            const normGroupName = groupPageName.trim().toLowerCase();
+
+            const matched = cmpRes.campaigns.filter((c) => {
+              if (groupMetaPageId && c.metaPageId) return c.metaPageId === groupMetaPageId;
+              return Boolean(normGroupName) && c.pageName.trim().toLowerCase() === normGroupName;
+            });
+
+            return {
+              pageId: groupPageId,
+              metaPageId: groupMetaPageId,
+              pageName: groupPageName,
+              profileImageUrl: groupProfileImg,
+              campaigns: matched.slice(0, 60).map((c) => ({
+                ...c,
+                dailySeries: c.dailySeries.slice(-30),
+              })),
+            };
+          });
+
+          const flattened = pageGroups.flatMap((g) => g.campaigns).slice(0, 120);
+          const resultPayload = {
+            ok: true,
+            configured: true,
+            linkType: 'campaign_report',
+            syncedAt,
+            pageGroups,
+            campaigns: flattened,
+          };
+
+          shareSyncCache.set(rawToken, { fetchedAt: Date.now(), data: resultPayload });
+          res.json(resultPayload);
+          return;
+        }
+
         const pageCampaigns = metaPageId
           ? cmpRes.campaigns.filter((c) => c.metaPageId === metaPageId)
           : cmpRes.campaigns;
@@ -1011,9 +1308,9 @@ async function startServer() {
     try {
       const dailyRes = await metaGraphFetch<{ data?: any[] }>(`/${campaignId}/insights`, { params });
       const dailySeries = (dailyRes.data || []).map((row) => {
-        const msgs = extractActionCount(row.actions, ['onsite_conversion.messaging_conversation_started_7d']);
-        const leads = extractActionCount(row.actions, ['lead', 'onsite_conversion.lead_grouped']);
-        const purch = extractActionCount(row.actions, ['purchase', 'omni_purchase']);
+        const msgs = pickActionCount(row.actions, MESSAGE_ACTION_TYPES);
+        const leads = pickActionCount(row.actions, LEAD_ACTION_TYPES);
+        const purch = pickActionCount(row.actions, PURCHASE_ACTION_TYPES);
         const results = msgs + leads + purch || Number(row.inline_link_clicks || row.clicks || 0);
         return {
           date: row.date_start,
@@ -1096,10 +1393,17 @@ export class ErrorOverlay extends HTMLElement {
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(__dirname, 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
-    });
+    const indexHtmlPath = path.join(distPath, 'index.html');
+    if (fs.existsSync(indexHtmlPath)) {
+      app.use(express.static(distPath));
+      app.get('*', (_req, res) => {
+        res.sendFile(indexHtmlPath);
+      });
+    } else {
+      app.get('/', (_req, res) => {
+        res.json({ ok: true, service: 'adpulse-meta-suite', mode: 'api-only' });
+      });
+    }
   }
 
   const port = Number(process.env.PORT) || 3000;

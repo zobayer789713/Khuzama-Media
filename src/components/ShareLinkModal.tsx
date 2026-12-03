@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Calendar, Check, Copy, ExternalLink, Link2, RefreshCw, ShieldAlert, Trash2, X } from 'lucide-react';
+import { Calendar, Check, Copy, ExternalLink, Layers, Link2, RefreshCw, ShieldAlert, Trash2, X } from 'lucide-react';
 import {
   deleteShareLink,
   generateShareLink,
@@ -8,13 +8,15 @@ import {
   updateShareLinkExpiration,
 } from '../services/firestoreService';
 import { buildShareUrl, formatDateShort } from '../lib/format';
-import type { SharedLink, ShareLinkType } from '../types';
+import type { FacebookPage, SharedLink, ShareLinkType } from '../types';
 
 interface ShareLinkModalProps {
   open: boolean;
   onClose: () => void;
   linkType: ShareLinkType;
   targetId: string;
+  mergedPageIds?: string[];
+  pages?: FacebookPage[];
   targetName: string;
   clientName?: string;
   existingLinks: SharedLink[];
@@ -25,6 +27,8 @@ export const ShareLinkModal: React.FC<ShareLinkModalProps> = ({
   onClose,
   linkType,
   targetId,
+  mergedPageIds,
+  pages = [],
   targetName,
   clientName,
   existingLinks,
@@ -36,7 +40,20 @@ export const ShareLinkModal: React.FC<ShareLinkModalProps> = ({
 
   if (!open) return null;
 
-  const targetLinks = existingLinks.filter((l) => l.linkType === linkType && l.targetId === targetId);
+  const isMergedRequest = linkType === 'campaign_report' && Array.isArray(mergedPageIds) && mergedPageIds.length > 1;
+  const pageNameById = new Map(pages.map((p) => [p.id, p.pageName]));
+
+  const targetLinks = existingLinks.filter((l) => {
+    if (l.linkType !== linkType) return false;
+    if (isMergedRequest) {
+      const lIds = l.mergedPageIds || [];
+      if (lIds.length === mergedPageIds!.length) {
+        return lIds.every((id, idx) => id === mergedPageIds![idx]);
+      }
+      return l.targetId === targetId && l.targetName === targetName;
+    }
+    return l.targetId === targetId || (Array.isArray(l.mergedPageIds) && l.mergedPageIds.includes(targetId));
+  });
 
   const handleCreate = async () => {
     setBusy(true);
@@ -46,6 +63,7 @@ export const ShareLinkModal: React.FC<ShareLinkModalProps> = ({
       await generateShareLink({
         linkType,
         targetId,
+        mergedPageIds: isMergedRequest ? mergedPageIds : undefined,
         targetName,
         clientName,
         expiresAt,
@@ -116,7 +134,11 @@ export const ShareLinkModal: React.FC<ShareLinkModalProps> = ({
         <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 px-6 py-4">
           <div>
             <h3 className="text-lg font-semibold text-slate-900 dark:text-white">
-              {linkType === 'ad_account' ? 'Client Ad Account Share Links' : 'Facebook Page Campaign Report Links'}
+              {linkType === 'ad_account'
+                ? 'Client Ad Account Share Links'
+                : isMergedRequest
+                  ? `Merged Page Report Links (${mergedPageIds!.length} Pages)`
+                  : 'Facebook Page Campaign Report Links'}
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
               {targetName} {clientName ? `· ${clientName}` : ''} · Read-only mobile dashboard
@@ -137,6 +159,26 @@ export const ShareLinkModal: React.FC<ShareLinkModalProps> = ({
             <div className="flex items-center gap-2 rounded-xl border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/60 px-4 py-3 text-sm text-red-700 dark:text-red-300">
               <ShieldAlert className="h-4 w-4 shrink-0" />
               <span>{error}</span>
+            </div>
+          )}
+
+          {isMergedRequest && (
+            <div className="rounded-xl border border-blue-200/80 dark:border-blue-900/60 bg-blue-50/70 dark:bg-blue-950/30 p-3.5 text-xs">
+              <div className="flex items-center gap-1.5 font-semibold text-blue-800 dark:text-blue-300 mb-2">
+                <Layers className="h-3.5 w-3.5" />
+                Merged Page Display Order (Top to Bottom in Client View)
+              </div>
+              <div className="space-y-1">
+                {mergedPageIds!.map((pid, idx) => (
+                  <div key={pid} className="flex items-center gap-2 text-slate-700 dark:text-slate-200">
+                    <span className="font-mono font-semibold text-blue-700 dark:text-blue-400">#{idx + 1}</span>
+                    <span>{pageNameById.get(pid) || pid}</span>
+                    <span className="text-[11px] text-slate-400">
+                      {idx === 0 ? '(Top Section)' : '(Below)'}
+                    </span>
+                  </div>
+                ))}
+              </div>
             </div>
           )}
 
@@ -163,11 +205,16 @@ export const ShareLinkModal: React.FC<ShareLinkModalProps> = ({
                 className="inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-60 transition-colors whitespace-nowrap"
               >
                 <Link2 className="h-4 w-4" />
-                {busy ? 'Generating…' : 'Generate Private Link'}
+                {busy ? 'Generating…' : isMergedRequest ? 'Generate Merged Link' : 'Generate Private Link'}
               </button>
             </div>
             <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">
-              Links use a 256-bit random token and display only this {linkType === 'ad_account' ? 'Ad Account' : 'Facebook Page'}.
+              Links use a 256-bit random token and display only{' '}
+              {linkType === 'ad_account'
+                ? 'this Ad Account'
+                : isMergedRequest
+                  ? `these ${mergedPageIds!.length} merged Facebook Pages`
+                  : 'this Facebook Page'}.
             </p>
           </div>
 
@@ -184,13 +231,14 @@ export const ShareLinkModal: React.FC<ShareLinkModalProps> = ({
               targetLinks.map((link) => {
                 const url = buildShareUrl(link.token);
                 const isExpired = link.expiresAt ? link.expiresAt.getTime() < Date.now() : false;
+                const linkPageCount = Array.isArray(link.mergedPageIds) ? link.mergedPageIds.length : 0;
                 return (
                   <div
                     key={link.id}
                     className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-4 space-y-3"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 text-xs">
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
                         <span
                           className={`font-semibold ${
                             !link.isActive
@@ -202,6 +250,14 @@ export const ShareLinkModal: React.FC<ShareLinkModalProps> = ({
                         >
                           {!link.isActive ? 'Disabled' : isExpired ? 'Expired' : 'Active'}
                         </span>
+                        {linkPageCount > 1 && (
+                          <>
+                            <span className="text-slate-300 dark:text-slate-700">·</span>
+                            <span className="font-semibold text-blue-700 dark:text-blue-400">
+                              Merged {linkPageCount} Pages
+                            </span>
+                          </>
+                        )}
                         <span className="text-slate-300 dark:text-slate-700">·</span>
                         <span className="text-slate-500 dark:text-slate-400">Created {formatDateShort(link.createdAt)}</span>
                         <span className="text-slate-300 dark:text-slate-700">·</span>
@@ -295,3 +351,4 @@ export const ShareLinkModal: React.FC<ShareLinkModalProps> = ({
     </div>
   );
 };
+

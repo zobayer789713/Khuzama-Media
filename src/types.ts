@@ -52,9 +52,14 @@ export interface DailyPoint {
   results: number;
 }
 
+export type ClientType = 'ad_account' | 'campaign_page';
+
 export interface Client {
   id: string;
   name: string;
+  clientType?: ClientType;
+  sellingRateBdt?: number | null;
+  mergedPageIds?: string[];
   phone?: string;
   email?: string;
   notes?: string;
@@ -75,9 +80,12 @@ export interface AdAccount {
   remainingLimit: number;
   spentToday: number;
   spentThisMonth: number;
+  monthlySpend?: Record<string, number>;
   budgetEditsCount: number;
   sourceType: 'meta_api' | 'manual';
   metaActualSpendCap?: number | null;
+  outstandingBalance?: number;
+  activeCampaignCount?: number;
   isDesignatedCampaignAccount?: boolean;
   dollarBuyingRate?: number | null;
   dollarSellingRate?: number | null;
@@ -127,6 +135,8 @@ export interface Campaign {
   campaignName: string;
   status: CampaignStatus;
   objective: string;
+  destinationType?: string;
+  optimizationGoal?: string;
   budget: number;
   budgetType: 'daily' | 'lifetime';
   amountSpent: number;
@@ -155,6 +165,19 @@ export interface Campaign {
   updatedAt: Date;
 }
 
+export interface DollarPurchase {
+  id: string;
+  purchaseDate: string;
+  monthKey: string;
+  usdAmount: number;
+  buyingRateBdt: number;
+  totalCostBdt: number;
+  notes?: string;
+  createdByEmail: string;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
 export interface WorkspacePricing {
   id: 'pricing';
   defaultBuyingRate: number;
@@ -171,6 +194,7 @@ export interface SharedLink {
   token: string;
   linkType: ShareLinkType;
   targetId: string;
+  mergedPageIds?: string[];
   targetName: string;
   clientName?: string;
   isActive: boolean;
@@ -186,6 +210,8 @@ export interface SharedCampaignItem {
   pageName?: string;
   status: CampaignStatus;
   objective: string;
+  destinationType?: string;
+  optimizationGoal?: string;
   budget: number;
   budgetType: 'daily' | 'lifetime';
   amountSpent: number;
@@ -236,6 +262,14 @@ export interface AdAccountSharePayload {
   campaigns?: SharedCampaignItem[];
 }
 
+export interface SharedPageGroup {
+  pageId: string;
+  metaPageId?: string;
+  pageName: string;
+  profileImageUrl: string;
+  campaigns: SharedCampaignItem[];
+}
+
 export interface CampaignReportSharePayload {
   pageName: string;
   metaPageId?: string;
@@ -244,6 +278,8 @@ export interface CampaignReportSharePayload {
   clientName: string;
   lastSyncedAt: string | null;
   campaigns: SharedCampaignItem[];
+  isMerged?: boolean;
+  pageGroups?: SharedPageGroup[];
 }
 
 export interface SharedSnapshot {

@@ -1,43 +1,44 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
+  Calendar,
   Check,
   CreditCard,
   DollarSign,
   Layers,
-  RefreshCw,
-  RotateCcw,
-  Save,
+  Plus,
   ShieldAlert,
+  Trash2,
   TrendingUp,
+  Wallet,
   X,
 } from 'lucide-react';
 import { useAuth } from '../lib/authContext';
 import {
-  computeCampaignProfit,
-  DEFAULT_BUYING_RATE,
-  DEFAULT_CAMPAIGN_BUYING_RATE,
-  DEFAULT_CAMPAIGN_SELLING_RATE,
+  computeMonthlyLedger,
   DEFAULT_SELLING_RATE,
+  formatMonthLabel,
+  getAvailableMonths,
+  getCurrentMonthKey,
   KHUZAMA_CAMPAIGN_ACCOUNT_NAME,
-  resolveAccountRates,
-  resolveCampaignRates,
-  sortCampaignsByPriority,
 } from '../lib/accountFilters';
-import { formatBdt, formatCurrency } from '../lib/format';
+import { formatBdt, formatCurrency, formatDateShort } from '../lib/format';
 import {
-  applyRatesToAdAccounts,
-  applyRatesToCampaigns,
+  createClient,
+  createDollarPurchase,
+  deleteDollarPurchase,
   recordActivityLog,
-  saveWorkspacePricing,
   updateAdAccountDetails,
-  updateCampaignRates,
+  updateClientRateOrPages,
+  updateFacebookPage,
 } from '../services/firestoreService';
-import type { AdAccount, Campaign, CampaignStatus, WorkspacePricing } from '../types';
+import type { AdAccount, Campaign, Client, DollarPurchase, FacebookPage } from '../types';
 
 interface ProfitRatesViewProps {
   accounts: AdAccount[];
   campaigns: Campaign[];
-  pricing: WorkspacePricing | null;
+  pages: FacebookPage[];
+  clients: Client[];
+  dollarPurchases: DollarPurchase[];
   searchQuery: string;
 }
 
@@ -47,375 +48,295 @@ const inputCls =
 export const ProfitRatesView: React.FC<ProfitRatesViewProps> = ({
   accounts,
   campaigns,
-  pricing,
+  pages,
+  clients,
+  dollarPurchases,
   searchQuery,
 }) => {
   const { can } = useAuth();
-  const canEditRates = can('manageAdAccounts') || can('manageCampaigns');
+  const canEditLedger = can('manageAdAccounts') || can('manageCampaigns');
+  const canEditClientRates = canEditLedger || can('manageClients');
+  const canLinkAccounts = can('manageAdAccounts') || can('manageClients');
+  const canLinkPages = can('manageCampaigns') || can('manageClients');
 
-  // Independent Ad Account Default Rates
-  const [accDefaultBuy, setAccDefaultBuy] = useState<string>(
-    String(pricing?.defaultBuyingRate ?? DEFAULT_BUYING_RATE)
+  const availableMonths = useMemo(
+    () => getAvailableMonths(accounts, campaigns, dollarPurchases),
+    [accounts, campaigns, dollarPurchases]
   );
-  const [accDefaultSell, setAccDefaultSell] = useState<string>(
-    String(pricing?.defaultSellingRate ?? DEFAULT_SELLING_RATE)
-  );
-  const [savingAccGlobal, setSavingAccGlobal] = useState(false);
 
-  // Independent Ad Campaign Default Rates
-  const [cmpDefaultBuy, setCmpDefaultBuy] = useState<string>(
-    String(pricing?.campaignBuyingRate ?? pricing?.defaultBuyingRate ?? DEFAULT_CAMPAIGN_BUYING_RATE)
-  );
-  const [cmpDefaultSell, setCmpDefaultSell] = useState<string>(
-    String(pricing?.campaignSellingRate ?? pricing?.defaultSellingRate ?? DEFAULT_CAMPAIGN_SELLING_RATE)
-  );
-  const [savingCmpGlobal, setSavingCmpGlobal] = useState(false);
+  const [selectedMonth, setSelectedMonth] = useState<string>(getCurrentMonthKey());
+  const [showAllPurchaseMonths, setShowAllPurchaseMonths] = useState(false);
 
-  // Per-account draft rate edits keyed by account.id
-  const [accDrafts, setAccDrafts] = useState<Record<string, { buy: string; sell: string }>>({});
-  const [savingAccId, setSavingAccId] = useState<string | null>(null);
+  // Log Dollar Purchase form
+  const [showAddPurchase, setShowAddPurchase] = useState(false);
+  const [purchaseDate, setPurchaseDate] = useState<string>(new Date().toISOString().slice(0, 10));
+  const [usdAmount, setUsdAmount] = useState<string>('');
+  const [buyingRateBdt, setBuyingRateBdt] = useState<string>('');
+  const [purchaseNotes, setPurchaseNotes] = useState<string>('');
+  const [savingPurchase, setSavingPurchase] = useState(false);
 
-  // Per-campaign draft rate edits keyed by campaign.id
-  const [cmpDrafts, setCmpDrafts] = useState<Record<string, { buy: string; sell: string }>>({});
-  const [savingCmpId, setSavingCmpId] = useState<string | null>(null);
+  // Per-account and per-page client selling rate drafts
+  const [accountRateDrafts, setAccountRateDrafts] = useState<Record<string, string>>({});
+  const [savingAccountKey, setSavingAccountKey] = useState<string | null>(null);
+  const [pageRateDrafts, setPageRateDrafts] = useState<Record<string, string>>({});
+  const [savingPageKey, setSavingPageKey] = useState<string | null>(null);
 
-  const [statusFilter, setStatusFilter] = useState<'All' | CampaignStatus>('All');
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [bannerSuccess, setBannerSuccess] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (pricing) {
-      setAccDefaultBuy(String(pricing.defaultBuyingRate));
-      setAccDefaultSell(String(pricing.defaultSellingRate));
-      setCmpDefaultBuy(String(pricing.campaignBuyingRate ?? pricing.defaultBuyingRate));
-      setCmpDefaultSell(String(pricing.campaignSellingRate ?? pricing.defaultSellingRate));
-    }
-  }, [
-    pricing?.defaultBuyingRate,
-    pricing?.defaultSellingRate,
-    pricing?.campaignBuyingRate,
-    pricing?.campaignSellingRate,
-  ]);
+  const ledger = useMemo(
+    () =>
+      computeMonthlyLedger({
+        monthKey: selectedMonth,
+        dollarPurchases,
+        accounts,
+        campaigns,
+        pages,
+        clients,
+      }),
+    [selectedMonth, dollarPurchases, accounts, campaigns, pages, clients]
+  );
 
-  const parsedAccBuy = Math.max(0, Number(accDefaultBuy || 0));
-  const parsedAccSell = Math.max(0, Number(accDefaultSell || 0));
-  const accSpread = parsedAccSell - parsedAccBuy;
-  const accMarginPct = parsedAccSell > 0 ? (accSpread / parsedAccSell) * 100 : 0;
+  // Month-by-month profit history across all known months
+  const monthlyHistory = useMemo(() => {
+    return availableMonths.map((mk) =>
+      computeMonthlyLedger({
+        monthKey: mk,
+        dollarPurchases,
+        accounts,
+        campaigns,
+        pages,
+        clients,
+      })
+    );
+  }, [availableMonths, dollarPurchases, accounts, campaigns, pages, clients]);
 
-  const parsedCmpBuy = Math.max(0, Number(cmpDefaultBuy || 0));
-  const parsedCmpSell = Math.max(0, Number(cmpDefaultSell || 0));
-  const cmpSpread = parsedCmpSell - parsedCmpBuy;
-  const cmpMarginPct = parsedCmpSell > 0 ? (cmpSpread / parsedCmpSell) * 100 : 0;
+  const parsedUsd = Math.max(0, Number(usdAmount || 0));
+  const parsedRate = Math.max(0, Number(buyingRateBdt || 0));
+  const previewTotalCost = parsedUsd * parsedRate;
 
-  const handleSaveAdAccountRates = async (applyToAll: boolean) => {
-    if (!Number.isFinite(parsedAccBuy) || !Number.isFinite(parsedAccSell)) {
-      setBannerError('Please enter valid numeric Ad Account buying and sales rates in BDT.');
+  const handleLogDollarPurchase = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!purchaseDate || !/^\d{4}-\d{2}-\d{2}$/.test(purchaseDate)) {
+      setBannerError('Please select a valid purchase date.');
       return;
     }
-    setSavingAccGlobal(true);
+    if (!Number.isFinite(parsedUsd) || parsedUsd <= 0) {
+      setBannerError('Enter a valid USD amount greater than 0.');
+      return;
+    }
+    if (!Number.isFinite(parsedRate) || parsedRate <= 0) {
+      setBannerError('Enter a valid buying rate in BDT greater than 0.');
+      return;
+    }
+
+    setSavingPurchase(true);
     setBannerError(null);
     setBannerSuccess(null);
     try {
-      await saveWorkspacePricing({
-        defaultBuyingRate: parsedAccBuy,
-        defaultSellingRate: parsedAccSell,
+      await createDollarPurchase({
+        purchaseDate,
+        usdAmount: parsedUsd,
+        buyingRateBdt: parsedRate,
+        notes: purchaseNotes,
       });
-
-      if (applyToAll && accounts.length > 0) {
-        await applyRatesToAdAccounts(accounts, {
-          dollarBuyingRate: parsedAccBuy,
-          dollarSellingRate: parsedAccSell,
-        });
-        setAccDrafts({});
-        setBannerSuccess(
-          `Saved Ad Account rate (Buy ৳${parsedAccBuy.toFixed(2)} / Sell ৳${parsedAccSell.toFixed(
-            2
-          )}) and updated all ${accounts.length} Ad Account(s).`
-        );
-      } else {
-        setBannerSuccess(
-          `Saved default Ad Account rate (Buy ৳${parsedAccBuy.toFixed(2)} / Sell ৳${parsedAccSell.toFixed(2)}).`
-        );
-      }
+      const mk = purchaseDate.slice(0, 7);
+      setSelectedMonth(mk);
+      setUsdAmount('');
+      setBuyingRateBdt('');
+      setPurchaseNotes('');
+      setShowAddPurchase(false);
+      setBannerSuccess(
+        `Logged $${parsedUsd.toFixed(2)} purchase on ${purchaseDate} at ৳${parsedRate.toFixed(
+          2
+        )}/$ (${formatBdt(previewTotalCost)}).`
+      );
     } catch (err: any) {
-      setBannerError(err?.message || 'Failed to save Ad Account dollar rates.');
+      setBannerError(err?.message || 'Failed to log dollar purchase.');
     } finally {
-      setSavingAccGlobal(false);
+      setSavingPurchase(false);
     }
   };
 
-  const handleSaveCampaignDefaultRates = async (applyToAll: boolean) => {
-    if (!Number.isFinite(parsedCmpBuy) || !Number.isFinite(parsedCmpSell)) {
-      setBannerError('Please enter valid numeric Ad Campaign buying and sales rates in BDT.');
-      return;
-    }
-    setSavingCmpGlobal(true);
+  const handleDeletePurchase = async (item: DollarPurchase) => {
+    if (!window.confirm(`Remove $${item.usdAmount.toFixed(2)} purchase from ${item.purchaseDate}?`)) return;
     setBannerError(null);
     setBannerSuccess(null);
     try {
-      await saveWorkspacePricing({
-        campaignBuyingRate: parsedCmpBuy,
-        campaignSellingRate: parsedCmpSell,
-      });
-
-      if (applyToAll && campaigns.length > 0) {
-        await applyRatesToCampaigns(campaigns, {
-          dollarBuyingRate: parsedCmpBuy,
-          dollarSellingRate: parsedCmpSell,
-        });
-        setCmpDrafts({});
-        setBannerSuccess(
-          `Saved Ad Campaign rate (Buy ৳${parsedCmpBuy.toFixed(2)} / Sell ৳${parsedCmpSell.toFixed(
-            2
-          )}) and updated all ${campaigns.length} campaign(s).`
-        );
-      } else {
-        setBannerSuccess(
-          `Saved default Ad Campaign rate (Buy ৳${parsedCmpBuy.toFixed(2)} / Sell ৳${parsedCmpSell.toFixed(
-            2
-          )}). New synced campaigns will automatically use this rate.`
-        );
-      }
+      await deleteDollarPurchase(item);
+      setBannerSuccess(`Removed dollar purchase entry from ${item.purchaseDate}.`);
     } catch (err: any) {
-      setBannerError(err?.message || 'Failed to save Ad Campaign dollar rates.');
-    } finally {
-      setSavingCmpGlobal(false);
+      setBannerError(err?.message || 'Failed to delete dollar purchase.');
     }
   };
 
-  const getAccountDraft = (acc: AdAccount) => {
-    if (accDrafts[acc.id]) return accDrafts[acc.id];
-    const resolved = resolveAccountRates(acc, pricing);
-    return {
-      buy: String(resolved.buyingRate),
-      sell: String(resolved.sellingRate),
-    };
-  };
-
-  const handleSaveSingleAccountRate = async (acc: AdAccount) => {
-    const draft = getAccountDraft(acc);
-    const buy = Math.max(0, Number(draft.buy || 0));
-    const sell = Math.max(0, Number(draft.sell || 0));
-    if (!Number.isFinite(buy) || !Number.isFinite(sell)) {
-      setBannerError('Enter valid numeric rates.');
+  const handleSaveAccountSellingRate = async (row: (typeof ledger.accountRows)[number]) => {
+    const raw = accountRateDrafts[row.account.id] ?? String(row.sellingRateBdt);
+    const rate = Number(raw);
+    if (!Number.isFinite(rate) || rate < 0) {
+      setBannerError('Enter a valid numeric selling rate (BDT / $1).');
       return;
     }
 
-    setSavingAccId(acc.id);
+    setSavingAccountKey(row.account.id);
     setBannerError(null);
     setBannerSuccess(null);
     try {
-      await updateAdAccountDetails(acc, {
-        dollarBuyingRate: buy,
-        dollarSellingRate: sell,
-      });
+      if (row.client) {
+        await updateClientRateOrPages(row.client.id, { sellingRateBdt: rate });
+      } else {
+        const newClientId = await createClient({
+          name: row.account.accountName,
+          clientType: 'ad_account',
+          sellingRateBdt: rate,
+        });
+        if (canLinkAccounts) {
+          await updateAdAccountDetails(row.account, {
+            clientId: newClientId,
+            clientName: row.account.accountName,
+          });
+        }
+      }
       await recordActivityLog({
-        action: 'Ad Account Dollar Rate Updated',
-        targetType: 'ad_account',
-        targetId: acc.id,
-        targetName: acc.accountName,
-        details: `Buying: ৳${buy.toFixed(2)}, Selling: ৳${sell.toFixed(2)}`,
+        action: 'Ad Account Client Rate Updated',
+        targetType: 'client',
+        targetId: row.client?.id || row.account.id,
+        targetName: row.client?.name || row.account.accountName,
+        details: `Set Ad Account client selling rate to ৳${rate.toFixed(2)} / $1`,
       });
-      setAccDrafts((prev) => {
+      setAccountRateDrafts((prev) => {
         const next = { ...prev };
-        delete next[acc.id];
-        return next;
-      });
-      setBannerSuccess(`Updated ${acc.accountName} rate (Buy ৳${buy.toFixed(2)} / Sell ৳${sell.toFixed(2)}).`);
-    } catch (err: any) {
-      setBannerError(err?.message || 'Failed to update account rates.');
-    } finally {
-      setSavingAccId(null);
-    }
-  };
-
-  const handleResetSingleAccountRate = async (acc: AdAccount) => {
-    setSavingAccId(acc.id);
-    setBannerError(null);
-    try {
-      await updateAdAccountDetails(acc, {
-        dollarBuyingRate: null,
-        dollarSellingRate: null,
-      });
-      setAccDrafts((prev) => {
-        const next = { ...prev };
-        delete next[acc.id];
-        return next;
-      });
-      setBannerSuccess(`Reset "${acc.accountName}" to inherit the default Ad Account rate.`);
-    } catch (err: any) {
-      setBannerError(err?.message || 'Failed to reset account rates.');
-    } finally {
-      setSavingAccId(null);
-    }
-  };
-
-  const getCampaignDraft = (cmp: Campaign) => {
-    if (cmpDrafts[cmp.id]) return cmpDrafts[cmp.id];
-    const resolved = resolveCampaignRates(cmp, pricing);
-    return {
-      buy: String(resolved.buyingRate),
-      sell: String(resolved.sellingRate),
-    };
-  };
-
-  const handleSaveCampaignRates = async (cmp: Campaign) => {
-    const draft = getCampaignDraft(cmp);
-    const buy = Math.max(0, Number(draft.buy || 0));
-    const sell = Math.max(0, Number(draft.sell || 0));
-    if (!Number.isFinite(buy) || !Number.isFinite(sell)) {
-      setBannerError('Enter valid numeric buying and selling rates.');
-      return;
-    }
-    setSavingCmpId(cmp.id);
-    setBannerError(null);
-    setBannerSuccess(null);
-    try {
-      await updateCampaignRates(cmp, {
-        dollarBuyingRate: buy,
-        dollarSellingRate: sell,
-      });
-      setCmpDrafts((prev) => {
-        const next = { ...prev };
-        delete next[cmp.id];
+        delete next[row.account.id];
         return next;
       });
       setBannerSuccess(
-        `Updated rates for "${cmp.campaignName}" (Buy ৳${buy.toFixed(2)} / Sell ৳${sell.toFixed(2)}).`
+        `Saved selling rate ৳${rate.toFixed(2)}/$ for ${row.client?.name || row.account.accountName}.`
       );
     } catch (err: any) {
-      setBannerError(err?.message || 'Failed to update campaign rates.');
+      setBannerError(err?.message || 'Failed to save Ad Account client selling rate.');
     } finally {
-      setSavingCmpId(null);
+      setSavingAccountKey(null);
     }
   };
 
-  const handleResetCampaignRates = async (cmp: Campaign) => {
-    setSavingCmpId(cmp.id);
+  const handleSavePageSellingRate = async (row: (typeof ledger.pageRows)[number]) => {
+    const raw = pageRateDrafts[row.page.id] ?? String(row.sellingRateBdt);
+    const rate = Number(raw);
+    if (!Number.isFinite(rate) || rate < 0) {
+      setBannerError('Enter a valid numeric selling rate (BDT / $1).');
+      return;
+    }
+
+    setSavingPageKey(row.page.id);
     setBannerError(null);
+    setBannerSuccess(null);
     try {
-      await updateCampaignRates(cmp, {
-        dollarBuyingRate: null,
-        dollarSellingRate: null,
+      if (row.client) {
+        await updateClientRateOrPages(row.client.id, { sellingRateBdt: rate });
+      } else {
+        const newClientId = await createClient({
+          name: row.page.pageName,
+          clientType: 'campaign_page',
+          sellingRateBdt: rate,
+          mergedPageIds: [row.page.id],
+        });
+        if (canLinkPages) {
+          await updateFacebookPage(row.page.id, {
+            clientId: newClientId,
+            clientName: row.page.pageName,
+          });
+        }
+      }
+      await recordActivityLog({
+        action: 'Campaign Page Client Rate Updated',
+        targetType: 'client',
+        targetId: row.client?.id || row.page.id,
+        targetName: row.client?.name || row.page.pageName,
+        details: `Set Campaign Page client selling rate to ৳${rate.toFixed(2)} / $1`,
       });
-      setCmpDrafts((prev) => {
+      setPageRateDrafts((prev) => {
         const next = { ...prev };
-        delete next[cmp.id];
+        delete next[row.page.id];
         return next;
       });
-      setBannerSuccess(`Reset "${cmp.campaignName}" to inherit the default Ad Campaign rate.`);
+      setBannerSuccess(
+        `Saved selling rate ৳${rate.toFixed(2)}/$ for ${row.client?.name || row.page.pageName}.`
+      );
     } catch (err: any) {
-      setBannerError(err?.message || 'Failed to reset campaign rates.');
+      setBannerError(err?.message || 'Failed to save Campaign Page client selling rate.');
     } finally {
-      setSavingCmpId(null);
+      setSavingPageKey(null);
     }
   };
 
-  // Ad Account Ledger Summaries (Strictly from acc.amountSpent — never mixed with Campaigns)
-  const filteredAccounts = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return accounts;
-    return accounts.filter(
-      (a) =>
-        a.accountName.toLowerCase().includes(q) ||
-        a.clientName.toLowerCase().includes(q) ||
-        a.metaAccountId.toLowerCase().includes(q)
+  const q = searchQuery.trim().toLowerCase();
+
+  const filteredAccountRows = useMemo(() => {
+    if (!q) return ledger.accountRows;
+    return ledger.accountRows.filter(
+      (r) =>
+        r.account.accountName.toLowerCase().includes(q) ||
+        r.account.metaAccountId.toLowerCase().includes(q) ||
+        (r.client?.name || r.account.clientName || '').toLowerCase().includes(q)
     );
-  }, [accounts, searchQuery]);
+  }, [ledger.accountRows, q]);
 
-  const accountRows = useMemo(() => {
-    return filteredAccounts.map((acc) => {
-      const draft = getAccountDraft(acc);
-      const buyRate = Math.max(0, Number(draft.buy || 0));
-      const sellRate = Math.max(0, Number(draft.sell || 0));
-      const calc = computeCampaignProfit(acc.amountSpent, buyRate, sellRate);
-      const hasCustomRate =
-        acc.dollarBuyingRate !== undefined &&
-        acc.dollarBuyingRate !== null &&
-        acc.dollarSellingRate !== undefined &&
-        acc.dollarSellingRate !== null;
+  const filteredPageRows = useMemo(() => {
+    if (!q) return ledger.pageRows;
+    return ledger.pageRows.filter(
+      (r) =>
+        r.page.pageName.toLowerCase().includes(q) ||
+        (r.client?.name || r.page.clientName || '').toLowerCase().includes(q)
+    );
+  }, [ledger.pageRows, q]);
 
-      return {
-        acc,
-        buyRate,
-        sellRate,
-        spentUsd: calc.spent,
-        buyingCost: calc.buyingCostBdt,
-        salesRevenue: calc.salesRevenueBdt,
-        profit: calc.profitBdt,
-        isDirty: Boolean(accDrafts[acc.id]),
-        hasCustomRate,
-      };
-    });
-  }, [filteredAccounts, accDrafts, pricing]);
-
-  const accountTotals = useMemo(() => {
-    let spentUsd = 0;
-    let buyingCostBdt = 0;
-    let salesRevenueBdt = 0;
-    for (const row of accountRows) {
-      spentUsd += row.spentUsd;
-      buyingCostBdt += row.buyingCost;
-      salesRevenueBdt += row.salesRevenue;
-    }
-    const profitBdt = salesRevenueBdt - buyingCostBdt;
-    const avgProfitPerUsd = spentUsd > 0 ? profitBdt / spentUsd : accSpread;
-    const marginPct = salesRevenueBdt > 0 ? (profitBdt / salesRevenueBdt) * 100 : 0;
-    return { spentUsd, buyingCostBdt, salesRevenueBdt, profitBdt, avgProfitPerUsd, marginPct };
-  }, [accountRows, accSpread]);
-
-  // Ad Campaign Ledger Summaries (Strictly Khuzama Media campaigns — independent from Ad Accounts)
-  const filteredCampaigns = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    const list = campaigns.filter((c) => {
-      if (statusFilter !== 'All' && c.status !== statusFilter) return false;
-      if (q) {
-        const hit =
-          c.campaignName.toLowerCase().includes(q) ||
-          c.pageName.toLowerCase().includes(q) ||
-          (c.metaCampaignId || '').toLowerCase().includes(q);
-        if (!hit) return false;
-      }
-      return true;
-    });
-    return sortCampaignsByPriority(list);
-  }, [campaigns, statusFilter, searchQuery]);
-
-  const campaignTotals = useMemo(() => {
-    let spentUsd = 0;
-    let buyingCostBdt = 0;
-    let salesRevenueBdt = 0;
-
-    for (const cmp of filteredCampaigns) {
-      const draft = cmpDrafts[cmp.id];
-      const resolved = resolveCampaignRates(cmp, pricing);
-      const buy = draft ? Math.max(0, Number(draft.buy || 0)) : resolved.buyingRate;
-      const sell = draft ? Math.max(0, Number(draft.sell || 0)) : resolved.sellingRate;
-      const calc = computeCampaignProfit(cmp.amountSpent, buy, sell);
-      spentUsd += calc.spent;
-      buyingCostBdt += calc.buyingCostBdt;
-      salesRevenueBdt += calc.salesRevenueBdt;
-    }
-
-    const profitBdt = salesRevenueBdt - buyingCostBdt;
-    const avgProfitPerUsd = spentUsd > 0 ? profitBdt / spentUsd : cmpSpread;
-    const marginPct = salesRevenueBdt > 0 ? (profitBdt / salesRevenueBdt) * 100 : 0;
-    return { spentUsd, buyingCostBdt, salesRevenueBdt, profitBdt, avgProfitPerUsd, marginPct };
-  }, [filteredCampaigns, cmpDrafts, pricing, cmpSpread]);
-
-  const combinedProfitBdt = accountTotals.profitBdt + campaignTotals.profitBdt;
+  const displayedPurchases = showAllPurchaseMonths ? dollarPurchases : ledger.monthPurchases;
+  const marginPct = ledger.totalSalesBdt > 0 ? (ledger.totalProfitBdt / ledger.totalSalesBdt) * 100 : 0;
 
   return (
     <div className="space-y-8">
-      {/* Page Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+      {/* Header & Month Selector */}
+      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
         <div>
           <h2 className="text-2xl font-bold text-slate-900 dark:text-white tracking-tight">
-            Dollar Rates &amp; Separate Profit Ledger
+            Monthly Profit &amp; Dollar Purchase Ledger
           </h2>
           <p className="text-sm text-slate-500 dark:text-slate-400">
-            Configure dynamic BDT/USD buying &amp; selling prices independently for Ad Accounts and Ad Campaigns.
+            Log actual dollar purchase batches by date &amp; price, and set individual client selling rates for accurate monthly net profit.
           </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="inline-flex items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs">
+            <Calendar className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+            <span className="text-slate-500 dark:text-slate-400">Period:</span>
+            <select
+              value={selectedMonth}
+              onChange={(e) => setSelectedMonth(e.target.value)}
+              aria-label="Select profit month"
+              className="bg-transparent font-semibold text-slate-900 dark:text-white focus:outline-none"
+            >
+              {availableMonths.map((mk) => (
+                <option key={mk} value={mk} className="bg-white dark:bg-slate-900">
+                  {formatMonthLabel(mk)}
+                </option>
+              ))}
+              <option value="ALL" className="bg-white dark:bg-slate-900">
+                All Months Combined
+              </option>
+            </select>
+          </div>
+
+          {canEditLedger && (
+            <button
+              type="button"
+              onClick={() => setShowAddPurchase((prev) => !prev)}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#1877F2] to-indigo-600 px-4 py-2 text-xs font-semibold text-white shadow-sm hover:brightness-110 whitespace-nowrap transition-all"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              Log Dollar Purchase
+            </button>
+          )}
         </div>
       </div>
 
@@ -440,206 +361,310 @@ export const ProfitRatesView: React.FC<ProfitRatesViewProps> = ({
         </div>
       )}
 
-      {/* Combined Agency Net Profit Strip */}
-      <section className="grid grid-cols-1 md:grid-cols-3 gap-4">
-        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs">
-          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-            <span>Ad Account Net Profit</span>
-            <CreditCard className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+      {/* Collapsible Log Dollar Purchase Form */}
+      {showAddPurchase && canEditLedger && (
+        <form
+          onSubmit={handleLogDollarPurchase}
+          className="rounded-2xl border border-blue-200 dark:border-blue-900/70 bg-white dark:bg-slate-900 p-5 sm:p-6 shadow-xs space-y-4"
+        >
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                Record Dollar Purchase Batch (কখন কত ডলার কত টাকায় কিনেছেন)
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Each purchase updates the weighted average buying rate for that month&apos;s profit calculation.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowAddPurchase(false)}
+              className="rounded-lg p-1.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+            >
+              <X className="h-4 w-4" />
+            </button>
           </div>
-          <div
-            className={`mt-2 text-2xl font-bold tabular-nums font-mono ${
-              accountTotals.profitBdt >= 0
-                ? 'text-emerald-700 dark:text-emerald-400'
-                : 'text-red-600 dark:text-red-400'
-            }`}
-          >
-            {formatBdt(accountTotals.profitBdt)}
-          </div>
-          <div className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-            {accountRows.length} Ad Account{accountRows.length === 1 ? '' : 's'} ·{' '}
-            {formatCurrency(accountTotals.spentUsd)} spent
-          </div>
-        </div>
 
-        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs">
-          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-            <span>Ad Campaign Net Profit ({KHUZAMA_CAMPAIGN_ACCOUNT_NAME})</span>
-            <Layers className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
-          </div>
-          <div
-            className={`mt-2 text-2xl font-bold tabular-nums font-mono ${
-              campaignTotals.profitBdt >= 0
-                ? 'text-emerald-700 dark:text-emerald-400'
-                : 'text-red-600 dark:text-red-400'
-            }`}
-          >
-            {formatBdt(campaignTotals.profitBdt)}
-          </div>
-          <div className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-            {filteredCampaigns.length} Campaign{filteredCampaigns.length === 1 ? '' : 's'} ·{' '}
-            {formatCurrency(campaignTotals.spentUsd)} spent
-          </div>
-        </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Purchase Date *
+              </label>
+              <input
+                required
+                type="date"
+                value={purchaseDate}
+                onChange={(e) => setPurchaseDate(e.target.value)}
+                className={inputCls}
+              />
+            </div>
 
-        <div className="rounded-2xl border border-emerald-200 dark:border-emerald-900/50 bg-emerald-50/50 dark:bg-emerald-950/20 p-4 shadow-xs">
-          <div className="flex items-center justify-between text-xs text-emerald-800 dark:text-emerald-300 font-medium">
-            <span>Combined Agency Net Profit (মোট লাভ)</span>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                USD Amount ($) *
+              </label>
+              <input
+                required
+                type="number"
+                min="0.01"
+                step="0.01"
+                value={usdAmount}
+                onChange={(e) => setUsdAmount(e.target.value)}
+                placeholder="e.g. 500"
+                className={`${inputCls} font-mono`}
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Buying Rate (৳ / $1) *
+              </label>
+              <input
+                required
+                type="number"
+                min="0.01"
+                step="0.01"
+                value={buyingRateBdt}
+                onChange={(e) => setBuyingRateBdt(e.target.value)}
+                placeholder="e.g. 122.50"
+                className={`${inputCls} font-mono`}
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Notes (Optional)
+              </label>
+              <input
+                type="text"
+                value={purchaseNotes}
+                onChange={(e) => setPurchaseNotes(e.target.value)}
+                placeholder="Card / Bank / Payoneer"
+                className={inputCls}
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+            <div className="text-xs text-slate-600 dark:text-slate-300">
+              Total Batch Cost:{' '}
+              <strong className="font-mono text-slate-900 dark:text-white text-sm">
+                {formatBdt(previewTotalCost)}
+              </strong>
+              {purchaseDate && (
+                <span className="text-slate-500 dark:text-slate-400">
+                  {' '}
+                  · Month: <span className="font-semibold">{formatMonthLabel(purchaseDate.slice(0, 7))}</span>
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowAddPurchase(false)}
+                className="rounded-xl border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={savingPurchase}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+              >
+                <Check className="h-3.5 w-3.5" />
+                {savingPurchase ? 'Saving…' : 'Save Purchase'}
+              </button>
+            </div>
+          </div>
+        </form>
+      )}
+
+      {/* Monthly KPI Strip */}
+      <section className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+        <div className="rounded-2xl border border-emerald-200 dark:border-emerald-900/50 bg-emerald-50/60 dark:bg-emerald-950/20 p-4 shadow-xs">
+          <div className="flex items-center justify-between text-xs font-medium text-emerald-800 dark:text-emerald-300">
+            <span>{formatMonthLabel(selectedMonth)} Net Profit (মোট লাভ)</span>
             <TrendingUp className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
           </div>
           <div
             className={`mt-2 text-2xl font-bold tabular-nums font-mono ${
-              combinedProfitBdt >= 0
+              ledger.totalProfitBdt >= 0
                 ? 'text-emerald-700 dark:text-emerald-400'
                 : 'text-red-600 dark:text-red-400'
             }`}
           >
-            {formatBdt(combinedProfitBdt)}
+            {formatBdt(ledger.totalProfitBdt)}
           </div>
-          <div className="mt-0.5 text-xs text-emerald-700/80 dark:text-emerald-300/80">
-            Ad Account Profit + Ad Campaign Profit
+          <div className="mt-0.5 text-xs text-emerald-800/80 dark:text-emerald-300/80 tabular-nums">
+            {ledger.rateSource === 'none'
+              ? 'Log a dollar purchase to compute buying cost'
+              : `${marginPct.toFixed(1)}% margin · Accounts ${formatBdt(ledger.accountProfitBdt)} + Campaigns ${formatBdt(
+                  ledger.campaignProfitBdt
+                )}`}
+          </div>
+        </div>
+
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs">
+          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+            <span>Total Client Sales Bill</span>
+            <DollarSign className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+          </div>
+          <div className="mt-2 text-2xl font-bold text-blue-700 dark:text-blue-400 tabular-nums font-mono">
+            {formatBdt(ledger.totalSalesBdt)}
+          </div>
+          <div className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+            Accounts {formatBdt(ledger.accountSalesBdt)} · Campaigns {formatBdt(ledger.campaignSalesBdt)}
+          </div>
+        </div>
+
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs">
+          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+            <span>Weighted Buying Cost</span>
+            <Wallet className="h-4 w-4 text-violet-600 dark:text-violet-400" />
+          </div>
+          <div className="mt-2 text-2xl font-bold text-slate-900 dark:text-white tabular-nums font-mono">
+            {formatBdt(ledger.totalCostBdt)}
+          </div>
+          <div className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+            {ledger.weightedBuyingRateBdt > 0
+              ? `Avg ৳${ledger.weightedBuyingRateBdt.toFixed(2)}/$ (${
+                  ledger.rateSource === 'month' ? 'this period batches' : 'prior batches fallback'
+                })`
+              : 'No dollar purchase logged yet'}
+          </div>
+        </div>
+
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs">
+          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+            <span>USD Purchased vs Spent</span>
+            <CreditCard className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+          </div>
+          <div className="mt-2 text-2xl font-bold text-slate-900 dark:text-white tabular-nums font-mono">
+            {formatCurrency(ledger.totalPurchasedUsd)}
+          </div>
+          <div className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+            Spent: {formatCurrency(ledger.totalSpendUsd)} ({ledger.monthPurchases.length} batch
+            {ledger.monthPurchases.length === 1 ? '' : 'es'})
           </div>
         </div>
       </section>
 
-      {/* ===================================================================== */}
-      {/* SECTION 1: AD ACCOUNT PROFIT & DYNAMIC RATES */}
-      {/* ===================================================================== */}
-      <div className="space-y-4 pt-2 border-t border-slate-200 dark:border-slate-800">
+      {/* Dollar Purchase Log Table */}
+      <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 px-5 py-4">
+          <div>
+            <h3 className="text-base font-bold text-slate-900 dark:text-white">
+              Dollar Purchase History ({showAllPurchaseMonths ? 'All Months' : formatMonthLabel(selectedMonth)})
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Actual USD bought and BDT buying cost used to calculate monthly profit.
+            </p>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setShowAllPurchaseMonths((v) => !v)}
+            className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700"
+          >
+            {showAllPurchaseMonths ? `Filter: ${formatMonthLabel(selectedMonth)}` : `Show All (${dollarPurchases.length})`}
+          </button>
+        </div>
+
+        {displayedPurchases.length === 0 ? (
+          <div className="p-8 text-center text-sm text-slate-500 dark:text-slate-400">
+            No dollar purchases logged for {showAllPurchaseMonths ? 'any month' : formatMonthLabel(selectedMonth)}. Click{' '}
+            <strong>Log Dollar Purchase</strong> above when you buy USD.
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/60 text-xs font-semibold text-slate-600 dark:text-slate-300">
+                  <th className="py-3 px-4">Date</th>
+                  <th className="py-3 px-4">Month</th>
+                  <th className="py-3 px-4 text-right">USD Bought</th>
+                  <th className="py-3 px-4 text-right">Buying Rate (৳/$)</th>
+                  <th className="py-3 px-4 text-right">Total Cost (BDT)</th>
+                  <th className="py-3 px-4">Notes</th>
+                  <th className="py-3 px-4">Logged By</th>
+                  {canEditLedger && <th className="py-3 px-4 text-right">Action</th>}
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-sm">
+                {displayedPurchases.map((item) => (
+                  <tr key={item.id} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/50 transition-colors">
+                    <td className="py-3 px-4 whitespace-nowrap font-medium text-slate-900 dark:text-white">
+                      {formatDateShort(item.purchaseDate)}
+                    </td>
+                    <td className="py-3 px-4 whitespace-nowrap text-xs text-slate-500 dark:text-slate-400">
+                      {formatMonthLabel(item.monthKey)}
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono font-semibold text-slate-900 dark:text-white tabular-nums">
+                      {formatCurrency(item.usdAmount)}
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono text-slate-700 dark:text-slate-300 tabular-nums">
+                      ৳{item.buyingRateBdt.toFixed(2)}
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono font-semibold text-slate-900 dark:text-white tabular-nums">
+                      {formatBdt(item.totalCostBdt)}
+                    </td>
+                    <td className="py-3 px-4 text-xs text-slate-500 dark:text-slate-400 max-w-xs truncate">
+                      {item.notes || '—'}
+                    </td>
+                    <td className="py-3 px-4 text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                      {item.createdByEmail}
+                    </td>
+                    {canEditLedger && (
+                      <td className="py-3 px-4 text-right">
+                        <button
+                          type="button"
+                          onClick={() => handleDeletePurchase(item)}
+                          aria-label="Delete dollar purchase"
+                          className="rounded-lg border border-slate-200 dark:border-slate-700 p-1.5 text-slate-400 hover:text-red-600 dark:hover:text-red-400"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </td>
+                    )}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      {/* Section 1: Ad Account Clients Monthly Profit */}
+      <section className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h3 className="text-lg font-bold text-slate-900 dark:text-white flex items-center gap-2">
               <CreditCard className="h-5 w-5 text-blue-600 dark:text-blue-400" />
-              1. Ad Account Profit &amp; Dynamic Dollar Rates
+              1. Ad Account Clients — Monthly Profit ({formatMonthLabel(selectedMonth)})
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Dedicated buying &amp; selling prices for client Ad Accounts (calculated from Ad Account USD lifetime spend).
+              Set the client selling rate (৳ / $1) per Ad Account client. Monthly net profit uses your logged weighted dollar buying rate.
             </p>
+          </div>
+          <div className="text-xs font-mono text-slate-600 dark:text-slate-300 tabular-nums">
+            Spend: <strong>{formatCurrency(ledger.accountSpendUsd)}</strong> · Profit:{' '}
+            <strong
+              className={
+                ledger.accountProfitBdt >= 0
+                  ? 'text-emerald-700 dark:text-emerald-400'
+                  : 'text-red-600 dark:text-red-400'
+              }
+            >
+              {formatBdt(ledger.accountProfitBdt)}
+            </strong>
           </div>
         </div>
 
-        {/* Dynamic Default Ad Account Rate Control */}
-        <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6 shadow-xs">
-          <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-5">
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 flex-1 max-w-2xl">
-              <div>
-                <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
-                  Ad Account Buying Price (৳ / $1)
-                </label>
-                <input
-                  type="number"
-                  min="0"
-                  step="0.01"
-                  disabled={!canEditRates}
-                  value={accDefaultBuy}
-                  onChange={(e) => setAccDefaultBuy(e.target.value)}
-                  className={inputCls}
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
-                  Ad Account Sales Price (৳ / $1)
-                </label>
-                <input
-                  type="number"
-                  min="0"
-                  step="0.01"
-                  disabled={!canEditRates}
-                  value={accDefaultSell}
-                  onChange={(e) => setAccDefaultSell(e.target.value)}
-                  className={inputCls}
-                />
-              </div>
-              <div className="rounded-xl bg-slate-50 dark:bg-slate-800/70 px-3.5 py-2 flex flex-col justify-center">
-                <div className="text-[11px] text-slate-500 dark:text-slate-400">Account Profit / $1</div>
-                <div
-                  className={`text-base font-bold tabular-nums font-mono ${
-                    accSpread >= 0
-                      ? 'text-emerald-700 dark:text-emerald-400'
-                      : 'text-red-600 dark:text-red-400'
-                  }`}
-                >
-                  {accSpread >= 0 ? '+' : ''}
-                  {formatBdt(accSpread)}{' '}
-                  <span className="text-xs font-normal text-slate-500 dark:text-slate-400">
-                    ({accMarginPct.toFixed(1)}%)
-                  </span>
-                </div>
-              </div>
-            </div>
-
-            {canEditRates && (
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  disabled={savingAccGlobal}
-                  onClick={() => handleSaveAdAccountRates(false)}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50 whitespace-nowrap transition-colors"
-                >
-                  <Save className="h-3.5 w-3.5" />
-                  Save Account Rate
-                </button>
-                <button
-                  type="button"
-                  disabled={savingAccGlobal || accounts.length === 0}
-                  onClick={() => handleSaveAdAccountRates(true)}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-2.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-50 whitespace-nowrap transition-colors"
-                >
-                  <RefreshCw className={`h-3.5 w-3.5 ${savingAccGlobal ? 'animate-spin' : ''}`} />
-                  Apply to All Accounts
-                </button>
-              </div>
-            )}
-          </div>
-        </section>
-
-        {/* Ad Account KPI Strip */}
-        <section className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs">
-            <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-              <span>Ad Account USD Spend</span>
-              <DollarSign className="h-4 w-4 text-blue-600 dark:text-blue-400" />
-            </div>
-            <div className="mt-2 text-xl font-bold text-slate-900 dark:text-white tabular-nums font-mono">
-              {formatCurrency(accountTotals.spentUsd)}
-            </div>
-          </div>
-
-          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs">
-            <div className="text-xs text-slate-500 dark:text-slate-400">Buying Cost (BDT)</div>
-            <div className="mt-2 text-xl font-bold text-slate-900 dark:text-white tabular-nums font-mono">
-              {formatBdt(accountTotals.buyingCostBdt)}
-            </div>
-          </div>
-
-          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs">
-            <div className="text-xs text-slate-500 dark:text-slate-400">Sales Bill (BDT)</div>
-            <div className="mt-2 text-xl font-bold text-blue-700 dark:text-blue-400 tabular-nums font-mono">
-              {formatBdt(accountTotals.salesRevenueBdt)}
-            </div>
-          </div>
-
-          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs">
-            <div className="text-xs text-slate-500 dark:text-slate-400">
-              Account Profit ({accountTotals.marginPct.toFixed(1)}%)
-            </div>
-            <div
-              className={`mt-2 text-xl font-bold tabular-nums font-mono ${
-                accountTotals.profitBdt >= 0
-                  ? 'text-emerald-700 dark:text-emerald-400'
-                  : 'text-red-600 dark:text-red-400'
-              }`}
-            >
-              {formatBdt(accountTotals.profitBdt)}
-            </div>
-          </div>
-        </section>
-
-        {/* Ad Account Table */}
-        <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden shadow-xs">
-          {accountRows.length === 0 ? (
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden shadow-xs">
+          {filteredAccountRows.length === 0 ? (
             <div className="p-8 text-center text-sm text-slate-500 dark:text-slate-400">
-              No selected Ad Accounts found yet. Pull Meta Data from Dashboard or Ad Accounts to begin.
+              No selected Ad Accounts match your search.
             </div>
           ) : (
             <div className="overflow-x-auto">
@@ -647,484 +672,308 @@ export const ProfitRatesView: React.FC<ProfitRatesViewProps> = ({
                 <thead>
                   <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/60 text-xs font-semibold text-slate-600 dark:text-slate-300">
                     <th className="py-3 px-4">Ad Account / Client</th>
-                    <th className="py-3 px-4 text-right">USD Spent</th>
-                    <th className="py-3 px-4 text-right">Buy Rate (৳)</th>
-                    <th className="py-3 px-4 text-right">Sales Rate (৳)</th>
-                    <th className="py-3 px-4 text-right">Spread/$</th>
+                    <th className="py-3 px-4 text-right">Period Spend</th>
+                    <th className="py-3 px-4 text-right">Avg Buy Rate</th>
+                    <th className="py-3 px-4 text-right">Client Sell Rate (৳/$)</th>
                     <th className="py-3 px-4 text-right">Buying Cost</th>
-                    <th className="py-3 px-4 text-right">Sales Value</th>
-                    <th className="py-3 px-4 text-right">Account Profit</th>
-                    {canEditRates && <th className="py-3 px-4 text-right">Actions</th>}
+                    <th className="py-3 px-4 text-right">Client Bill</th>
+                    <th className="py-3 px-4 text-right">Monthly Profit</th>
+                    {canEditClientRates && <th className="py-3 px-4 text-right">Save</th>}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-sm">
-                  {accountRows.map((row) => {
-                    const draft = getAccountDraft(row.acc);
-                    const spread = row.sellRate - row.buyRate;
+                  {filteredAccountRows.map((row) => {
+                    const draftStr = accountRateDrafts[row.account.id] ?? String(row.sellingRateBdt);
+                    const draftNum = Math.max(0, Number(draftStr || 0));
+                    const liveSales = row.spentUsd * draftNum;
+                    const liveProfit = row.buyingRateBdt > 0 ? liveSales - row.buyingCostBdt : 0;
+                    const isDirty = accountRateDrafts[row.account.id] !== undefined;
+
                     return (
-                      <tr key={row.acc.id} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/50 transition-colors">
+                      <tr key={row.account.id} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/50">
                         <td className="py-3.5 px-4">
-                          <div className="font-semibold text-slate-900 dark:text-white">{row.acc.accountName}</div>
+                          <div className="font-semibold text-slate-900 dark:text-white">
+                            {row.client?.name || row.account.accountName}
+                          </div>
                           <div className="text-xs text-slate-500 dark:text-slate-400">
-                            {row.acc.clientName} · <span className="font-mono">{row.acc.metaAccountId}</span>
+                            {row.account.accountName} · <span className="font-mono">{row.account.metaAccountId}</span>
+                            {!row.hasCustomSellingRate && (
+                              <span className="ml-1.5 text-amber-600 dark:text-amber-400">
+                                · Default ৳{DEFAULT_SELLING_RATE}
+                              </span>
+                            )}
                           </div>
                         </td>
-                        <td className="py-3.5 px-4 text-right tabular-nums font-mono font-semibold text-slate-900 dark:text-white">
-                          {formatCurrency(row.spentUsd, row.acc.currency)}
+                        <td className="py-3.5 px-4 text-right font-mono font-semibold text-slate-900 dark:text-white tabular-nums">
+                          {formatCurrency(row.spentUsd, row.account.currency)}
+                        </td>
+                        <td className="py-3.5 px-4 text-right font-mono text-xs text-slate-600 dark:text-slate-300 tabular-nums">
+                          {row.buyingRateBdt > 0 ? `৳${row.buyingRateBdt.toFixed(2)}` : '—'}
                         </td>
                         <td className="py-3.5 px-4 text-right">
                           <input
                             type="number"
                             min="0"
                             step="0.01"
-                            disabled={!canEditRates}
-                            value={draft.buy}
+                            disabled={!canEditClientRates}
+                            value={draftStr}
                             onChange={(e) =>
-                              setAccDrafts((prev) => ({
+                              setAccountRateDrafts((prev) => ({
                                 ...prev,
-                                [row.acc.id]: { ...draft, buy: e.target.value },
+                                [row.account.id]: e.target.value,
                               }))
                             }
-                            aria-label={`Buying rate for ${row.acc.accountName}`}
-                            className="w-24 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-right text-xs font-mono tabular-nums text-slate-900 dark:text-white focus:border-blue-500 focus:outline-none"
+                            aria-label={`Selling rate for ${row.account.accountName}`}
+                            className="w-24 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1 text-right text-xs font-mono tabular-nums text-slate-900 dark:text-white focus:border-blue-500 focus:outline-none"
                           />
                         </td>
-                        <td className="py-3.5 px-4 text-right">
-                          <input
-                            type="number"
-                            min="0"
-                            step="0.01"
-                            disabled={!canEditRates}
-                            value={draft.sell}
-                            onChange={(e) =>
-                              setAccDrafts((prev) => ({
-                                ...prev,
-                                [row.acc.id]: { ...draft, sell: e.target.value },
-                              }))
-                            }
-                            aria-label={`Sales rate for ${row.acc.accountName}`}
-                            className="w-24 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-right text-xs font-mono tabular-nums text-slate-900 dark:text-white focus:border-blue-500 focus:outline-none"
-                          />
+                        <td className="py-3.5 px-4 text-right font-mono text-xs text-slate-700 dark:text-slate-300 tabular-nums">
+                          {formatBdt(row.buyingCostBdt)}
+                        </td>
+                        <td className="py-3.5 px-4 text-right font-mono text-xs text-blue-700 dark:text-blue-400 tabular-nums">
+                          {formatBdt(liveSales)}
                         </td>
                         <td
-                          className={`py-3.5 px-4 text-right tabular-nums font-mono text-xs font-semibold ${
-                            spread >= 0
+                          className={`py-3.5 px-4 text-right font-mono font-bold tabular-nums ${
+                            liveProfit >= 0
                               ? 'text-emerald-700 dark:text-emerald-400'
                               : 'text-red-600 dark:text-red-400'
                           }`}
                         >
-                          {spread >= 0 ? '+' : ''}
-                          {formatBdt(spread)}
+                          {formatBdt(liveProfit)}
                         </td>
-                        <td className="py-3.5 px-4 text-right tabular-nums font-mono text-xs text-slate-700 dark:text-slate-300">
-                          {formatBdt(row.buyingCost)}
-                        </td>
-                        <td className="py-3.5 px-4 text-right tabular-nums font-mono text-xs text-blue-700 dark:text-blue-400">
-                          {formatBdt(row.salesRevenue)}
-                        </td>
-                        <td
-                          className={`py-3.5 px-4 text-right tabular-nums font-mono font-bold ${
-                            row.profit >= 0
-                              ? 'text-emerald-700 dark:text-emerald-400'
-                              : 'text-red-600 dark:text-red-400'
-                          }`}
-                        >
-                          {formatBdt(row.profit)}
-                        </td>
-                        {canEditRates && (
-                          <td className="py-3.5 px-4 text-right whitespace-nowrap">
-                            <div className="inline-flex items-center gap-1">
-                              <button
-                                type="button"
-                                disabled={savingAccId === row.acc.id}
-                                onClick={() => handleSaveSingleAccountRate(row.acc)}
-                                className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-semibold transition-colors ${
-                                  row.isDirty
-                                    ? 'bg-blue-600 text-white hover:bg-blue-700'
-                                    : 'border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
-                                }`}
-                              >
-                                <Check className="h-3 w-3" />
-                                Save
-                              </button>
-                              {row.hasCustomRate && (
-                                <button
-                                  type="button"
-                                  disabled={savingAccId === row.acc.id}
-                                  onClick={() => handleResetSingleAccountRate(row.acc)}
-                                  title="Reset to default Ad Account rate"
-                                  className="rounded-lg border border-slate-200 dark:border-slate-700 p-1.5 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
-                                >
-                                  <RotateCcw className="h-3 w-3" />
-                                </button>
-                              )}
-                            </div>
+                        {canEditClientRates && (
+                          <td className="py-3.5 px-4 text-right">
+                            <button
+                              type="button"
+                              disabled={savingAccountKey === row.account.id}
+                              onClick={() => handleSaveAccountSellingRate(row)}
+                              className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-semibold transition-colors ${
+                                isDirty
+                                  ? 'bg-blue-600 text-white hover:bg-blue-700'
+                                  : 'border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
+                              }`}
+                            >
+                              <Check className="h-3 w-3" />
+                              Save Rate
+                            </button>
                           </td>
                         )}
                       </tr>
                     );
                   })}
                 </tbody>
-                <tfoot>
-                  <tr className="border-t-2 border-slate-200 dark:border-slate-700 bg-slate-50/90 dark:bg-slate-800/70 text-xs font-bold text-slate-900 dark:text-white">
-                    <td className="py-3.5 px-4">Total ({accountRows.length} Ad Accounts)</td>
-                    <td className="py-3.5 px-4 text-right tabular-nums font-mono">
-                      {formatCurrency(accountTotals.spentUsd)}
-                    </td>
-                    <td className="py-3.5 px-4" colSpan={3} />
-                    <td className="py-3.5 px-4 text-right tabular-nums font-mono">
-                      {formatBdt(accountTotals.buyingCostBdt)}
-                    </td>
-                    <td className="py-3.5 px-4 text-right tabular-nums font-mono text-blue-700 dark:text-blue-400">
-                      {formatBdt(accountTotals.salesRevenueBdt)}
-                    </td>
-                    <td
-                      className={`py-3.5 px-4 text-right tabular-nums font-mono ${
-                        accountTotals.profitBdt >= 0
-                          ? 'text-emerald-700 dark:text-emerald-400'
-                          : 'text-red-600 dark:text-red-400'
-                      }`}
-                    >
-                      {formatBdt(accountTotals.profitBdt)}
-                    </td>
-                    {canEditRates && <td className="py-3.5 px-4" />}
-                  </tr>
-                </tfoot>
               </table>
             </div>
           )}
-        </section>
-      </div>
-
-      {/* ===================================================================== */}
-      {/* SECTION 2: AD CAMPAIGN PROFIT & DYNAMIC RATES (KHUZAMA MEDIA) */}
-      {/* ===================================================================== */}
-      <div className="space-y-4 pt-4 border-t border-slate-200 dark:border-slate-800">
-        <div>
-          <h3 className="text-lg font-bold text-slate-900 dark:text-white flex items-center gap-2">
-            <Layers className="h-5 w-5 text-indigo-600 dark:text-indigo-400" />
-            2. Ad Campaign Profit &amp; Dynamic Dollar Rates ({KHUZAMA_CAMPAIGN_ACCOUNT_NAME})
-          </h3>
-          <p className="text-xs text-slate-500 dark:text-slate-400">
-            Independent buying &amp; selling prices for {KHUZAMA_CAMPAIGN_ACCOUNT_NAME} campaigns. Changes here never affect Ad Account rates.
-          </p>
         </div>
+      </section>
 
-        {/* Dynamic Default Ad Campaign Rate Control */}
-        <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6 shadow-xs">
-          <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-5">
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 flex-1 max-w-2xl">
-              <div>
-                <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
-                  Campaign Buying Price (৳ / $1)
-                </label>
-                <input
-                  type="number"
-                  min="0"
-                  step="0.01"
-                  disabled={!canEditRates}
-                  value={cmpDefaultBuy}
-                  onChange={(e) => setCmpDefaultBuy(e.target.value)}
-                  className={inputCls}
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
-                  Campaign Sales Price (৳ / $1)
-                </label>
-                <input
-                  type="number"
-                  min="0"
-                  step="0.01"
-                  disabled={!canEditRates}
-                  value={cmpDefaultSell}
-                  onChange={(e) => setCmpDefaultSell(e.target.value)}
-                  className={inputCls}
-                />
-              </div>
-              <div className="rounded-xl bg-slate-50 dark:bg-slate-800/70 px-3.5 py-2 flex flex-col justify-center">
-                <div className="text-[11px] text-slate-500 dark:text-slate-400">Campaign Profit / $1</div>
-                <div
-                  className={`text-base font-bold tabular-nums font-mono ${
-                    cmpSpread >= 0
-                      ? 'text-emerald-700 dark:text-emerald-400'
-                      : 'text-red-600 dark:text-red-400'
-                  }`}
-                >
-                  {cmpSpread >= 0 ? '+' : ''}
-                  {formatBdt(cmpSpread)}{' '}
-                  <span className="text-xs font-normal text-slate-500 dark:text-slate-400">
-                    ({cmpMarginPct.toFixed(1)}%)
-                  </span>
-                </div>
-              </div>
-            </div>
-
-            {canEditRates && (
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  disabled={savingCmpGlobal}
-                  onClick={() => handleSaveCampaignDefaultRates(false)}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50 whitespace-nowrap transition-colors"
-                >
-                  <Save className="h-3.5 w-3.5" />
-                  Save Campaign Rate
-                </button>
-                <button
-                  type="button"
-                  disabled={savingCmpGlobal || campaigns.length === 0}
-                  onClick={() => handleSaveCampaignDefaultRates(true)}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-2.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-50 whitespace-nowrap transition-colors"
-                >
-                  <RefreshCw className={`h-3.5 w-3.5 ${savingCmpGlobal ? 'animate-spin' : ''}`} />
-                  Apply to All Campaigns
-                </button>
-              </div>
-            )}
+      {/* Section 2: Ad Campaign Clients (By Facebook Page) Monthly Profit */}
+      <section className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-lg font-bold text-slate-900 dark:text-white flex items-center gap-2">
+              <Layers className="h-5 w-5 text-indigo-600 dark:text-indigo-400" />
+              2. Ad Campaign Clients ({KHUZAMA_CAMPAIGN_ACCOUNT_NAME} Pages) — Monthly Profit (
+              {formatMonthLabel(selectedMonth)})
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Page-based campaign clients with individual BDT selling rates and monthly spend pulled from campaign insights.
+            </p>
           </div>
-        </section>
-
-        {/* Ad Campaign KPI Strip */}
-        <section className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs">
-            <div className="text-xs text-slate-500 dark:text-slate-400">Filtered Campaign Spend</div>
-            <div className="mt-2 text-xl font-bold text-slate-900 dark:text-white tabular-nums font-mono">
-              {formatCurrency(campaignTotals.spentUsd)}
-            </div>
-          </div>
-
-          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs">
-            <div className="text-xs text-slate-500 dark:text-slate-400">Campaign Buying Cost (BDT)</div>
-            <div className="mt-2 text-xl font-bold text-slate-900 dark:text-white tabular-nums font-mono">
-              {formatBdt(campaignTotals.buyingCostBdt)}
-            </div>
-          </div>
-
-          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs">
-            <div className="text-xs text-slate-500 dark:text-slate-400">Campaign Sales Bill (BDT)</div>
-            <div className="mt-2 text-xl font-bold text-blue-700 dark:text-blue-400 tabular-nums font-mono">
-              {formatBdt(campaignTotals.salesRevenueBdt)}
-            </div>
-          </div>
-
-          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs">
-            <div className="text-xs text-slate-500 dark:text-slate-400">
-              Campaign Profit ({campaignTotals.marginPct.toFixed(1)}%)
-            </div>
-            <div
-              className={`mt-2 text-xl font-bold tabular-nums font-mono ${
-                campaignTotals.profitBdt >= 0
+          <div className="text-xs font-mono text-slate-600 dark:text-slate-300 tabular-nums">
+            Spend: <strong>{formatCurrency(ledger.campaignSpendUsd)}</strong> · Profit:{' '}
+            <strong
+              className={
+                ledger.campaignProfitBdt >= 0
                   ? 'text-emerald-700 dark:text-emerald-400'
                   : 'text-red-600 dark:text-red-400'
-              }`}
+              }
             >
-              {formatBdt(campaignTotals.profitBdt)}
-            </div>
+              {formatBdt(ledger.campaignProfitBdt)}
+            </strong>
           </div>
-        </section>
+        </div>
 
-        {/* Per-Campaign Rate & Profit Ledger */}
-        <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden shadow-xs">
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 px-5 py-4">
-            <div className="inline-flex items-center gap-1 rounded-xl bg-slate-100 dark:bg-slate-800 p-1">
-              {(['All', 'Active', 'Paused', 'Completed'] as const).map((st) => (
-                <button
-                  key={st}
-                  type="button"
-                  onClick={() => setStatusFilter(st)}
-                  className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
-                    statusFilter === st
-                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
-                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                  }`}
-                >
-                  {st}
-                </button>
-              ))}
-            </div>
-
-            <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-              Showing {filteredCampaigns.length} {KHUZAMA_CAMPAIGN_ACCOUNT_NAME} campaign
-              {filteredCampaigns.length === 1 ? '' : 's'} · Active first, Completed last
-            </span>
-          </div>
-
-          {filteredCampaigns.length === 0 ? (
-            <div className="p-10 text-center text-sm text-slate-500 dark:text-slate-400">
-              No {KHUZAMA_CAMPAIGN_ACCOUNT_NAME} campaigns match your current filter. Sync campaigns in Ad Campaign Service to begin.
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden shadow-xs">
+          {filteredPageRows.length === 0 ? (
+            <div className="p-8 text-center text-sm text-slate-500 dark:text-slate-400">
+              No {KHUZAMA_CAMPAIGN_ACCOUNT_NAME} Facebook Pages match your search.
             </div>
           ) : (
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse">
                 <thead>
                   <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/60 text-xs font-semibold text-slate-600 dark:text-slate-300">
-                    <th className="py-3 px-4">Campaign &amp; Facebook Page</th>
-                    <th className="py-3 px-4">Status</th>
-                    <th className="py-3 px-4 text-right">Spent (USD)</th>
-                    <th className="py-3 px-4 text-right">Buy Rate (৳)</th>
-                    <th className="py-3 px-4 text-right">Sales Rate (৳)</th>
+                    <th className="py-3 px-4">Facebook Page / Client</th>
+                    <th className="py-3 px-4 text-right">Period Spend</th>
+                    <th className="py-3 px-4 text-right">Avg Buy Rate</th>
+                    <th className="py-3 px-4 text-right">Client Sell Rate (৳/$)</th>
                     <th className="py-3 px-4 text-right">Buying Cost</th>
-                    <th className="py-3 px-4 text-right">Sales Price</th>
-                    <th className="py-3 px-4 text-right">Profit (লাভ)</th>
-                    {canEditRates && <th className="py-3 px-4 text-right">Rate Action</th>}
+                    <th className="py-3 px-4 text-right">Client Bill</th>
+                    <th className="py-3 px-4 text-right">Monthly Profit</th>
+                    {canEditClientRates && <th className="py-3 px-4 text-right">Save</th>}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-sm">
-                  {filteredCampaigns.map((cmp) => {
-                    const draft = getCampaignDraft(cmp);
-                    const buyNum = Math.max(0, Number(draft.buy || 0));
-                    const sellNum = Math.max(0, Number(draft.sell || 0));
-                    const calc = computeCampaignProfit(cmp.amountSpent, buyNum, sellNum);
-                    const isDirty = Boolean(cmpDrafts[cmp.id]);
-                    const hasCustomRate =
-                      cmp.dollarBuyingRate !== undefined &&
-                      cmp.dollarBuyingRate !== null &&
-                      cmp.dollarSellingRate !== undefined &&
-                      cmp.dollarSellingRate !== null;
+                  {filteredPageRows.map((row) => {
+                    const draftStr = pageRateDrafts[row.page.id] ?? String(row.sellingRateBdt);
+                    const draftNum = Math.max(0, Number(draftStr || 0));
+                    const liveSales = row.spentUsd * draftNum;
+                    const liveProfit = row.buyingRateBdt > 0 ? liveSales - row.buyingCostBdt : 0;
+                    const isDirty = pageRateDrafts[row.page.id] !== undefined;
 
                     return (
-                      <tr
-                        key={cmp.id}
-                        className={`hover:bg-slate-50/60 dark:hover:bg-slate-800/50 transition-colors ${
-                          cmp.status === 'Completed' ? 'opacity-80' : ''
-                        }`}
-                      >
+                      <tr key={row.page.id} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/50">
                         <td className="py-3.5 px-4">
-                          <div className="font-semibold text-slate-900 dark:text-white">{cmp.campaignName}</div>
-                          <div className="text-xs text-slate-500 dark:text-slate-400">{cmp.pageName}</div>
+                          <div className="font-semibold text-slate-900 dark:text-white">{row.page.pageName}</div>
+                          <div className="text-xs text-slate-500 dark:text-slate-400">
+                            Client: {row.client?.name || row.page.clientName || row.page.pageName} · {row.campaignCount}{' '}
+                            campaign{row.campaignCount === 1 ? '' : 's'}
+                            {!row.hasCustomSellingRate && (
+                              <span className="ml-1.5 text-amber-600 dark:text-amber-400">
+                                · Default ৳{DEFAULT_SELLING_RATE}
+                              </span>
+                            )}
+                          </div>
                         </td>
-                        <td className="py-3.5 px-4 whitespace-nowrap">
-                          <span
-                            className={`text-xs font-semibold ${
-                              cmp.status === 'Active'
-                                ? 'text-emerald-700 dark:text-emerald-400'
-                                : cmp.status === 'Paused'
-                                  ? 'text-amber-600 dark:text-amber-400'
-                                  : 'text-slate-500 dark:text-slate-400'
-                            }`}
-                          >
-                            {cmp.status}
-                          </span>
+                        <td className="py-3.5 px-4 text-right font-mono font-semibold text-slate-900 dark:text-white tabular-nums">
+                          {formatCurrency(row.spentUsd)}
                         </td>
-                        <td className="py-3.5 px-4 text-right tabular-nums font-mono font-semibold text-slate-900 dark:text-white">
-                          {formatCurrency(cmp.amountSpent)}
+                        <td className="py-3.5 px-4 text-right font-mono text-xs text-slate-600 dark:text-slate-300 tabular-nums">
+                          {row.buyingRateBdt > 0 ? `৳${row.buyingRateBdt.toFixed(2)}` : '—'}
                         </td>
                         <td className="py-3.5 px-4 text-right">
                           <input
                             type="number"
                             min="0"
                             step="0.01"
-                            disabled={!canEditRates}
-                            value={draft.buy}
+                            disabled={!canEditClientRates}
+                            value={draftStr}
                             onChange={(e) =>
-                              setCmpDrafts((prev) => ({
+                              setPageRateDrafts((prev) => ({
                                 ...prev,
-                                [cmp.id]: { buy: e.target.value, sell: draft.sell },
+                                [row.page.id]: e.target.value,
                               }))
                             }
-                            aria-label={`Buying rate for ${cmp.campaignName}`}
-                            className="w-24 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-right text-xs font-mono tabular-nums text-slate-900 dark:text-white focus:border-blue-500 focus:outline-none"
+                            aria-label={`Selling rate for ${row.page.pageName}`}
+                            className="w-24 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1 text-right text-xs font-mono tabular-nums text-slate-900 dark:text-white focus:border-blue-500 focus:outline-none"
                           />
                         </td>
-                        <td className="py-3.5 px-4 text-right">
-                          <input
-                            type="number"
-                            min="0"
-                            step="0.01"
-                            disabled={!canEditRates}
-                            value={draft.sell}
-                            onChange={(e) =>
-                              setCmpDrafts((prev) => ({
-                                ...prev,
-                                [cmp.id]: { buy: draft.buy, sell: e.target.value },
-                              }))
-                            }
-                            aria-label={`Sales rate for ${cmp.campaignName}`}
-                            className="w-24 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-right text-xs font-mono tabular-nums text-slate-900 dark:text-white focus:border-blue-500 focus:outline-none"
-                          />
+                        <td className="py-3.5 px-4 text-right font-mono text-xs text-slate-700 dark:text-slate-300 tabular-nums">
+                          {formatBdt(row.buyingCostBdt)}
                         </td>
-                        <td className="py-3.5 px-4 text-right tabular-nums font-mono text-xs text-slate-700 dark:text-slate-300">
-                          {formatBdt(calc.buyingCostBdt)}
-                        </td>
-                        <td className="py-3.5 px-4 text-right tabular-nums font-mono text-xs text-blue-700 dark:text-blue-400">
-                          {formatBdt(calc.salesRevenueBdt)}
+                        <td className="py-3.5 px-4 text-right font-mono text-xs text-blue-700 dark:text-blue-400 tabular-nums">
+                          {formatBdt(liveSales)}
                         </td>
                         <td
-                          className={`py-3.5 px-4 text-right tabular-nums font-mono font-bold ${
-                            calc.profitBdt >= 0
+                          className={`py-3.5 px-4 text-right font-mono font-bold tabular-nums ${
+                            liveProfit >= 0
                               ? 'text-emerald-700 dark:text-emerald-400'
                               : 'text-red-600 dark:text-red-400'
                           }`}
                         >
-                          {formatBdt(calc.profitBdt)}
+                          {formatBdt(liveProfit)}
                         </td>
-                        {canEditRates && (
-                          <td className="py-3.5 px-4 text-right whitespace-nowrap">
-                            <div className="inline-flex items-center gap-1">
-                              <button
-                                type="button"
-                                disabled={savingCmpId === cmp.id}
-                                onClick={() => handleSaveCampaignRates(cmp)}
-                                className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-semibold transition-colors ${
-                                  isDirty
-                                    ? 'bg-blue-600 text-white hover:bg-blue-700'
-                                    : 'border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
-                                }`}
-                              >
-                                <Check className="h-3 w-3" />
-                                Save
-                              </button>
-                              {hasCustomRate && (
-                                <button
-                                  type="button"
-                                  disabled={savingCmpId === cmp.id}
-                                  onClick={() => handleResetCampaignRates(cmp)}
-                                  title="Reset to default Ad Campaign rate"
-                                  className="rounded-lg border border-slate-200 dark:border-slate-700 p-1.5 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
-                                >
-                                  <RotateCcw className="h-3 w-3" />
-                                </button>
-                              )}
-                            </div>
+                        {canEditClientRates && (
+                          <td className="py-3.5 px-4 text-right">
+                            <button
+                              type="button"
+                              disabled={savingPageKey === row.page.id}
+                              onClick={() => handleSavePageSellingRate(row)}
+                              className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-semibold transition-colors ${
+                                isDirty
+                                  ? 'bg-indigo-600 text-white hover:bg-indigo-700'
+                                  : 'border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
+                              }`}
+                            >
+                              <Check className="h-3 w-3" />
+                              Save Rate
+                            </button>
                           </td>
                         )}
                       </tr>
                     );
                   })}
                 </tbody>
-                <tfoot>
-                  <tr className="border-t-2 border-slate-200 dark:border-slate-700 bg-slate-50/90 dark:bg-slate-800/70 text-xs font-bold text-slate-900 dark:text-white">
-                    <td className="py-3.5 px-4" colSpan={2}>
-                      Total ({filteredCampaigns.length} campaigns)
-                    </td>
-                    <td className="py-3.5 px-4 text-right tabular-nums font-mono">
-                      {formatCurrency(campaignTotals.spentUsd)}
-                    </td>
-                    <td className="py-3.5 px-4" colSpan={2} />
-                    <td className="py-3.5 px-4 text-right tabular-nums font-mono">
-                      {formatBdt(campaignTotals.buyingCostBdt)}
-                    </td>
-                    <td className="py-3.5 px-4 text-right tabular-nums font-mono text-blue-700 dark:text-blue-400">
-                      {formatBdt(campaignTotals.salesRevenueBdt)}
-                    </td>
-                    <td
-                      className={`py-3.5 px-4 text-right tabular-nums font-mono ${
-                        campaignTotals.profitBdt >= 0
-                          ? 'text-emerald-700 dark:text-emerald-400'
-                          : 'text-red-600 dark:text-red-400'
-                      }`}
-                    >
-                      {formatBdt(campaignTotals.profitBdt)}
-                    </td>
-                    {canEditRates && <td className="py-3.5 px-4" />}
-                  </tr>
-                </tfoot>
               </table>
             </div>
           )}
-        </section>
-      </div>
+        </div>
+      </section>
+
+      {/* Section 3: Month-by-Month Profit History */}
+      <section className="space-y-3">
+        <div>
+          <h3 className="text-lg font-bold text-slate-900 dark:text-white">Month-by-Month Profit History</h3>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            Click any month to inspect its dollar purchase batches and client breakdown.
+          </p>
+        </div>
+
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden shadow-xs">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/60 text-xs font-semibold text-slate-600 dark:text-slate-300">
+                  <th className="py-3 px-4">Month</th>
+                  <th className="py-3 px-4 text-right">USD Bought</th>
+                  <th className="py-3 px-4 text-right">Avg Buy Rate</th>
+                  <th className="py-3 px-4 text-right">Ad Account Spend</th>
+                  <th className="py-3 px-4 text-right">Campaign Spend</th>
+                  <th className="py-3 px-4 text-right">Total Client Bill</th>
+                  <th className="py-3 px-4 text-right">Monthly Net Profit</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-sm">
+                {monthlyHistory.map((row) => {
+                  const isCurrentSelection = row.monthKey === selectedMonth;
+                  return (
+                    <tr
+                      key={row.monthKey}
+                      onClick={() => setSelectedMonth(row.monthKey)}
+                      className={`cursor-pointer transition-colors ${
+                        isCurrentSelection
+                          ? 'bg-blue-50/60 dark:bg-blue-950/30'
+                          : 'hover:bg-slate-50/60 dark:hover:bg-slate-800/50'
+                      }`}
+                    >
+                      <td className="py-3 px-4 font-semibold text-slate-900 dark:text-white whitespace-nowrap">
+                        {formatMonthLabel(row.monthKey)}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono text-slate-700 dark:text-slate-300 tabular-nums">
+                        {formatCurrency(row.totalPurchasedUsd)}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono text-xs text-slate-600 dark:text-slate-300 tabular-nums">
+                        {row.weightedBuyingRateBdt > 0 ? `৳${row.weightedBuyingRateBdt.toFixed(2)}` : '—'}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono text-slate-700 dark:text-slate-300 tabular-nums">
+                        {formatCurrency(row.accountSpendUsd)}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono text-slate-700 dark:text-slate-300 tabular-nums">
+                        {formatCurrency(row.campaignSpendUsd)}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono text-blue-700 dark:text-blue-400 tabular-nums">
+                        {formatBdt(row.totalSalesBdt)}
+                      </td>
+                      <td
+                        className={`py-3 px-4 text-right font-mono font-bold tabular-nums ${
+                          row.totalProfitBdt >= 0
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : 'text-red-600 dark:text-red-400'
+                        }`}
+                      >
+                        {formatBdt(row.totalProfitBdt)}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
     </div>
   );
 };

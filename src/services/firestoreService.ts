@@ -24,12 +24,15 @@ import type {
   CampaignReportSharePayload,
   CampaignStatus,
   Client,
+  ClientType,
   DailyPoint,
+  DollarPurchase,
   FacebookPage,
   MetaApiStatus,
   NotificationType,
   SharedCampaignItem,
   SharedLink,
+  SharedPageGroup,
   SharedSnapshot,
   ShareLinkType,
   SpendingHistory,
@@ -54,6 +57,7 @@ import {
   isTargetAdAccount,
   normalizeMetaAccountId,
   resolveCampaignRates,
+  sortCampaignsByPriority,
 } from '../lib/accountFilters';
 
 export function makeId(prefix: string): string {
@@ -96,6 +100,12 @@ export function subscribeClients(onData: (items: Client[]) => void) {
           return {
             id: v.id || d.id,
             name: v.name || '',
+            clientType: v.clientType === 'ad_account' || v.clientType === 'campaign_page' ? (v.clientType as ClientType) : undefined,
+            sellingRateBdt:
+              v.sellingRateBdt !== undefined && v.sellingRateBdt !== null ? Number(v.sellingRateBdt) : null,
+            mergedPageIds: Array.isArray(v.mergedPageIds)
+              ? v.mergedPageIds.filter((id: unknown): id is string => typeof id === 'string')
+              : [],
             phone: v.phone || '',
             email: v.email || '',
             notes: v.notes || '',
@@ -128,8 +138,11 @@ export function subscribeAdAccounts(onData: (items: AdAccount[]) => void) {
             spendingLimit: Number(v.spendingLimit || 0),
             amountSpent: Number(v.amountSpent || 0),
             remainingLimit: Number(v.remainingLimit ?? Math.max(0, Number(v.spendingLimit || 0) - Number(v.amountSpent || 0))),
+            outstandingBalance: Number(v.outstandingBalance || 0),
+            activeCampaignCount: Number(v.activeCampaignCount || 0),
             spentToday: Number(v.spentToday || 0),
             spentThisMonth: Number(v.spentThisMonth || 0),
+            monthlySpend: v.monthlySpend && typeof v.monthlySpend === 'object' ? v.monthlySpend : {},
             budgetEditsCount: Number(v.budgetEditsCount || 0),
             sourceType: v.sourceType === 'meta_api' ? 'meta_api' : 'manual',
             metaActualSpendCap: v.metaActualSpendCap ?? null,
@@ -224,6 +237,8 @@ export function subscribeCampaigns(onData: (items: Campaign[]) => void) {
             campaignName: v.campaignName,
             status: (v.status as CampaignStatus) || 'Active',
             objective: v.objective || 'Engagement',
+            destinationType: v.destinationType || '',
+            optimizationGoal: v.optimizationGoal || '',
             budget: Number(v.budget || 0),
             budgetType: v.budgetType === 'lifetime' ? 'lifetime' : 'daily',
             amountSpent: Number(v.amountSpent || 0),
@@ -256,6 +271,90 @@ export function subscribeCampaigns(onData: (items: Campaign[]) => void) {
     },
     (err) => handleFirestoreError(err, OperationType.LIST, 'campaigns')
   );
+}
+
+export function subscribeDollarPurchases(onData: (items: DollarPurchase[]) => void) {
+  const q = query(collection(db, 'dollar_purchases'), orderBy('purchaseDate', 'desc'));
+  return onSnapshot(
+    q,
+    (snap) => {
+      onData(
+        snap.docs.map((d) => {
+          const v = d.data();
+          return {
+            id: v.id || d.id,
+            purchaseDate: v.purchaseDate || '',
+            monthKey: v.monthKey || (v.purchaseDate || '').slice(0, 7),
+            usdAmount: Number(v.usdAmount || 0),
+            buyingRateBdt: Number(v.buyingRateBdt || 0),
+            totalCostBdt: Number(v.totalCostBdt || 0),
+            notes: v.notes || '',
+            createdByEmail: v.createdByEmail || '',
+            createdAt: toDate(v.createdAt),
+            updatedAt: toDate(v.updatedAt),
+          };
+        })
+      );
+    },
+    (err) => handleFirestoreError(err, OperationType.LIST, 'dollar_purchases')
+  );
+}
+
+export async function createDollarPurchase(input: {
+  purchaseDate: string;
+  usdAmount: number;
+  buyingRateBdt: number;
+  notes?: string;
+}): Promise<string> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Authentication required');
+
+  const id = makeId('usd');
+  const purchaseDate = input.purchaseDate.trim().slice(0, 20);
+  const monthKey = purchaseDate.slice(0, 7);
+  const usdAmount = Math.max(0.01, Number(Number(input.usdAmount).toFixed(2)));
+  const buyingRateBdt = Math.max(0.01, Number(Number(input.buyingRateBdt).toFixed(2)));
+  const totalCostBdt = Number((usdAmount * buyingRateBdt).toFixed(2));
+
+  try {
+    await setDoc(doc(db, 'dollar_purchases', id), {
+      id,
+      purchaseDate,
+      monthKey,
+      usdAmount,
+      buyingRateBdt,
+      totalCostBdt,
+      notes: (input.notes || '').trim().slice(0, 500) || null,
+      createdByEmail: (user.email || 'admin@adpulse.app').slice(0, 200),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await recordActivityLog({
+      action: 'Dollar Purchase Logged',
+      targetType: 'dollar_purchase',
+      targetId: id,
+      targetName: `$${usdAmount.toFixed(2)} @ ৳${buyingRateBdt.toFixed(2)}`,
+      details: `Bought $${usdAmount.toFixed(2)} on ${purchaseDate} at ৳${buyingRateBdt.toFixed(2)}/$ (Total ৳${totalCostBdt.toLocaleString()})`,
+    });
+    return id;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `dollar_purchases/${id}`);
+  }
+}
+
+export async function deleteDollarPurchase(item: DollarPurchase) {
+  try {
+    await deleteDoc(doc(db, 'dollar_purchases', item.id));
+    await recordActivityLog({
+      action: 'Dollar Purchase Deleted',
+      targetType: 'dollar_purchase',
+      targetId: item.id,
+      targetName: `$${item.usdAmount.toFixed(2)} (${item.purchaseDate})`,
+      details: `Removed dollar purchase entry of $${item.usdAmount.toFixed(2)} @ ৳${item.buyingRateBdt.toFixed(2)}`,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `dollar_purchases/${item.id}`);
+  }
 }
 
 export function subscribeWorkspacePricing(onData: (pricing: WorkspacePricing | null) => void) {
@@ -361,6 +460,9 @@ export function subscribeSharedLinks(onData: (items: SharedLink[]) => void) {
             token: v.token,
             linkType: v.linkType as ShareLinkType,
             targetId: v.targetId,
+            mergedPageIds: Array.isArray(v.mergedPageIds)
+              ? v.mergedPageIds.filter((id: unknown): id is string => typeof id === 'string')
+              : [],
             targetName: v.targetName,
             clientName: v.clientName || '',
             isActive: Boolean(v.isActive),
@@ -496,6 +598,9 @@ export async function markAllNotificationsRead(ids: string[]) {
 
 export async function createClient(input: {
   name: string;
+  clientType?: ClientType;
+  sellingRateBdt?: number | null;
+  mergedPageIds?: string[];
   phone?: string;
   email?: string;
   notes?: string;
@@ -505,6 +610,12 @@ export async function createClient(input: {
     await setDoc(doc(db, 'clients', id), {
       id,
       name: input.name.trim().slice(0, 140),
+      clientType: input.clientType || 'ad_account',
+      sellingRateBdt:
+        input.sellingRateBdt !== undefined && input.sellingRateBdt !== null
+          ? Math.max(0, Number(Number(input.sellingRateBdt).toFixed(2)))
+          : null,
+      mergedPageIds: Array.isArray(input.mergedPageIds) ? input.mergedPageIds.slice(0, 20) : [],
       phone: (input.phone || '').trim().slice(0, 40) || null,
       email: (input.email || '').trim().slice(0, 200) || null,
       notes: (input.notes || '').trim().slice(0, 2000) || null,
@@ -516,7 +627,7 @@ export async function createClient(input: {
       targetType: 'client',
       targetId: id,
       targetName: input.name.trim(),
-      details: `Added client profile ${input.name.trim()}`,
+      details: `Added ${input.clientType === 'campaign_page' ? 'Ad Campaign (Page)' : 'Ad Account'} client profile ${input.name.trim()}`,
     });
     return id;
   } catch (err) {
@@ -526,16 +637,34 @@ export async function createClient(input: {
 
 export async function updateClient(
   id: string,
-  input: { name: string; phone?: string; email?: string; notes?: string }
+  input: {
+    name: string;
+    clientType?: ClientType;
+    sellingRateBdt?: number | null;
+    mergedPageIds?: string[];
+    phone?: string;
+    email?: string;
+    notes?: string;
+  }
 ) {
   try {
-    await updateDoc(doc(db, 'clients', id), {
+    const payload: Record<string, any> = {
       name: input.name.trim().slice(0, 140),
       phone: (input.phone || '').trim().slice(0, 40) || null,
       email: (input.email || '').trim().slice(0, 200) || null,
       notes: (input.notes || '').trim().slice(0, 2000) || null,
       updatedAt: serverTimestamp(),
-    });
+    };
+    if (input.clientType !== undefined) payload.clientType = input.clientType;
+    if (input.sellingRateBdt !== undefined) {
+      payload.sellingRateBdt =
+        input.sellingRateBdt === null ? null : Math.max(0, Number(Number(input.sellingRateBdt).toFixed(2)));
+    }
+    if (input.mergedPageIds !== undefined) {
+      payload.mergedPageIds = input.mergedPageIds.slice(0, 20);
+    }
+
+    await updateDoc(doc(db, 'clients', id), payload);
     await recordActivityLog({
       action: 'Client Updated',
       targetType: 'client',
@@ -543,6 +672,25 @@ export async function updateClient(
       targetName: input.name.trim(),
       details: `Updated client profile details`,
     });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `clients/${id}`);
+  }
+}
+
+export async function updateClientRateOrPages(
+  id: string,
+  updates: { sellingRateBdt?: number | null; mergedPageIds?: string[] }
+) {
+  const payload: Record<string, any> = { updatedAt: serverTimestamp() };
+  if (updates.sellingRateBdt !== undefined) {
+    payload.sellingRateBdt =
+      updates.sellingRateBdt === null ? null : Math.max(0, Number(Number(updates.sellingRateBdt).toFixed(2)));
+  }
+  if (updates.mergedPageIds !== undefined) {
+    payload.mergedPageIds = updates.mergedPageIds.slice(0, 20);
+  }
+  try {
+    await updateDoc(doc(db, 'clients', id), payload);
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `clients/${id}`);
   }
@@ -572,8 +720,11 @@ export async function createAdAccount(input: {
   metaAccountId: string;
   spendingLimit: number;
   amountSpent?: number;
+  outstandingBalance?: number;
+  activeCampaignCount?: number;
   spentToday?: number;
   spentThisMonth?: number;
+  monthlySpend?: Record<string, number>;
   status?: AccountStatus;
   currency?: string;
   sourceType?: 'meta_api' | 'manual';
@@ -603,8 +754,11 @@ export async function createAdAccount(input: {
       spendingLimit: limit,
       amountSpent: spent,
       remainingLimit: remaining,
+      outstandingBalance: Number(input.outstandingBalance || 0),
+      activeCampaignCount: Math.max(0, Math.round(Number(input.activeCampaignCount || 0))),
       spentToday: Number(input.spentToday || 0),
       spentThisMonth: Number(input.spentThisMonth || spent),
+      monthlySpend: input.monthlySpend || {},
       budgetEditsCount: 0,
       sourceType,
       metaActualSpendCap: input.metaActualSpendCap ?? null,
@@ -757,8 +911,11 @@ export async function updateAdAccountDetails(
     accountName: string;
     notes: string;
     amountSpent: number;
+    outstandingBalance: number;
+    activeCampaignCount: number;
     spentToday: number;
     spentThisMonth: number;
+    monthlySpend: Record<string, number>;
     status: AccountStatus;
     spendingLimit: number;
     metaActualSpendCap: number | null;
@@ -780,8 +937,13 @@ export async function updateAdAccountDetails(
   if (updates.accountName !== undefined) payload.accountName = updates.accountName.slice(0, 160);
   if (updates.notes !== undefined) payload.notes = updates.notes.slice(0, 2000) || null;
   if (updates.amountSpent !== undefined) payload.amountSpent = nextSpent;
+  if (updates.outstandingBalance !== undefined) payload.outstandingBalance = Number(updates.outstandingBalance || 0);
+  if (updates.activeCampaignCount !== undefined) {
+    payload.activeCampaignCount = Math.max(0, Math.round(Number(updates.activeCampaignCount || 0)));
+  }
   if (updates.spentToday !== undefined) payload.spentToday = updates.spentToday;
   if (updates.spentThisMonth !== undefined) payload.spentThisMonth = updates.spentThisMonth;
+  if (updates.monthlySpend !== undefined) payload.monthlySpend = updates.monthlySpend;
   if (updates.status !== undefined) payload.status = updates.status;
   if (updates.spendingLimit !== undefined) payload.spendingLimit = nextLimit;
   if (updates.metaActualSpendCap !== undefined) payload.metaActualSpendCap = updates.metaActualSpendCap;
@@ -888,6 +1050,7 @@ export async function updateFacebookPage(
     clientName: string;
     designatedAccountId: string;
     notes: string;
+    syncTimestamp: boolean;
   }>
 ) {
   const payload: Record<string, any> = { updatedAt: serverTimestamp() };
@@ -897,6 +1060,7 @@ export async function updateFacebookPage(
   if (updates.clientName !== undefined) payload.clientName = updates.clientName.trim().slice(0, 140);
   if (updates.designatedAccountId !== undefined) payload.designatedAccountId = updates.designatedAccountId || null;
   if (updates.notes !== undefined) payload.notes = updates.notes.trim().slice(0, 1000) || null;
+  if (updates.syncTimestamp) payload.lastSyncedAt = serverTimestamp();
 
   try {
     await updateDoc(doc(db, 'facebook_pages', id), payload);
@@ -929,6 +1093,8 @@ export async function createCampaign(input: {
   campaignName: string;
   status: CampaignStatus;
   objective: string;
+  destinationType?: string;
+  optimizationGoal?: string;
   budget: number;
   budgetType: 'daily' | 'lifetime';
   amountSpent: number;
@@ -966,6 +1132,8 @@ export async function createCampaign(input: {
       campaignName: input.campaignName.trim().slice(0, 200),
       status: input.status,
       objective: input.objective.trim().slice(0, 100),
+      destinationType: input.destinationType ? input.destinationType.slice(0, 60) : null,
+      optimizationGoal: input.optimizationGoal ? input.optimizationGoal.slice(0, 60) : null,
       budget: Number(input.budget || 0),
       budgetType: input.budgetType,
       amountSpent: Number(input.amountSpent || 0),
@@ -983,8 +1151,8 @@ export async function createCampaign(input: {
       cpc,
       ctr,
       roas,
-      startDate: input.startDate || null,
-      endDate: input.endDate || null,
+      startDate: input.startDate ? input.startDate.slice(0, 40) : null,
+      endDate: input.endDate ? input.endDate.slice(0, 40) : null,
       dailySeries: (input.dailySeries || []).slice(-90),
       dollarBuyingRate:
         input.dollarBuyingRate !== undefined && input.dollarBuyingRate !== null
@@ -1060,6 +1228,8 @@ export async function updateCampaignMetrics(
     campaignName: string;
     status: CampaignStatus;
     objective: string;
+    destinationType: string;
+    optimizationGoal: string;
     budget: number;
     budgetType: 'daily' | 'lifetime';
     amountSpent: number;
@@ -1086,8 +1256,17 @@ export async function updateCampaignMetrics(
   }>
 ) {
   try {
+    const cleanUpdates: Record<string, any> = { ...updates };
+    if (typeof updates.startDate === 'string') cleanUpdates.startDate = updates.startDate.slice(0, 40) || null;
+    if (typeof updates.endDate === 'string') cleanUpdates.endDate = updates.endDate.slice(0, 40) || null;
+    if (typeof updates.destinationType === 'string') {
+      cleanUpdates.destinationType = updates.destinationType.slice(0, 60) || null;
+    }
+    if (typeof updates.optimizationGoal === 'string') {
+      cleanUpdates.optimizationGoal = updates.optimizationGoal.slice(0, 60) || null;
+    }
     await updateDoc(doc(db, 'campaigns', campaign.id), {
-      ...updates,
+      ...cleanUpdates,
       dailySeries: updates.dailySeries ? updates.dailySeries.slice(-90) : campaign.dailySeries,
       lastSyncedAt: updates.sourceType === 'meta_api' ? serverTimestamp() : campaign.lastSyncedAt || null,
       updatedAt: serverTimestamp(),
@@ -1170,7 +1349,7 @@ async function buildAccountSnapshotPayload(accountId: string): Promise<AdAccount
   let status = (a.status as AccountStatus) || 'Active';
   let lastSyncedAt = a.lastSyncedAt ? toDate(a.lastSyncedAt).toISOString() : null;
   let sharedCampaigns: SharedCampaignItem[] = [];
-  let activeCampaignCount = 0;
+  let activeCampaignCount = Math.max(0, Math.round(Number(a.activeCampaignCount || 0)));
 
   // Pull live campaign & account telemetry on share-link generation/refresh without
   // writing client Ad Account campaigns into the admin workspace collections.
@@ -1186,35 +1365,42 @@ async function buildAccountSnapshotPayload(accountId: string): Promise<AdAccount
           if (liveRes.account.metaActualSpendCap > 0) {
             limit = liveRes.account.metaActualSpendCap;
           }
+          if (typeof liveRes.account.activeCampaignCount === 'number') {
+            activeCampaignCount = liveRes.account.activeCampaignCount;
+          }
           lastSyncedAt = new Date().toISOString();
         }
-        sharedCampaigns = (liveRes.campaigns || []).slice(0, 60).map((c) => ({
-          id: c.id || c.metaCampaignId,
-          campaignName: c.campaignName,
-          pageName: c.pageName || '',
-          status: c.status,
-          objective: c.objective,
-          budget: Number(c.budget || 0),
-          budgetType: c.budgetType === 'lifetime' ? 'lifetime' : 'daily',
-          amountSpent: Number(c.amountSpent || 0),
-          impressions: Number(c.impressions || 0),
-          reach: Number(c.reach || 0),
-          clicks: Number(c.clicks || 0),
-          linkClicks: Number(c.linkClicks || 0),
-          messagingConversations: Number(c.messagingConversations || 0),
-          leads: Number(c.leads || 0),
-          purchases: Number(c.purchases || 0),
-          purchaseValue: Number(c.purchaseValue || 0),
-          results: Number(c.results || 0),
-          costPerResult: Number(c.costPerResult || 0),
-          cpm: Number(c.cpm || 0),
-          cpc: Number(c.cpc || 0),
-          ctr: Number(c.ctr || 0),
-          roas: Number(c.roas || 0),
-          startDate: c.startDate || '',
-          endDate: c.endDate || '',
-          dailySeries: Array.isArray(c.dailySeries) ? c.dailySeries.slice(-30) : [],
-        }));
+        sharedCampaigns = sortCampaignsByPriority(
+          (liveRes.campaigns || []).map((c) => ({
+            id: c.id || c.metaCampaignId,
+            campaignName: c.campaignName,
+            pageName: c.pageName || '',
+            status: c.status,
+            objective: c.objective,
+            destinationType: c.destinationType || '',
+            optimizationGoal: c.optimizationGoal || '',
+            budget: Number(c.budget || 0),
+            budgetType: (c.budgetType === 'lifetime' ? 'lifetime' : 'daily') as 'daily' | 'lifetime',
+            amountSpent: Number(c.amountSpent || 0),
+            impressions: Number(c.impressions || 0),
+            reach: Number(c.reach || 0),
+            clicks: Number(c.clicks || 0),
+            linkClicks: Number(c.linkClicks || 0),
+            messagingConversations: Number(c.messagingConversations || 0),
+            leads: Number(c.leads || 0),
+            purchases: Number(c.purchases || 0),
+            purchaseValue: Number(c.purchaseValue || 0),
+            results: Number(c.results || 0),
+            costPerResult: Number(c.costPerResult || 0),
+            cpm: Number(c.cpm || 0),
+            cpc: Number(c.cpc || 0),
+            ctr: Number(c.ctr || 0),
+            roas: Number(c.roas || 0),
+            startDate: c.startDate || '',
+            endDate: c.endDate || '',
+            dailySeries: Array.isArray(c.dailySeries) ? c.dailySeries.slice(-30) : [],
+          }))
+        ).slice(0, 60);
         activeCampaignCount = sharedCampaigns.filter((c) => c.status === 'Active').length;
       }
     } catch {
@@ -1227,36 +1413,40 @@ async function buildAccountSnapshotPayload(accountId: string): Promise<AdAccount
     try {
       const cmpQ = query(collection(db, 'campaigns'), where('adAccountId', '==', a.metaAccountId));
       const cmpSnap = await getDocs(cmpQ);
-      sharedCampaigns = cmpSnap.docs.slice(0, 60).map((d) => {
-        const v = d.data();
-        return {
-          id: v.id || d.id,
-          campaignName: v.campaignName,
-          pageName: v.pageName || '',
-          status: (v.status as CampaignStatus) || 'Active',
-          objective: v.objective || 'Engagement',
-          budget: Number(v.budget || 0),
-          budgetType: (v.budgetType === 'lifetime' ? 'lifetime' : 'daily') as 'daily' | 'lifetime',
-          amountSpent: Number(v.amountSpent || 0),
-          impressions: Number(v.impressions || 0),
-          reach: Number(v.reach || 0),
-          clicks: Number(v.clicks || 0),
-          linkClicks: Number(v.linkClicks || 0),
-          messagingConversations: Number(v.messagingConversations || 0),
-          leads: Number(v.leads || 0),
-          purchases: Number(v.purchases || 0),
-          purchaseValue: Number(v.purchaseValue || 0),
-          results: Number(v.results || 0),
-          costPerResult: Number(v.costPerResult || 0),
-          cpm: Number(v.cpm || 0),
-          cpc: Number(v.cpc || 0),
-          ctr: Number(v.ctr || 0),
-          roas: Number(v.roas || 0),
-          startDate: v.startDate || '',
-          endDate: v.endDate || '',
-          dailySeries: Array.isArray(v.dailySeries) ? v.dailySeries.slice(-30) : [],
-        };
-      });
+      sharedCampaigns = sortCampaignsByPriority(
+        cmpSnap.docs.map((d) => {
+          const v = d.data();
+          return {
+            id: v.id || d.id,
+            campaignName: v.campaignName,
+            pageName: v.pageName || '',
+            status: (v.status as CampaignStatus) || 'Active',
+            objective: v.objective || 'Engagement',
+            destinationType: v.destinationType || '',
+            optimizationGoal: v.optimizationGoal || '',
+            budget: Number(v.budget || 0),
+            budgetType: (v.budgetType === 'lifetime' ? 'lifetime' : 'daily') as 'daily' | 'lifetime',
+            amountSpent: Number(v.amountSpent || 0),
+            impressions: Number(v.impressions || 0),
+            reach: Number(v.reach || 0),
+            clicks: Number(v.clicks || 0),
+            linkClicks: Number(v.linkClicks || 0),
+            messagingConversations: Number(v.messagingConversations || 0),
+            leads: Number(v.leads || 0),
+            purchases: Number(v.purchases || 0),
+            purchaseValue: Number(v.purchaseValue || 0),
+            results: Number(v.results || 0),
+            costPerResult: Number(v.costPerResult || 0),
+            cpm: Number(v.cpm || 0),
+            cpc: Number(v.cpc || 0),
+            ctr: Number(v.ctr || 0),
+            roas: Number(v.roas || 0),
+            startDate: v.startDate || '',
+            endDate: v.endDate || '',
+            dailySeries: Array.isArray(v.dailySeries) ? v.dailySeries.slice(-30) : [],
+          };
+        })
+      ).slice(0, 60);
       activeCampaignCount = sharedCampaigns.filter((c) => c.status === 'Active').length;
     } catch {
       // Non-fatal
@@ -1306,80 +1496,135 @@ async function buildAccountSnapshotPayload(accountId: string): Promise<AdAccount
   };
 }
 
-async function buildCampaignReportPayload(pageId: string): Promise<CampaignReportSharePayload | null> {
-  const pageSnap = await getDoc(doc(db, 'facebook_pages', pageId));
-  if (!pageSnap.exists()) return null;
-  const p = pageSnap.data();
+async function buildCampaignReportPayload(
+  pageId: string,
+  mergedPageIds?: string[],
+  clientNameOverride?: string
+): Promise<CampaignReportSharePayload | null> {
+  const orderedIds = Array.from(
+    new Set((mergedPageIds && mergedPageIds.length > 0 ? mergedPageIds : [pageId]).filter(Boolean))
+  );
+  if (orderedIds.length === 0) return null;
 
-  const cmpQ = query(collection(db, 'campaigns'), where('pageId', '==', pageId));
-  const cmpSnap = await getDocs(cmpQ);
+  const pageGroups: SharedPageGroup[] = [];
+  let primaryAdAccountId = '';
+  let latestSyncIso: string | null = null;
+  let resolvedClientName = clientNameOverride || '';
 
-  const campaigns = cmpSnap.docs.slice(0, 60).map((d) => {
-    const v = d.data();
-    return {
-      id: v.id || d.id,
-      campaignName: v.campaignName,
-      pageName: v.pageName || p.pageName || '',
-      status: (v.status as CampaignStatus) || 'Active',
-      objective: v.objective || 'Engagement',
-      budget: Number(v.budget || 0),
-      budgetType: (v.budgetType === 'lifetime' ? 'lifetime' : 'daily') as 'daily' | 'lifetime',
-      amountSpent: Number(v.amountSpent || 0),
-      impressions: Number(v.impressions || 0),
-      reach: Number(v.reach || 0),
-      clicks: Number(v.clicks || 0),
-      linkClicks: Number(v.linkClicks || 0),
-      messagingConversations: Number(v.messagingConversations || 0),
-      leads: Number(v.leads || 0),
-      purchases: Number(v.purchases || 0),
-      purchaseValue: Number(v.purchaseValue || 0),
-      results: Number(v.results || 0),
-      costPerResult: Number(v.costPerResult || 0),
-      cpm: Number(v.cpm || 0),
-      cpc: Number(v.cpc || 0),
-      ctr: Number(v.ctr || 0),
-      roas: Number(v.roas || 0),
-      startDate: v.startDate || '',
-      endDate: v.endDate || '',
-      dailySeries: Array.isArray(v.dailySeries) ? v.dailySeries.slice(-30) : [],
-    };
-  });
+  for (const pid of orderedIds) {
+    const pageSnap = await getDoc(doc(db, 'facebook_pages', pid));
+    if (!pageSnap.exists()) continue;
+    const p = pageSnap.data();
+
+    if (!primaryAdAccountId && p.designatedAccountId) primaryAdAccountId = p.designatedAccountId;
+    if (!resolvedClientName && p.clientName) resolvedClientName = p.clientName;
+    if (p.lastSyncedAt) {
+      const iso = toDate(p.lastSyncedAt).toISOString();
+      if (!latestSyncIso || iso > latestSyncIso) latestSyncIso = iso;
+    }
+
+    const cmpQ = query(collection(db, 'campaigns'), where('pageId', '==', pid));
+    const cmpSnap = await getDocs(cmpQ);
+
+    const rawList: SharedCampaignItem[] = cmpSnap.docs.slice(0, 60).map((d) => {
+      const v = d.data();
+      return {
+        id: v.id || d.id,
+        campaignName: v.campaignName,
+        pageName: v.pageName || p.pageName || '',
+        status: (v.status as CampaignStatus) || 'Active',
+        objective: v.objective || 'Engagement',
+        destinationType: v.destinationType || '',
+        optimizationGoal: v.optimizationGoal || '',
+        budget: Number(v.budget || 0),
+        budgetType: (v.budgetType === 'lifetime' ? 'lifetime' : 'daily') as 'daily' | 'lifetime',
+        amountSpent: Number(v.amountSpent || 0),
+        impressions: Number(v.impressions || 0),
+        reach: Number(v.reach || 0),
+        clicks: Number(v.clicks || 0),
+        linkClicks: Number(v.linkClicks || 0),
+        messagingConversations: Number(v.messagingConversations || 0),
+        leads: Number(v.leads || 0),
+        purchases: Number(v.purchases || 0),
+        purchaseValue: Number(v.purchaseValue || 0),
+        results: Number(v.results || 0),
+        costPerResult: Number(v.costPerResult || 0),
+        cpm: Number(v.cpm || 0),
+        cpc: Number(v.cpc || 0),
+        ctr: Number(v.ctr || 0),
+        roas: Number(v.roas || 0),
+        startDate: v.startDate || '',
+        endDate: v.endDate || '',
+        dailySeries: Array.isArray(v.dailySeries) ? v.dailySeries.slice(-30) : [],
+      };
+    });
+
+    pageGroups.push({
+      pageId: pid,
+      metaPageId: p.metaPageId || '',
+      pageName: p.pageName || '',
+      profileImageUrl: p.profileImageUrl || '',
+      campaigns: sortCampaignsByPriority(rawList),
+    });
+  }
+
+  if (pageGroups.length === 0) return null;
+  const first = pageGroups[0];
+  const isMerged = pageGroups.length > 1;
+  const joinedNames = pageGroups.map((g) => g.pageName).join(' + ');
 
   return {
-    pageName: p.pageName || '',
-    metaPageId: p.metaPageId || '',
-    adAccountId: p.designatedAccountId || '',
-    profileImageUrl: p.profileImageUrl || '',
-    clientName: p.clientName || '',
-    lastSyncedAt: p.lastSyncedAt ? toDate(p.lastSyncedAt).toISOString() : null,
-    campaigns,
+    pageName: isMerged ? joinedNames.slice(0, 160) : first.pageName,
+    metaPageId: first.metaPageId || '',
+    adAccountId: primaryAdAccountId,
+    profileImageUrl: first.profileImageUrl || '',
+    clientName: resolvedClientName || first.pageName,
+    lastSyncedAt: latestSyncIso,
+    campaigns: pageGroups.flatMap((g) => g.campaigns).slice(0, 120),
+    isMerged,
+    pageGroups,
   };
 }
 
 export async function syncSnapshotsForTarget(linkType: ShareLinkType, targetId: string) {
   try {
-    const q = query(
+    const qPrimary = query(
       collection(db, 'shared_links'),
       where('linkType', '==', linkType),
       where('targetId', '==', targetId)
     );
-    const linksSnap = await getDocs(q);
-    if (linksSnap.empty) return;
+    const docsMap = new Map<string, any>();
+    const primarySnap = await getDocs(qPrimary);
+    primarySnap.docs.forEach((d) => docsMap.set(d.id, d.data()));
 
-    const payload =
-      linkType === 'ad_account'
-        ? await buildAccountSnapshotPayload(targetId)
-        : await buildCampaignReportPayload(targetId);
+    if (linkType === 'campaign_report') {
+      const qMerged = query(
+        collection(db, 'shared_links'),
+        where('linkType', '==', 'campaign_report'),
+        where('mergedPageIds', 'array-contains', targetId)
+      );
+      const mergedSnap = await getDocs(qMerged);
+      mergedSnap.docs.forEach((d) => docsMap.set(d.id, d.data()));
+    }
 
-    if (!payload) return;
+    if (docsMap.size === 0) return;
 
     await Promise.all(
-      linksSnap.docs.map((linkDoc) => {
-        const l = linkDoc.data();
+      Array.from(docsMap.values()).map(async (l) => {
+        const mergedIds =
+          linkType === 'campaign_report' && Array.isArray(l.mergedPageIds) && l.mergedPageIds.length > 0
+            ? l.mergedPageIds
+            : undefined;
+        const payload =
+          linkType === 'ad_account'
+            ? await buildAccountSnapshotPayload(l.targetId)
+            : await buildCampaignReportPayload(l.targetId, mergedIds, l.clientName || undefined);
+        if (!payload) return;
+
         return setDoc(doc(db, 'shared_snapshots', l.token), {
           token: l.token,
           linkType,
-          targetId,
+          targetId: l.targetId,
           isActive: Boolean(l.isActive),
           expiresAt: l.expiresAt || null,
           payload,
@@ -1395,6 +1640,7 @@ export async function syncSnapshotsForTarget(linkType: ShareLinkType, targetId: 
 export async function generateShareLink(input: {
   linkType: ShareLinkType;
   targetId: string;
+  mergedPageIds?: string[];
   targetName: string;
   clientName?: string;
   expiresAt?: Date | null;
@@ -1405,11 +1651,20 @@ export async function generateShareLink(input: {
   const id = makeId('lnk');
   const token = generateSecureToken();
   const expiresTimestamp = input.expiresAt ? Timestamp.fromDate(input.expiresAt) : null;
+  const mergedPageIds =
+    input.linkType === 'campaign_report' && Array.isArray(input.mergedPageIds) && input.mergedPageIds.length > 0
+      ? input.mergedPageIds.slice(0, 20)
+      : input.linkType === 'campaign_report'
+        ? [input.targetId]
+        : [];
+
+  const primaryTargetId =
+    input.linkType === 'campaign_report' && mergedPageIds.length > 0 ? mergedPageIds[0] : input.targetId;
 
   const payload =
     input.linkType === 'ad_account'
-      ? await buildAccountSnapshotPayload(input.targetId)
-      : await buildCampaignReportPayload(input.targetId);
+      ? await buildAccountSnapshotPayload(primaryTargetId)
+      : await buildCampaignReportPayload(primaryTargetId, mergedPageIds, input.clientName);
 
   if (!payload) {
     throw new Error('Target resource could not be found.');
@@ -1420,7 +1675,8 @@ export async function generateShareLink(input: {
       id,
       token,
       linkType: input.linkType,
-      targetId: input.targetId,
+      targetId: primaryTargetId,
+      mergedPageIds,
       targetName: input.targetName.slice(0, 160),
       clientName: (input.clientName || '').slice(0, 140) || null,
       isActive: true,
@@ -1433,7 +1689,7 @@ export async function generateShareLink(input: {
     await setDoc(doc(db, 'shared_snapshots', token), {
       token,
       linkType: input.linkType,
-      targetId: input.targetId,
+      targetId: primaryTargetId,
       isActive: true,
       expiresAt: expiresTimestamp,
       payload,
@@ -1443,16 +1699,17 @@ export async function generateShareLink(input: {
     await recordActivityLog({
       action: 'Client Share Link Generated',
       targetType: input.linkType,
-      targetId: input.targetId,
+      targetId: primaryTargetId,
       targetName: input.targetName,
-      details: `Generated private ${input.linkType === 'ad_account' ? 'Ad Account' : 'Campaign Report'} link`,
+      details: `Generated private ${input.linkType === 'ad_account' ? 'Ad Account' : mergedPageIds.length > 1 ? `Merged (${mergedPageIds.length} Pages) Campaign Report` : 'Campaign Report'} link`,
     });
 
     return {
       id,
       token,
       linkType: input.linkType,
-      targetId: input.targetId,
+      targetId: primaryTargetId,
+      mergedPageIds,
       targetName: input.targetName,
       clientName: input.clientName,
       isActive: true,
@@ -1513,7 +1770,7 @@ export async function regenerateShareLink(link: SharedLink): Promise<string> {
   const payload =
     link.linkType === 'ad_account'
       ? await buildAccountSnapshotPayload(link.targetId)
-      : await buildCampaignReportPayload(link.targetId);
+      : await buildCampaignReportPayload(link.targetId, link.mergedPageIds, link.clientName);
 
   if (!payload) throw new Error('Target resource not found.');
 
@@ -1582,12 +1839,19 @@ export async function fetchPublicShareSnapshot(token: string): Promise<SharedSna
 
 // --- Server-Side Meta Marketing API Proxy Calls ---
 
+const API_BASE_URL = ((import.meta as any).env?.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+
+function buildApiUrl(endpointPath: string): string {
+  if (!API_BASE_URL || /^https?:\/\//i.test(endpointPath)) return endpointPath;
+  return `${API_BASE_URL}${endpointPath.startsWith('/') ? endpointPath : `/${endpointPath}`}`;
+}
+
 async function apiFetch<T>(url: string, init: RequestInit = {}): Promise<T> {
   const user = auth.currentUser;
   const token = user ? await user.getIdToken() : null;
   if (!token) throw new Error('Authentication required');
 
-  const res = await fetch(url, {
+  const res = await fetch(buildApiUrl(url), {
     ...init,
     headers: {
       'Content-Type': 'application/json',
@@ -1617,8 +1881,11 @@ export function importMetaAccountApi(adAccountId: string) {
       metaActualSpendCap: number;
       spendingLimit: number;
       amountSpent: number;
+      outstandingBalance: number;
+      activeCampaignCount: number;
       spentToday: number;
       spentThisMonth: number;
+      monthlySpend: Record<string, number>;
       timezoneName: string;
     };
   }>('/api/meta/import-account', {
@@ -1638,8 +1905,11 @@ export function discoverMetaAccountsApi() {
       metaActualSpendCap: number;
       spendingLimit: number;
       amountSpent: number;
+      outstandingBalance: number;
+      activeCampaignCount: number;
       spentToday: number;
       spentThisMonth: number;
+      monthlySpend: Record<string, number>;
       timezoneName: string;
     }>;
   }>('/api/meta/discover-accounts', {
@@ -1700,8 +1970,11 @@ export async function syncAllMetaAccountsFromToken(existingAccounts: AdAccount[]
         accountName: remote.accountName,
         status: remote.status,
         amountSpent: remote.amountSpent,
+        outstandingBalance: remote.outstandingBalance,
+        activeCampaignCount: remote.activeCampaignCount,
         spentToday: remote.spentToday,
         spentThisMonth: remote.spentThisMonth,
+        monthlySpend: remote.monthlySpend,
         metaActualSpendCap: remote.metaActualSpendCap,
         ...(remote.metaActualSpendCap > 0 ? { spendingLimit: remote.metaActualSpendCap } : {}),
         sourceType: 'meta_api',
@@ -1715,8 +1988,11 @@ export async function syncAllMetaAccountsFromToken(existingAccounts: AdAccount[]
         metaAccountId: remote.metaAccountId,
         spendingLimit: remote.spendingLimit,
         amountSpent: remote.amountSpent,
+        outstandingBalance: remote.outstandingBalance,
+        activeCampaignCount: remote.activeCampaignCount,
         spentToday: remote.spentToday,
         spentThisMonth: remote.spentThisMonth,
+        monthlySpend: remote.monthlySpend,
         status: remote.status,
         currency: remote.currency,
         metaActualSpendCap: remote.metaActualSpendCap,
@@ -1743,6 +2019,7 @@ export function updateMetaSpendCapApi(adAccountId: string, spendCapUsd: number, 
     ok: boolean;
     metaSynced: boolean;
     mode: SyncMode;
+    confirmedSpendCap?: number;
     metaError?: string;
   }>('/api/meta/update-spend-cap', {
     method: 'POST',
@@ -1769,6 +2046,8 @@ export function syncMetaCampaignsApi(params: {
       campaignName: string;
       status: CampaignStatus;
       objective: string;
+      destinationType?: string;
+      optimizationGoal?: string;
       budget: number;
       budgetType: 'daily' | 'lifetime';
       amountSpent: number;
@@ -1820,6 +2099,8 @@ export function fetchShareAccountDataApi(adAccountId: string) {
       metaActualSpendCap: number;
       spendingLimit: number;
       amountSpent: number;
+      outstandingBalance?: number;
+      activeCampaignCount?: number;
       spentToday: number;
       spentThisMonth: number;
       timezoneName: string;
@@ -1839,10 +2120,11 @@ export async function syncPublicShareSnapshotApi(token: string, force = false): 
   message?: string;
   account?: Partial<AdAccountSharePayload>;
   campaigns?: SharedCampaignItem[];
+  pageGroups?: SharedPageGroup[];
 } | null> {
   if (!token || token.length < 24) return null;
   try {
-    const res = await fetch('/api/share/sync', {
+    const res = await fetch(buildApiUrl('/api/share/sync'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ token, force }),
@@ -1894,6 +2176,11 @@ export async function pruneNonKhuzamaCampaignData(
   return { removedCampaigns, removedPages };
 }
 
+const campaignSyncInFlight = new Map<
+  string,
+  Promise<{ campaignsCount: number; pagesCount: number; adAccountId: string }>
+>();
+
 export async function syncAccountCampaignsToFirestore(params: {
   adAccountId: string;
   existingPages: FacebookPage[];
@@ -1902,129 +2189,231 @@ export async function syncAccountCampaignsToFirestore(params: {
   pricing?: WorkspacePricing | null;
   datePreset?: string;
 }): Promise<{ campaignsCount: number; pagesCount: number; adAccountId: string }> {
-  const res = await syncMetaCampaignsApi({
-    adAccountId: params.adAccountId,
-    datePreset: params.datePreset || 'last_30d',
-  });
+  const lockKey = normalizeMetaAccountId(params.adAccountId) || params.adAccountId;
+  const activePromise = campaignSyncInFlight.get(lockKey);
+  if (activePromise) return activePromise;
 
-  // Campaign dollar pricing is strictly independent from Ad Account dollar pricing.
-  const resolvedDefaultRates = resolveCampaignRates(
-    { dollarBuyingRate: null, dollarSellingRate: null, adAccountId: res.adAccountId },
-    params.pricing || null
-  );
+  const task = (async () => {
+    const res = await syncMetaCampaignsApi({
+      adAccountId: params.adAccountId,
+      datePreset: params.datePreset || 'last_30d',
+    });
 
-  const pageByMetaPageId = new Map<string, FacebookPage>();
-  const pageIdByMetaPageId = new Map<string, string>();
-  for (const existing of params.existingPages) {
-    if (existing.metaPageId) {
-      pageByMetaPageId.set(existing.metaPageId, existing);
-      pageIdByMetaPageId.set(existing.metaPageId, existing.id);
+    // Campaign dollar pricing is strictly independent from Ad Account dollar pricing.
+    const resolvedDefaultRates = resolveCampaignRates(
+      { dollarBuyingRate: null, dollarSellingRate: null, adAccountId: res.adAccountId },
+      params.pricing || null
+    );
+
+    let currentPages = params.existingPages;
+    let currentCampaigns = params.existingCampaigns;
+    try {
+      const [pagesSnap, cmpsSnap] = await Promise.all([
+        getDocs(collection(db, 'facebook_pages')),
+        getDocs(collection(db, 'campaigns')),
+      ]);
+      currentPages = pagesSnap.docs.map((d) => {
+        const v = d.data();
+        return {
+          id: v.id || d.id,
+          metaPageId: v.metaPageId || '',
+          pageName: v.pageName || '',
+          profileImageUrl: v.profileImageUrl || '',
+          clientId: v.clientId || '',
+          clientName: v.clientName || '',
+          designatedAccountId: v.designatedAccountId || '',
+          notes: v.notes || '',
+          lastSyncedAt: toOptionalDate(v.lastSyncedAt),
+          createdAt: toDate(v.createdAt),
+          updatedAt: toDate(v.updatedAt),
+        };
+      });
+      currentCampaigns = cmpsSnap.docs.map((d) => {
+        const v = d.data();
+        return {
+          id: v.id || d.id,
+          pageId: v.pageId,
+          pageName: v.pageName,
+          adAccountId: v.adAccountId || '',
+          metaCampaignId: v.metaCampaignId || '',
+          campaignName: v.campaignName,
+          status: (v.status as CampaignStatus) || 'Active',
+          objective: v.objective || 'Engagement',
+          budget: Number(v.budget || 0),
+          budgetType: v.budgetType === 'lifetime' ? 'lifetime' : 'daily',
+          amountSpent: Number(v.amountSpent || 0),
+          impressions: Number(v.impressions || 0),
+          reach: Number(v.reach || 0),
+          clicks: Number(v.clicks || 0),
+          linkClicks: Number(v.linkClicks || 0),
+          messagingConversations: Number(v.messagingConversations || 0),
+          leads: Number(v.leads || 0),
+          purchases: Number(v.purchases || 0),
+          purchaseValue: Number(v.purchaseValue || 0),
+          results: Number(v.results || 0),
+          costPerResult: Number(v.costPerResult || 0),
+          cpm: Number(v.cpm || 0),
+          cpc: Number(v.cpc || 0),
+          ctr: Number(v.ctr || 0),
+          roas: Number(v.roas || 0),
+          startDate: v.startDate || '',
+          endDate: v.endDate || '',
+          dailySeries: Array.isArray(v.dailySeries) ? v.dailySeries : [],
+          dollarBuyingRate:
+            v.dollarBuyingRate !== undefined && v.dollarBuyingRate !== null ? Number(v.dollarBuyingRate) : null,
+          dollarSellingRate:
+            v.dollarSellingRate !== undefined && v.dollarSellingRate !== null ? Number(v.dollarSellingRate) : null,
+          sourceType: v.sourceType === 'meta_api' ? 'meta_api' : 'manual',
+          lastSyncedAt: toOptionalDate(v.lastSyncedAt),
+          createdAt: toDate(v.createdAt),
+          updatedAt: toDate(v.updatedAt),
+        };
+      });
+    } catch {
+      // Fallback to caller-provided state
     }
+
+    const pageByMetaPageId = new Map<string, FacebookPage>();
+    const pageByNormName = new Map<string, FacebookPage>();
+    const pageIdByMetaPageId = new Map<string, string>();
+    for (const existing of currentPages) {
+      if (existing.metaPageId) {
+        pageByMetaPageId.set(existing.metaPageId, existing);
+        pageIdByMetaPageId.set(existing.metaPageId, existing.id);
+      }
+      const normName = existing.pageName.trim().toLowerCase();
+      if (normName && !pageByNormName.has(normName)) {
+        pageByNormName.set(normName, existing);
+      }
+    }
+
+    for (const mp of res.pages) {
+      const existingPg =
+        pageByMetaPageId.get(mp.metaPageId) ||
+        pageByNormName.get(mp.pageName.trim().toLowerCase());
+      if (!existingPg) {
+        const createdId = await createFacebookPage({
+          metaPageId: mp.metaPageId,
+          pageName: mp.pageName,
+          profileImageUrl: mp.profileImageUrl,
+          clientName: mp.pageName,
+          designatedAccountId: res.adAccountId,
+        });
+        pageIdByMetaPageId.set(mp.metaPageId, createdId);
+      } else {
+        pageIdByMetaPageId.set(mp.metaPageId, existingPg.id);
+        const needsDesignation = existingPg.designatedAccountId !== res.adAccountId;
+        const needsImageUpdate = Boolean(mp.profileImageUrl) && mp.profileImageUrl !== existingPg.profileImageUrl;
+        const needsNameUpdate = Boolean(mp.pageName) && !mp.pageName.startsWith('Facebook Page ') && mp.pageName !== existingPg.pageName;
+        if (needsDesignation || needsImageUpdate || needsNameUpdate) {
+          await updateFacebookPage(existingPg.id, {
+            designatedAccountId: res.adAccountId,
+            ...(needsImageUpdate ? { profileImageUrl: mp.profileImageUrl } : {}),
+            ...(needsNameUpdate ? { pageName: mp.pageName } : {}),
+            syncTimestamp: true,
+          });
+        }
+      }
+    }
+
+    for (const mc of res.campaigns) {
+      let localPageId =
+        pageIdByMetaPageId.get(mc.metaPageId) ||
+        pageByNormName.get(mc.pageName.trim().toLowerCase())?.id;
+      if (!localPageId) {
+        localPageId = await createFacebookPage({
+          metaPageId: mc.metaPageId,
+          pageName: mc.pageName,
+          profileImageUrl: mc.pageProfileImageUrl,
+          clientName: mc.pageName,
+          designatedAccountId: res.adAccountId,
+        });
+        pageIdByMetaPageId.set(mc.metaPageId, localPageId);
+      }
+
+      const existingCmp = currentCampaigns.find((c) => c.metaCampaignId === mc.metaCampaignId);
+      if (existingCmp) {
+        await updateCampaignMetrics(existingCmp, {
+          campaignName: mc.campaignName,
+          status: mc.status,
+          objective: mc.objective,
+          destinationType: mc.destinationType || '',
+          optimizationGoal: mc.optimizationGoal || '',
+          budget: mc.budget,
+          budgetType: mc.budgetType,
+          amountSpent: mc.amountSpent,
+          impressions: mc.impressions,
+          reach: mc.reach,
+          clicks: mc.clicks,
+          linkClicks: mc.linkClicks,
+          messagingConversations: mc.messagingConversations,
+          leads: mc.leads,
+          purchases: mc.purchases,
+          purchaseValue: mc.purchaseValue,
+          results: mc.results,
+          costPerResult: mc.costPerResult,
+          cpm: mc.cpm,
+          cpc: mc.cpc,
+          ctr: mc.ctr,
+          roas: mc.roas,
+          startDate: mc.startDate,
+          endDate: mc.endDate,
+          dailySeries: mc.dailySeries,
+          dollarBuyingRate:
+            existingCmp.dollarBuyingRate !== undefined && existingCmp.dollarBuyingRate !== null
+              ? existingCmp.dollarBuyingRate
+              : resolvedDefaultRates.buyingRate,
+          dollarSellingRate:
+            existingCmp.dollarSellingRate !== undefined && existingCmp.dollarSellingRate !== null
+              ? existingCmp.dollarSellingRate
+              : resolvedDefaultRates.sellingRate,
+          sourceType: 'meta_api',
+        });
+      } else {
+        await createCampaign({
+          pageId: localPageId,
+          pageName: mc.pageName,
+          adAccountId: mc.adAccountId,
+          metaCampaignId: mc.metaCampaignId,
+          campaignName: mc.campaignName,
+          status: mc.status,
+          objective: mc.objective,
+          destinationType: mc.destinationType || '',
+          optimizationGoal: mc.optimizationGoal || '',
+          budget: mc.budget,
+          budgetType: mc.budgetType,
+          amountSpent: mc.amountSpent,
+          impressions: mc.impressions,
+          reach: mc.reach,
+          clicks: mc.clicks,
+          linkClicks: mc.linkClicks,
+          messagingConversations: mc.messagingConversations,
+          leads: mc.leads,
+          purchases: mc.purchases,
+          purchaseValue: mc.purchaseValue,
+          startDate: mc.startDate,
+          endDate: mc.endDate,
+          dailySeries: mc.dailySeries,
+          dollarBuyingRate: resolvedDefaultRates.buyingRate,
+          dollarSellingRate: resolvedDefaultRates.sellingRate,
+          sourceType: 'meta_api',
+        });
+      }
+    }
+
+    return {
+      campaignsCount: res.campaigns.length,
+      pagesCount: res.pages.length,
+      adAccountId: res.adAccountId,
+    };
+  })();
+
+  campaignSyncInFlight.set(lockKey, task);
+  try {
+    return await task;
+  } finally {
+    campaignSyncInFlight.delete(lockKey);
   }
-
-  for (const mp of res.pages) {
-    const existingPg = pageByMetaPageId.get(mp.metaPageId);
-    if (!existingPg) {
-      const createdId = await createFacebookPage({
-        metaPageId: mp.metaPageId,
-        pageName: mp.pageName,
-        profileImageUrl: mp.profileImageUrl,
-        clientName: mp.pageName,
-        designatedAccountId: res.adAccountId,
-      });
-      pageIdByMetaPageId.set(mp.metaPageId, createdId);
-    } else if (existingPg.designatedAccountId !== res.adAccountId) {
-      await updateFacebookPage(existingPg.id, {
-        designatedAccountId: res.adAccountId,
-        ...(mp.profileImageUrl && !existingPg.profileImageUrl ? { profileImageUrl: mp.profileImageUrl } : {}),
-      });
-    }
-  }
-
-  for (const mc of res.campaigns) {
-    let localPageId = pageIdByMetaPageId.get(mc.metaPageId);
-    if (!localPageId) {
-      localPageId = await createFacebookPage({
-        metaPageId: mc.metaPageId,
-        pageName: mc.pageName,
-        profileImageUrl: mc.pageProfileImageUrl,
-        clientName: mc.pageName,
-        designatedAccountId: res.adAccountId,
-      });
-      pageIdByMetaPageId.set(mc.metaPageId, localPageId);
-    }
-
-    const existingCmp = params.existingCampaigns.find((c) => c.metaCampaignId === mc.metaCampaignId);
-    if (existingCmp) {
-      await updateCampaignMetrics(existingCmp, {
-        campaignName: mc.campaignName,
-        status: mc.status,
-        objective: mc.objective,
-        budget: mc.budget,
-        budgetType: mc.budgetType,
-        amountSpent: mc.amountSpent,
-        impressions: mc.impressions,
-        reach: mc.reach,
-        clicks: mc.clicks,
-        linkClicks: mc.linkClicks,
-        messagingConversations: mc.messagingConversations,
-        leads: mc.leads,
-        purchases: mc.purchases,
-        purchaseValue: mc.purchaseValue,
-        results: mc.results,
-        costPerResult: mc.costPerResult,
-        cpm: mc.cpm,
-        cpc: mc.cpc,
-        ctr: mc.ctr,
-        roas: mc.roas,
-        startDate: mc.startDate,
-        endDate: mc.endDate,
-        dailySeries: mc.dailySeries,
-        dollarBuyingRate:
-          existingCmp.dollarBuyingRate !== undefined && existingCmp.dollarBuyingRate !== null
-            ? existingCmp.dollarBuyingRate
-            : resolvedDefaultRates.buyingRate,
-        dollarSellingRate:
-          existingCmp.dollarSellingRate !== undefined && existingCmp.dollarSellingRate !== null
-            ? existingCmp.dollarSellingRate
-            : resolvedDefaultRates.sellingRate,
-        sourceType: 'meta_api',
-      });
-    } else {
-      await createCampaign({
-        pageId: localPageId,
-        pageName: mc.pageName,
-        adAccountId: mc.adAccountId,
-        metaCampaignId: mc.metaCampaignId,
-        campaignName: mc.campaignName,
-        status: mc.status,
-        objective: mc.objective,
-        budget: mc.budget,
-        budgetType: mc.budgetType,
-        amountSpent: mc.amountSpent,
-        impressions: mc.impressions,
-        reach: mc.reach,
-        clicks: mc.clicks,
-        linkClicks: mc.linkClicks,
-        messagingConversations: mc.messagingConversations,
-        leads: mc.leads,
-        purchases: mc.purchases,
-        purchaseValue: mc.purchaseValue,
-        startDate: mc.startDate,
-        endDate: mc.endDate,
-        dailySeries: mc.dailySeries,
-        dollarBuyingRate: resolvedDefaultRates.buyingRate,
-        dollarSellingRate: resolvedDefaultRates.sellingRate,
-        sourceType: 'meta_api',
-      });
-    }
-  }
-
-  return {
-    campaignsCount: res.campaigns.length,
-    pagesCount: res.pages.length,
-    adAccountId: res.adAccountId,
-  };
 }
 
 // --- Team Users & RBAC Permissions CRUD ---

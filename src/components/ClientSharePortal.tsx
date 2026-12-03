@@ -18,17 +18,30 @@ import {
   X,
 } from 'lucide-react';
 import { fetchPublicShareSnapshot, syncPublicShareSnapshotApi } from '../services/firestoreService';
+import { PageAvatar } from './PageAvatar';
 import { SpendingBarChart, TrendAreaChart } from './Charts';
 import { OfflineIndicator, PWAInstallButton } from './PWAComponents';
 import { ThemeToggleButton } from '../lib/themeContext';
-import { sortCampaignsByPriority } from '../lib/accountFilters';
-import { formatCompact, formatCurrency, formatDateShort, formatDateTime, formatNumber } from '../lib/format';
+import {
+  resolveCampaignResultMetric,
+  sortCampaignsByPriority,
+  summarizeCampaignCostMetric,
+} from '../lib/accountFilters';
+import {
+  formatCompact,
+  formatCurrency,
+  formatDateShort,
+  formatDateTime,
+  formatNumber,
+  formatScheduleDateTime,
+} from '../lib/format';
 import type {
   AdAccountSharePayload,
   CampaignReportSharePayload,
   CampaignStatus,
   DailyPoint,
   SharedCampaignItem,
+  SharedPageGroup,
   SharedSnapshot,
 } from '../types';
 
@@ -110,6 +123,7 @@ function computePeriodStats(campaigns: SharedCampaignItem[], period: PeriodFilte
 
   const activeCampaigns = campaigns.filter((c) => c.status === 'Active').length;
   const costPerResult = results > 0 ? spent / results : 0;
+  const costSummary = summarizeCampaignCostMetric(campaigns);
   const trend = Array.from(aggregatedDailyMap.entries())
     .sort((a, b) => a[0].localeCompare(b[0]))
     .map(([date, vals]) => ({
@@ -125,6 +139,7 @@ function computePeriodStats(campaigns: SharedCampaignItem[], period: PeriodFilte
     clicks,
     results,
     costPerResult,
+    costSummary,
     activeCampaigns,
     trend,
   };
@@ -136,6 +151,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
   const [syncingLive, setSyncingLive] = useState(false);
   const [liveAccountPatch, setLiveAccountPatch] = useState<Partial<AdAccountSharePayload> | null>(null);
   const [liveCampaigns, setLiveCampaigns] = useState<SharedCampaignItem[] | null>(null);
+  const [livePageGroups, setLivePageGroups] = useState<SharedPageGroup[] | null>(null);
   const [lastLiveSyncAt, setLastLiveSyncAt] = useState<string | null>(null);
   const [nextSyncAt, setNextSyncAt] = useState<number>(() => Date.now() + AUTO_SYNC_INTERVAL_MS);
   const [countdownText, setCountdownText] = useState<string>('15:00');
@@ -163,6 +179,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
         if (!mountedRef.current) return;
         if (res?.ok) {
           if (res.account) setLiveAccountPatch(res.account);
+          if (Array.isArray(res.pageGroups)) setLivePageGroups(res.pageGroups);
           if (Array.isArray(res.campaigns)) setLiveCampaigns(res.campaigns);
           if (res.syncedAt) setLastLiveSyncAt(res.syncedAt);
         }
@@ -182,6 +199,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
     setLoading(true);
     setLiveAccountPatch(null);
     setLiveCampaigns(null);
+    setLivePageGroups(null);
     setLastLiveSyncAt(null);
 
     fetchPublicShareSnapshot(token)
@@ -236,12 +254,17 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
   const effectiveCampaignPayload = useMemo<CampaignReportSharePayload | null>(() => {
     if (snapshot?.linkType !== 'campaign_report') return null;
     const base = snapshot.payload as CampaignReportSharePayload;
+    const pageGroups = livePageGroups ?? base.pageGroups;
+    const campaigns = pageGroups
+      ? pageGroups.flatMap((g) => g.campaigns)
+      : (liveCampaigns ?? base.campaigns ?? []);
     return {
       ...base,
-      campaigns: liveCampaigns ?? base.campaigns ?? [],
+      pageGroups,
+      campaigns,
       lastSyncedAt: lastLiveSyncAt || base.lastSyncedAt,
     };
-  }, [snapshot, liveCampaigns, lastLiveSyncAt]);
+  }, [snapshot, liveCampaigns, livePageGroups, lastLiveSyncAt]);
 
   const activeCampaignList = useMemo<SharedCampaignItem[]>(() => {
     if (effectiveAccount) return effectiveAccount.campaigns || [];
@@ -249,25 +272,23 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
     return [];
   }, [effectiveAccount, effectiveCampaignPayload]);
 
-  const filteredCampaignList = useMemo(() => {
-    const q = campaignQuery.trim().toLowerCase();
-    const filtered = activeCampaignList.filter((c) => {
-      if (statusFilter !== 'All' && c.status !== statusFilter) return false;
-      if (q) {
-        const hit =
-          c.campaignName.toLowerCase().includes(q) ||
-          (c.pageName || '').toLowerCase().includes(q) ||
-          c.objective.toLowerCase().includes(q);
-        if (!hit) return false;
-      }
-      return true;
-    });
-    return sortCampaignsByPriority(filtered);
-  }, [activeCampaignList, statusFilter, campaignQuery]);
-
-  const campaignStats = useMemo(
-    () => computePeriodStats(filteredCampaignList, period),
-    [filteredCampaignList, period]
+  const filterAndSortCampaigns = useCallback(
+    (source: SharedCampaignItem[]) => {
+      const q = campaignQuery.trim().toLowerCase();
+      const filtered = source.filter((c) => {
+        if (statusFilter !== 'All' && c.status !== statusFilter) return false;
+        if (q) {
+          const hit =
+            c.campaignName.toLowerCase().includes(q) ||
+            (c.pageName || '').toLowerCase().includes(q) ||
+            c.objective.toLowerCase().includes(q);
+          if (!hit) return false;
+        }
+        return true;
+      });
+      return sortCampaignsByPriority(filtered);
+    },
+    [statusFilter, campaignQuery]
   );
 
   const inspectedCampaign = useMemo(
@@ -334,15 +355,13 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
     </div>
   );
 
-  // Reusable Meta Ads Manager Mobile App Campaign Feed (used in Ad Account portal & Campaign Report portal)
-  const renderMetaAdsManagerCampaigns = (currencyCode = 'USD', emptyMessage = 'No campaigns found for this account yet.') => {
+  const renderCampaignFilterToolbar = () => {
     const activeCount = activeCampaignList.filter((c) => c.status === 'Active').length;
     const pausedCount = activeCampaignList.filter((c) => c.status === 'Paused').length;
     const completedCount = activeCampaignList.filter((c) => c.status === 'Completed').length;
 
     return (
-      <div className="space-y-4">
-        {/* Search + Period Selector Bar */}
+      <div className="space-y-3">
         <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
           <div className="relative flex-1">
             <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-400 dark:text-slate-500" />
@@ -369,11 +388,10 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
           </select>
         </div>
 
-        {/* Status Segmented Strip */}
         <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
           {[
-            { id: 'All' as const, label: `All (${activeCampaignList.length})` },
             { id: 'Active' as const, label: `Active (${activeCount})` },
+            { id: 'All' as const, label: `All (${activeCampaignList.length})` },
             { id: 'Paused' as const, label: `Paused (${pausedCount})` },
             { id: 'Completed' as const, label: `Completed (${completedCount})` },
           ].map((st) => (
@@ -391,17 +409,56 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
             </button>
           ))}
         </div>
+      </div>
+    );
+  };
 
-        {/* Meta Ads Manager 2x3 KPI Cards */}
+  const renderCampaignSectionBody = (
+    sourceCampaigns: SharedCampaignItem[],
+    currencyCode = 'USD',
+    emptyMessage = 'No campaigns found for this account yet.'
+  ) => {
+    const filteredList = filterAndSortCampaigns(sourceCampaigns);
+    const stats = computePeriodStats(filteredList, period);
+    const cs = stats.costSummary;
+
+    const kpiCards = [
+      { label: 'Amount Spent', value: formatCurrency(stats.spent, currencyCode), icon: TrendingUp },
+      { label: 'Reach', value: formatCompact(stats.reach), icon: Users },
+      { label: 'Impressions', value: formatCompact(stats.impressions), icon: Eye },
+    ];
+
+    if (cs.mode === 'mixed' && cs.hasMsgCampaigns && cs.hasOrderCampaigns) {
+      kpiCards.push(
+        { label: 'Messages', value: formatNumber(cs.msgCount), icon: CheckCircle2 },
+        { label: 'Cost / Message', value: formatCurrency(cs.costPerMessage, currencyCode), icon: MousePointerClick },
+        { label: 'Orders', value: formatNumber(cs.orderCount), icon: CheckCircle2 },
+        { label: 'Cost / Order', value: formatCurrency(cs.costPerOrder, currencyCode), icon: MousePointerClick },
+        { label: 'Active Campaigns', value: formatNumber(stats.activeCampaigns), icon: Activity }
+      );
+    } else {
+      kpiCards.push(
+        {
+          label: cs.primaryResultLabel,
+          value: formatNumber(period === 'all' ? cs.primaryResultCount : stats.results || cs.primaryResultCount),
+          icon: CheckCircle2,
+        },
+        {
+          label: cs.primaryCostLabel,
+          value: formatCurrency(
+            period === 'all' ? cs.primaryCostValue || stats.costPerResult : stats.costPerResult || cs.primaryCostValue,
+            currencyCode
+          ),
+          icon: MousePointerClick,
+        },
+        { label: 'Active Campaigns', value: formatNumber(stats.activeCampaigns), icon: Activity }
+      );
+    }
+
+    return (
+      <div className="space-y-4">
         <section className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-          {[
-            { label: 'Amount Spent', value: formatCurrency(campaignStats.spent, currencyCode), icon: TrendingUp },
-            { label: 'Reach', value: formatCompact(campaignStats.reach), icon: Users },
-            { label: 'Impressions', value: formatCompact(campaignStats.impressions), icon: Eye },
-            { label: 'Results', value: formatNumber(campaignStats.results), icon: CheckCircle2 },
-            { label: 'Cost Per Result', value: formatCurrency(campaignStats.costPerResult, currencyCode), icon: MousePointerClick },
-            { label: 'Active Campaigns', value: formatNumber(campaignStats.activeCampaigns), icon: Activity },
-          ].map((card) => (
+          {kpiCards.map((card) => (
             <div
               key={card.label}
               className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5 sm:p-4 shadow-xs"
@@ -417,7 +474,6 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
           ))}
         </section>
 
-        {/* Performance Trend Chart */}
         <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 shadow-xs">
           <div className="flex items-center justify-between mb-3">
             <div>
@@ -427,29 +483,29 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
             <BarChart3 className="h-4 w-4 text-blue-600 dark:text-blue-400" />
           </div>
           <TrendAreaChart
-            data={campaignStats.trend}
+            data={stats.trend}
             primaryLabel="Daily Spend"
             secondaryLabel="Results"
             height={200}
           />
         </section>
 
-        {/* Meta Ads Manager Mobile Campaign Cards */}
         <section className="space-y-2.5">
           <div className="flex items-center justify-between px-1">
             <h2 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white">
-              Campaigns ({filteredCampaignList.length})
+              Campaigns ({filteredList.length})
             </h2>
             <span className="text-[11px] text-slate-500 dark:text-slate-400">Tap card for full breakdown</span>
           </div>
 
-          {filteredCampaignList.length === 0 ? (
+          {filteredList.length === 0 ? (
             <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-8 text-center text-sm text-slate-500 dark:text-slate-400">
               {emptyMessage}
             </div>
           ) : (
             <div className="space-y-2.5">
-              {filteredCampaignList.map((cmp) => {
+              {filteredList.map((cmp) => {
+                const metric = resolveCampaignResultMetric(cmp);
                 const statusDotCls =
                   cmp.status === 'Active'
                     ? 'bg-emerald-500'
@@ -492,8 +548,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
                       <ChevronRight className="h-4 w-4 text-slate-400 dark:text-slate-500 shrink-0 mt-1" />
                     </div>
 
-                    {/* Mobile 4-Metric Row (Ads Manager style) */}
-                    <div className="mt-3.5 grid grid-cols-4 gap-2 border-t border-slate-100 dark:border-slate-800 pt-3">
+                    <div className="mt-3.5 grid grid-cols-2 sm:grid-cols-4 gap-2.5 sm:gap-3 border-t border-slate-100 dark:border-slate-800 pt-3">
                       <div>
                         <div className="text-[10px] uppercase tracking-wide text-slate-400 dark:text-slate-500">
                           Spent
@@ -504,18 +559,18 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
                       </div>
                       <div>
                         <div className="text-[10px] uppercase tracking-wide text-slate-400 dark:text-slate-500">
-                          Results
+                          {metric.resultShortLabel}
                         </div>
                         <div className="mt-0.5 text-xs sm:text-sm font-bold text-blue-700 dark:text-blue-400 tabular-nums">
-                          {formatNumber(cmp.results)}
+                          {formatNumber(metric.resultCount)}
                         </div>
                       </div>
                       <div>
                         <div className="text-[10px] uppercase tracking-wide text-slate-400 dark:text-slate-500">
-                          Cost/Res
+                          {metric.costShortLabel}
                         </div>
                         <div className="mt-0.5 text-xs sm:text-sm font-bold text-slate-900 dark:text-white tabular-nums">
-                          {formatCurrency(cmp.costPerResult, currencyCode)}
+                          {formatCurrency(metric.costValue, currencyCode)}
                         </div>
                       </div>
                       <div>
@@ -528,7 +583,16 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
                       </div>
                     </div>
 
-                    <div className="mt-2.5 flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
+                    <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                      <span className="tabular-nums">
+                        Start: {formatScheduleDateTime(cmp.startDate, '—')}
+                      </span>
+                      <span className="tabular-nums">
+                        End: {cmp.endDate ? formatScheduleDateTime(cmp.endDate) : 'Ongoing'}
+                      </span>
+                    </div>
+
+                    <div className="mt-1 flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
                       <span className="tabular-nums">
                         Budget: {formatCurrency(cmp.budget, currencyCode)}/{cmp.budgetType === 'daily' ? 'day' : 'total'}
                       </span>
@@ -546,9 +610,20 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
     );
   };
 
+  // Reusable Meta Ads Manager Mobile App Campaign Feed (single account or single page)
+  const renderMetaAdsManagerCampaigns = (currencyCode = 'USD', emptyMessage = 'No campaigns found for this account yet.') => {
+    return (
+      <div className="space-y-4">
+        {renderCampaignFilterToolbar()}
+        {renderCampaignSectionBody(activeCampaignList, currencyCode, emptyMessage)}
+      </div>
+    );
+  };
+
   // --- Campaign Detail Bottom-Sheet Modal (Shared by Ad Account & Campaign Report portals) ---
   const renderInspectedCampaignModal = (currencyCode = 'USD') => {
     if (!inspectedCampaign) return null;
+    const metric = resolveCampaignResultMetric(inspectedCampaign);
     return (
       <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-950/60 backdrop-blur-xs sm:p-4">
         <div className="w-full max-w-lg rounded-t-3xl sm:rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-2xl space-y-4 max-h-[88vh] overflow-y-auto">
@@ -578,15 +653,15 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
               </div>
             </div>
             <div className="rounded-xl bg-slate-50 dark:bg-slate-800/70 p-3">
-              <div className="text-xs text-slate-500 dark:text-slate-400">Results</div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">{metric.resultLabel}</div>
               <div className="font-bold text-blue-700 dark:text-blue-400 tabular-nums">
-                {formatNumber(inspectedCampaign.results)}
+                {formatNumber(metric.resultCount)}
               </div>
             </div>
             <div className="rounded-xl bg-slate-50 dark:bg-slate-800/70 p-3">
-              <div className="text-xs text-slate-500 dark:text-slate-400">Cost Per Result</div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">{metric.costLabel}</div>
               <div className="font-bold text-slate-900 dark:text-white tabular-nums">
-                {formatCurrency(inspectedCampaign.costPerResult, currencyCode)}
+                {formatCurrency(metric.costValue, currencyCode)}
               </div>
             </div>
             <div className="rounded-xl bg-slate-50 dark:bg-slate-800/70 p-3">
@@ -603,11 +678,13 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
               </div>
             </div>
             <div className="rounded-xl bg-slate-50 dark:bg-slate-800/70 p-3">
-              <div className="text-xs text-slate-500 dark:text-slate-400">Budget &amp; Schedule</div>
-              <div className="font-semibold text-slate-800 dark:text-slate-200 text-xs mt-0.5">
-                {formatCurrency(inspectedCampaign.budget, currencyCode)}/{inspectedCampaign.budgetType} ·{' '}
-                {inspectedCampaign.startDate || 'Active'}
-                {inspectedCampaign.endDate ? ` -> ${inspectedCampaign.endDate}` : ''}
+              <div className="text-xs text-slate-500 dark:text-slate-400">Schedule &amp; Budget</div>
+              <div className="font-semibold text-slate-800 dark:text-slate-200 text-xs mt-0.5 space-y-0.5">
+                <div>Start: {formatScheduleDateTime(inspectedCampaign.startDate, '—')}</div>
+                <div>End: {inspectedCampaign.endDate ? formatScheduleDateTime(inspectedCampaign.endDate) : 'Ongoing'}</div>
+                <div className="text-slate-500 dark:text-slate-400 font-normal">
+                  Budget: {formatCurrency(inspectedCampaign.budget, currencyCode)}/{inspectedCampaign.budgetType}
+                </div>
               </div>
             </div>
           </div>
@@ -833,33 +910,36 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
     );
   }
 
-  // --- Client Campaign Report Dashboard (Facebook Page Isolated) ---
+  // --- Client Campaign Report Dashboard (Single or Merged Facebook Pages) ---
   if (!effectiveCampaignPayload) return null;
+
+  const pageGroups = effectiveCampaignPayload.pageGroups;
+  const isMergedReport = Boolean(pageGroups && pageGroups.length > 1);
 
   return (
     <div className="min-h-screen bg-[#F4F7FB] dark:bg-slate-950 pb-12 transition-colors">
       <header className="sticky top-0 z-30 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md">
         <div className="mx-auto flex max-w-4xl items-center justify-between gap-3 px-4 py-3">
           <div className="flex items-center gap-3 min-w-0">
-            {effectiveCampaignPayload.profileImageUrl ? (
-              <img
-                src={effectiveCampaignPayload.profileImageUrl}
-                alt={effectiveCampaignPayload.pageName}
-                referrerPolicy="no-referrer"
-                className="h-10 w-10 rounded-full object-cover border border-slate-200 dark:border-slate-700 shrink-0"
-              />
-            ) : (
-              <div className="flex h-10 w-10 items-center justify-center rounded-full bg-gradient-to-br from-[#1877F2] to-indigo-600 text-sm font-bold text-white shrink-0">
-                {effectiveCampaignPayload.pageName.slice(0, 2).toUpperCase()}
-              </div>
-            )}
+            <PageAvatar
+              pageName={effectiveCampaignPayload.pageName}
+              metaPageId={effectiveCampaignPayload.metaPageId}
+              imageUrl={effectiveCampaignPayload.profileImageUrl}
+              size="md"
+            />
             <div className="min-w-0">
               <h1 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white truncate">
-                {effectiveCampaignPayload.pageName}
+                {effectiveCampaignPayload.clientName && isMergedReport
+                  ? effectiveCampaignPayload.clientName
+                  : effectiveCampaignPayload.pageName}
               </h1>
               <div className="flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
                 <Lock className="h-3 w-3 text-blue-600 dark:text-blue-400 shrink-0" />
-                <span>Campaign Performance Report</span>
+                <span>
+                  {isMergedReport
+                    ? `Combined Campaign Report · ${pageGroups!.length} Pages`
+                    : 'Campaign Performance Report'}
+                </span>
               </div>
             </div>
           </div>
@@ -871,9 +951,54 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
         </div>
       </header>
 
-      <main className="mx-auto max-w-4xl px-4 pt-4 space-y-4">
+      <main className="mx-auto max-w-4xl px-4 pt-4 space-y-5">
         {syncControlStrip}
-        {renderMetaAdsManagerCampaigns('USD', 'No campaigns found for this Facebook Page.')}
+
+        {isMergedReport ? (
+          <div className="space-y-6">
+            {renderCampaignFilterToolbar()}
+
+            {pageGroups!.map((group, idx) => {
+              const activeInGroup = group.campaigns.filter((c) => c.status === 'Active').length;
+              return (
+                <section key={group.pageId} className="space-y-4">
+                  <div className="flex items-center justify-between gap-3 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3 shadow-xs">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <PageAvatar
+                        pageName={group.pageName}
+                        metaPageId={group.metaPageId}
+                        imageUrl={group.profileImageUrl}
+                        size="md"
+                      />
+                      <div className="min-w-0">
+                        <div className="text-[11px] font-semibold uppercase tracking-wide text-blue-700 dark:text-blue-400">
+                          Page {idx + 1} of {pageGroups!.length}
+                        </div>
+                        <h2 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white truncate">
+                          {group.pageName}
+                        </h2>
+                      </div>
+                    </div>
+                    <div className="text-right shrink-0 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                      <div className="font-semibold text-emerald-700 dark:text-emerald-400">
+                        {activeInGroup} Active
+                      </div>
+                      <div>{group.campaigns.length} Campaigns</div>
+                    </div>
+                  </div>
+
+                  {renderCampaignSectionBody(
+                    group.campaigns,
+                    'USD',
+                    `No campaigns found for ${group.pageName} in the selected filter.`
+                  )}
+                </section>
+              );
+            })}
+          </div>
+        ) : (
+          renderMetaAdsManagerCampaigns('USD', 'No campaigns found for this Facebook Page.')
+        )}
       </main>
 
       {renderInspectedCampaignModal('USD')}

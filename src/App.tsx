@@ -25,6 +25,7 @@ import {
   subscribeAdAccounts,
   subscribeCampaigns,
   subscribeClients,
+  subscribeDollarPurchases,
   subscribeFacebookPages,
   subscribeNotifications,
   subscribeSharedLinks,
@@ -38,6 +39,7 @@ import type {
   AppNotification,
   Campaign,
   Client,
+  DollarPurchase,
   FacebookPage,
   SharedLink,
   SpendingHistory,
@@ -63,6 +65,7 @@ const AdminWorkspace: React.FC = () => {
   const [activityLogs, setActivityLogs] = useState<ActivityLog[]>([]);
   const [teamUsers, setTeamUsers] = useState<TeamUser[]>([]);
   const [pricing, setPricing] = useState<WorkspacePricing | null>(null);
+  const [dollarPurchases, setDollarPurchases] = useState<DollarPurchase[]>([]);
 
   const canClients =
     hasAccess &&
@@ -108,6 +111,7 @@ const AdminWorkspace: React.FC = () => {
       setActivityLogs([]);
       setTeamUsers([]);
       setPricing(null);
+      setDollarPurchases([]);
       return;
     }
 
@@ -130,8 +134,13 @@ const AdminWorkspace: React.FC = () => {
     if (canSharedLinks) unsubs.push(subscribeSharedLinks(setSharedLinks));
     else setSharedLinks([]);
 
-    if (canProfit) unsubs.push(subscribeWorkspacePricing(setPricing));
-    else setPricing(null);
+    if (canProfit) {
+      unsubs.push(subscribeWorkspacePricing(setPricing));
+      unsubs.push(subscribeDollarPurchases(setDollarPurchases));
+    } else {
+      setPricing(null);
+      setDollarPurchases([]);
+    }
 
     if (canLogs) {
       unsubs.push(subscribeNotifications(setNotifications));
@@ -409,6 +418,7 @@ const AdminWorkspace: React.FC = () => {
                 pages={visiblePages}
                 history={history}
                 pricing={pricing}
+                dollarPurchases={dollarPurchases}
                 searchQuery={searchQuery}
                 onNavigate={handleNavigate}
               />
@@ -446,7 +456,9 @@ const AdminWorkspace: React.FC = () => {
               <ProfitRatesView
                 accounts={visibleAccounts}
                 campaigns={visibleCampaigns}
-                pricing={pricing}
+                pages={visiblePages}
+                clients={clients}
+                dollarPurchases={dollarPurchases}
                 searchQuery={searchQuery}
               />
             )}

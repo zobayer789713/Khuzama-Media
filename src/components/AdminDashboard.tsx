@@ -19,16 +19,12 @@ import {
 import { SpendingBarChart, TrendAreaChart } from './Charts';
 import { useAuth } from '../lib/authContext';
 import {
-  computeCampaignProfit,
-  DEFAULT_BUYING_RATE,
-  DEFAULT_CAMPAIGN_BUYING_RATE,
-  DEFAULT_CAMPAIGN_SELLING_RATE,
-  DEFAULT_SELLING_RATE,
+  computeMonthlyLedger,
+  formatMonthLabel,
+  getCurrentMonthKey,
   KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID,
   KHUZAMA_CAMPAIGN_ACCOUNT_ID,
   KHUZAMA_CAMPAIGN_ACCOUNT_NAME,
-  resolveAccountRates,
-  resolveCampaignRates,
   sortCampaignsByPriority,
 } from '../lib/accountFilters';
 import { formatBdt, formatCompact, formatCurrency, formatDateShort, formatNumber } from '../lib/format';
@@ -40,6 +36,7 @@ import type {
   AdAccount,
   Campaign,
   Client,
+  DollarPurchase,
   FacebookPage,
   SpendingHistory,
   WorkspacePricing,
@@ -55,6 +52,7 @@ interface AdminDashboardProps {
   pages: FacebookPage[];
   history: SpendingHistory[];
   pricing: WorkspacePricing | null;
+  dollarPurchases: DollarPurchase[];
   searchQuery: string;
   onNavigate: (section: AdminSection, opts?: { accountId?: string; pageId?: string }) => void;
 }
@@ -67,6 +65,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   pages,
   history,
   pricing,
+  dollarPurchases,
   searchQuery,
   onNavigate,
 }) => {
@@ -212,38 +211,29 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const recentlyUpdatedAccounts = filteredAccounts.slice(0, 5);
   const recentlyActiveCampaigns = sortCampaignsByPriority(filteredCampaigns).slice(0, 6);
 
-  // Separate Dollar Rate & Profit Calculations (BDT)
-  const accDefaultBuyRate = pricing?.defaultBuyingRate ?? DEFAULT_BUYING_RATE;
-  const accDefaultSellRate = pricing?.defaultSellingRate ?? DEFAULT_SELLING_RATE;
-  const cmpDefaultBuyRate = pricing?.campaignBuyingRate ?? pricing?.defaultBuyingRate ?? DEFAULT_CAMPAIGN_BUYING_RATE;
-  const cmpDefaultSellRate = pricing?.campaignSellingRate ?? pricing?.defaultSellingRate ?? DEFAULT_CAMPAIGN_SELLING_RATE;
+  // Monthly Profit Calculations from Real Dollar Purchases & Per-Client Selling Rates (BDT)
+  const currentMonthKey = getCurrentMonthKey();
+  const currentMonthLabel = formatMonthLabel(currentMonthKey);
+  const monthlyLedger = computeMonthlyLedger({
+    monthKey: currentMonthKey,
+    dollarPurchases,
+    accounts,
+    campaigns,
+    pages,
+    clients,
+  });
+  const accSpentUsd = monthlyLedger.accountSpendUsd;
+  const accBuyingCostBdt = monthlyLedger.accountCostBdt;
+  const accSalesRevenueBdt = monthlyLedger.accountSalesBdt;
+  const accProfitBdt = monthlyLedger.accountProfitBdt;
 
-  let accSpentUsd = 0;
-  let accBuyingCostBdt = 0;
-  let accSalesRevenueBdt = 0;
-  for (const acc of accounts) {
-    const rates = resolveAccountRates(acc, pricing);
-    const calc = computeCampaignProfit(acc.amountSpent, rates.buyingRate, rates.sellingRate);
-    accSpentUsd += calc.spent;
-    accBuyingCostBdt += calc.buyingCostBdt;
-    accSalesRevenueBdt += calc.salesRevenueBdt;
-  }
-  const accProfitBdt = accSalesRevenueBdt - accBuyingCostBdt;
+  const cmpSpentUsd = monthlyLedger.campaignSpendUsd;
+  const cmpBuyingCostBdt = monthlyLedger.campaignCostBdt;
+  const cmpSalesRevenueBdt = monthlyLedger.campaignSalesBdt;
+  const cmpProfitBdt = monthlyLedger.campaignProfitBdt;
 
-  let cmpSpentUsd = 0;
-  let cmpBuyingCostBdt = 0;
-  let cmpSalesRevenueBdt = 0;
-  for (const cmp of campaigns) {
-    const rates = resolveCampaignRates(cmp, pricing);
-    const calc = computeCampaignProfit(cmp.amountSpent, rates.buyingRate, rates.sellingRate);
-    cmpSpentUsd += calc.spent;
-    cmpBuyingCostBdt += calc.buyingCostBdt;
-    cmpSalesRevenueBdt += calc.salesRevenueBdt;
-  }
-  const cmpProfitBdt = cmpSalesRevenueBdt - cmpBuyingCostBdt;
-
-  const totalProfitBdt = accProfitBdt + cmpProfitBdt;
-  const totalSalesRevenueBdt = accSalesRevenueBdt + cmpSalesRevenueBdt;
+  const totalProfitBdt = monthlyLedger.totalProfitBdt;
+  const totalSalesRevenueBdt = monthlyLedger.totalSalesBdt;
   const profitMarginPct = totalSalesRevenueBdt > 0 ? (totalProfitBdt / totalSalesRevenueBdt) * 100 : 0;
 
   const financialStats = [
@@ -467,15 +457,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         </div>
       </section>
 
-      {/* Separate Dollar Rates & Net Profit Summary (BDT) */}
+      {/* Monthly Dollar Purchases & Net Profit Summary (BDT) */}
       <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6 shadow-xs space-y-5">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-100 dark:border-slate-800 pb-4">
           <div>
             <h3 className="text-base font-bold text-slate-900 dark:text-white">
-              Dollar Buying, Sales &amp; Net Profit (BDT)
+              {currentMonthLabel} Dollar Purchases &amp; Monthly Net Profit (BDT)
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Combined Net Profit ({profitMarginPct.toFixed(1)}% margin):{' '}
+              {currentMonthLabel} Net Profit ({profitMarginPct.toFixed(1)}% margin):{' '}
               <strong
                 className={`font-mono ${
                   totalProfitBdt >= 0
@@ -485,7 +475,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               >
                 {formatBdt(totalProfitBdt)}
               </strong>{' '}
-              · Ad Accounts &amp; Ad Campaigns are calculated separately with independent dynamic dollar prices.
+              · Avg Buy:{' '}
+              <strong className="font-mono text-slate-800 dark:text-slate-200">
+                {monthlyLedger.weightedBuyingRateBdt > 0
+                  ? `৳${monthlyLedger.weightedBuyingRateBdt.toFixed(2)}/$`
+                  : 'No batches logged'}
+              </strong>{' '}
+              · Bought this month: {formatCurrency(monthlyLedger.totalPurchasedUsd)}
             </p>
           </div>
           {canOpenProfit && (
@@ -494,24 +490,28 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               onClick={() => onNavigate('profit')}
               className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700 transition-colors whitespace-nowrap shrink-0"
             >
-              Rates &amp; Profit Ledger
+              Dollar Log &amp; Monthly Profit
               <ArrowRight className="h-3.5 w-3.5" />
             </button>
           )}
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          {/* Ad Account Service Profit Card */}
+          {/* Ad Account Service Monthly Profit Card */}
           <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 p-4 space-y-3">
             <div className="flex items-center justify-between gap-2">
-              <div className="text-sm font-bold text-slate-900 dark:text-white">Ad Account Profit</div>
+              <div className="text-sm font-bold text-slate-900 dark:text-white">
+                Ad Account Clients ({currentMonthLabel})
+              </div>
               <span className="text-xs font-mono text-slate-500 dark:text-slate-400">
-                Buy ৳{accDefaultBuyRate.toFixed(2)} → Sell ৳{accDefaultSellRate.toFixed(2)}
+                {monthlyLedger.weightedBuyingRateBdt > 0
+                  ? `Avg Buy ৳${monthlyLedger.weightedBuyingRateBdt.toFixed(2)}`
+                  : 'Per-client sell rates'}
               </span>
             </div>
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
               <div>
-                <div className="text-[11px] text-slate-500 dark:text-slate-400">Account Spend</div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">Month Spend</div>
                 <div className="mt-0.5 text-sm font-bold text-slate-900 dark:text-white tabular-nums font-mono">
                   {formatCurrency(accSpentUsd)}
                 </div>
@@ -523,7 +523,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </div>
               </div>
               <div>
-                <div className="text-[11px] text-slate-500 dark:text-slate-400">Sales Bill</div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">Client Bill</div>
                 <div className="mt-0.5 text-sm font-bold text-blue-700 dark:text-blue-400 tabular-nums font-mono">
                   {formatBdt(accSalesRevenueBdt)}
                 </div>
@@ -543,19 +543,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
           </div>
 
-          {/* Ad Campaign Service Profit Card (Khuzama Media) */}
+          {/* Ad Campaign Service Monthly Profit Card (Khuzama Media) */}
           <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 p-4 space-y-3">
             <div className="flex items-center justify-between gap-2">
               <div className="text-sm font-bold text-slate-900 dark:text-white">
-                Ad Campaign Profit ({KHUZAMA_CAMPAIGN_ACCOUNT_NAME})
+                Ad Campaign Clients ({KHUZAMA_CAMPAIGN_ACCOUNT_NAME})
               </div>
               <span className="text-xs font-mono text-slate-500 dark:text-slate-400">
-                Buy ৳{cmpDefaultBuyRate.toFixed(2)} → Sell ৳{cmpDefaultSellRate.toFixed(2)}
+                {monthlyLedger.weightedBuyingRateBdt > 0
+                  ? `Avg Buy ৳${monthlyLedger.weightedBuyingRateBdt.toFixed(2)}`
+                  : 'Page client rates'}
               </span>
             </div>
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
               <div>
-                <div className="text-[11px] text-slate-500 dark:text-slate-400">Campaign Spend</div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">Month Spend</div>
                 <div className="mt-0.5 text-sm font-bold text-slate-900 dark:text-white tabular-nums font-mono">
                   {formatCurrency(cmpSpentUsd)}
                 </div>
@@ -567,7 +569,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </div>
               </div>
               <div>
-                <div className="text-[11px] text-slate-500 dark:text-slate-400">Sales Bill</div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">Client Bill</div>
                 <div className="mt-0.5 text-sm font-bold text-blue-700 dark:text-blue-400 tabular-nums font-mono">
                   {formatBdt(cmpSalesRevenueBdt)}
                 </div>

@@ -157,9 +157,15 @@ service cloud.firestore {
 
     function isValidClient(data) {
       return data.keys().hasAll(['id', 'name', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['id', 'name', 'phone', 'email', 'notes', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'id', 'name', 'clientType', 'sellingRateBdt', 'mergedPageIds',
+          'phone', 'email', 'notes', 'createdAt', 'updatedAt'
+        ]) &&
         isValidId(data.id) &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 140 &&
+        (!('clientType' in data) || data.clientType == null || data.clientType in ['ad_account', 'campaign_page']) &&
+        isOptionalNonNegativeNumber(data, 'sellingRateBdt') &&
+        (!('mergedPageIds' in data) || data.mergedPageIds == null || (data.mergedPageIds is list && data.mergedPageIds.size() <= 20 && (data.mergedPageIds.size() == 0 || data.mergedPageIds[0] is string))) &&
         isOptionalString(data, 'phone', 40) &&
         isOptionalString(data, 'email', 200) &&
         isOptionalString(data, 'notes', 2000) &&
@@ -176,8 +182,9 @@ service cloud.firestore {
         data.keys().hasOnly([
           'id', 'clientId', 'clientName', 'accountName', 'metaAccountId', 'status',
           'currency', 'spendingLimit', 'amountSpent', 'remainingLimit',
-          'spentToday', 'spentThisMonth', 'budgetEditsCount', 'sourceType',
-          'metaActualSpendCap', 'isDesignatedCampaignAccount',
+          'spentToday', 'spentThisMonth', 'monthlySpend', 'budgetEditsCount', 'sourceType',
+          'metaActualSpendCap', 'outstandingBalance', 'activeCampaignCount',
+          'isDesignatedCampaignAccount',
           'dollarBuyingRate', 'dollarSellingRate',
           'notes', 'timezoneName', 'lastSyncedAt', 'createdAt', 'updatedAt'
         ]) &&
@@ -193,9 +200,12 @@ service cloud.firestore {
         data.remainingLimit is number &&
         isOptionalNumber(data, 'spentToday') &&
         isOptionalNumber(data, 'spentThisMonth') &&
+        (!('monthlySpend' in data) || data.monthlySpend == null || (data.monthlySpend is map && data.monthlySpend.size() <= 36)) &&
         data.budgetEditsCount is number && data.budgetEditsCount >= 0 &&
         data.sourceType in ['meta_api', 'manual'] &&
         isOptionalNumber(data, 'metaActualSpendCap') &&
+        isOptionalNumber(data, 'outstandingBalance') &&
+        isOptionalNonNegativeNumber(data, 'activeCampaignCount') &&
         (!('isDesignatedCampaignAccount' in data) || data.isDesignatedCampaignAccount is bool) &&
         isOptionalNonNegativeNumber(data, 'dollarBuyingRate') &&
         isOptionalNonNegativeNumber(data, 'dollarSellingRate') &&
@@ -261,7 +271,8 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'id', 'pageId', 'pageName', 'adAccountId', 'metaCampaignId',
-          'campaignName', 'status', 'objective', 'budget', 'budgetType',
+          'campaignName', 'status', 'objective', 'destinationType', 'optimizationGoal',
+          'budget', 'budgetType',
           'amountSpent', 'impressions', 'reach', 'clicks', 'linkClicks',
           'messagingConversations', 'leads', 'purchases', 'purchaseValue',
           'results', 'costPerResult', 'cpm', 'cpc', 'ctr', 'roas',
@@ -277,6 +288,8 @@ service cloud.firestore {
         data.campaignName is string && data.campaignName.size() >= 1 && data.campaignName.size() <= 200 &&
         data.status in ['Active', 'Paused', 'Completed'] &&
         data.objective is string && data.objective.size() >= 1 && data.objective.size() <= 100 &&
+        isOptionalString(data, 'destinationType', 60) &&
+        isOptionalString(data, 'optimizationGoal', 60) &&
         data.budget is number && data.budget >= 0 &&
         (!('budgetType' in data) || data.budgetType in ['daily', 'lifetime']) &&
         data.amountSpent is number && data.amountSpent >= 0 &&
@@ -301,6 +314,27 @@ service cloud.firestore {
         isOptionalNonNegativeNumber(data, 'dollarSellingRate') &&
         data.sourceType in ['meta_api', 'manual'] &&
         isOptionalTimestamp(data, 'lastSyncedAt') &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDollarPurchase(data) {
+      return data.keys().hasAll([
+          'id', 'purchaseDate', 'monthKey', 'usdAmount', 'buyingRateBdt',
+          'totalCostBdt', 'createdByEmail', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'purchaseDate', 'monthKey', 'usdAmount', 'buyingRateBdt',
+          'totalCostBdt', 'notes', 'createdByEmail', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.purchaseDate is string && data.purchaseDate.size() >= 8 && data.purchaseDate.size() <= 20 &&
+        data.monthKey is string && data.monthKey.size() == 7 && data.monthKey.matches('^[0-9]{4}-[0-9]{2}$') &&
+        data.usdAmount is number && data.usdAmount > 0 &&
+        data.buyingRateBdt is number && data.buyingRateBdt > 0 &&
+        data.totalCostBdt is number && data.totalCostBdt >= 0 &&
+        isOptionalString(data, 'notes', 500) &&
+        data.createdByEmail is string && data.createdByEmail.size() >= 3 && data.createdByEmail.size() <= 200 &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -330,7 +364,7 @@ service cloud.firestore {
           'isActive', 'createdByEmail', 'createdAt', 'updatedAt'
         ]) &&
         data.keys().hasOnly([
-          'id', 'token', 'linkType', 'targetId', 'targetName',
+          'id', 'token', 'linkType', 'targetId', 'mergedPageIds', 'targetName',
           'clientName', 'isActive', 'expiresAt', 'createdByEmail',
           'createdAt', 'updatedAt'
         ]) &&
@@ -338,6 +372,7 @@ service cloud.firestore {
         isValidShareToken(data.token) &&
         data.linkType in ['ad_account', 'campaign_report'] &&
         isValidId(data.targetId) &&
+        (!('mergedPageIds' in data) || data.mergedPageIds == null || (data.mergedPageIds is list && data.mergedPageIds.size() <= 20 && (data.mergedPageIds.size() == 0 || data.mergedPageIds[0] is string))) &&
         data.targetName is string && data.targetName.size() >= 1 && data.targetName.size() <= 160 &&
         isOptionalString(data, 'clientName', 140) &&
         data.isActive is bool &&
@@ -449,9 +484,19 @@ service cloud.firestore {
       allow list: if hasPerm('manageClients') || hasPerm('viewDashboard') ||
         hasPerm('viewAdAccounts') || hasPerm('manageAdAccounts') ||
         hasPerm('viewCampaigns') || hasPerm('manageCampaigns');
-      allow create: if hasPerm('manageClients') && isValidId(clientId) && isValidClient(incoming()) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
-      allow update: if hasPerm('manageClients') && isValidId(clientId) && isValidClient(incoming()) &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'phone', 'email', 'notes', 'updatedAt']) &&
+      allow create: if (hasPerm('manageClients') || hasPerm('manageAdAccounts') || hasPerm('manageCampaigns')) &&
+        isValidId(clientId) && isValidClient(incoming()) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isValidId(clientId) && isValidClient(incoming()) && (
+        (
+          hasPerm('manageClients') &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'clientType', 'sellingRateBdt', 'mergedPageIds', 'phone', 'email', 'notes', 'updatedAt'
+          ])
+        ) || (
+          (hasPerm('manageAdAccounts') || hasPerm('manageCampaigns')) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['sellingRateBdt', 'mergedPageIds', 'updatedAt'])
+        )
+      ) &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time;
       allow delete: if hasPerm('manageClients') && isValidId(clientId);
@@ -471,8 +516,9 @@ service cloud.firestore {
           incoming().diff(existing()).affectedKeys().hasOnly([
             'clientId', 'clientName', 'accountName', 'metaAccountId', 'status',
             'currency', 'spendingLimit', 'amountSpent', 'remainingLimit',
-            'spentToday', 'spentThisMonth', 'budgetEditsCount', 'sourceType',
-            'metaActualSpendCap', 'isDesignatedCampaignAccount',
+            'spentToday', 'spentThisMonth', 'monthlySpend', 'budgetEditsCount', 'sourceType',
+            'metaActualSpendCap', 'outstandingBalance', 'activeCampaignCount',
+            'isDesignatedCampaignAccount',
             'dollarBuyingRate', 'dollarSellingRate',
             'notes', 'timezoneName', 'lastSyncedAt', 'updatedAt'
           ])
@@ -534,7 +580,8 @@ service cloud.firestore {
           hasPerm('manageCampaigns') &&
           incoming().diff(existing()).affectedKeys().hasOnly([
             'pageId', 'pageName', 'adAccountId', 'metaCampaignId',
-            'campaignName', 'status', 'objective', 'budget', 'budgetType',
+            'campaignName', 'status', 'objective', 'destinationType', 'optimizationGoal',
+            'budget', 'budgetType',
             'amountSpent', 'impressions', 'reach', 'clicks', 'linkClicks',
             'messagingConversations', 'leads', 'purchases', 'purchaseValue',
             'results', 'costPerResult', 'cpm', 'cpc', 'ctr', 'roas',
@@ -552,6 +599,30 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time;
       allow delete: if hasPerm('manageCampaigns') && isValidId(campaignId);
+    }
+
+    match /dollar_purchases/{purchaseId} {
+      allow get: if isValidId(purchaseId) && (
+        hasPerm('viewDashboard') || hasPerm('viewAdAccounts') || hasPerm('manageAdAccounts') ||
+        hasPerm('viewCampaigns') || hasPerm('manageCampaigns')
+      );
+      allow list: if hasPerm('viewDashboard') || hasPerm('viewAdAccounts') || hasPerm('manageAdAccounts') ||
+        hasPerm('viewCampaigns') || hasPerm('manageCampaigns');
+      allow create: if (hasPerm('manageAdAccounts') || hasPerm('manageCampaigns')) &&
+        isValidId(purchaseId) &&
+        isValidDollarPurchase(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if (hasPerm('manageAdAccounts') || hasPerm('manageCampaigns')) &&
+        isValidId(purchaseId) &&
+        isValidDollarPurchase(incoming()) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'purchaseDate', 'monthKey', 'usdAmount', 'buyingRateBdt', 'totalCostBdt', 'notes', 'updatedAt'
+        ]) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().createdByEmail == existing().createdByEmail &&
+        incoming().updatedAt == request.time;
+      allow delete: if (hasPerm('manageAdAccounts') || hasPerm('manageCampaigns')) && isValidId(purchaseId);
     }
 
     match /workspace_settings/{settingId} {
@@ -589,7 +660,7 @@ service cloud.firestore {
       allow create: if hasPerm('manageShareLinks') && isValidId(linkId) && isValidSharedLink(incoming()) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
       allow update: if hasPerm('manageShareLinks') && isValidId(linkId) && isValidSharedLink(incoming()) &&
         incoming().diff(existing()).affectedKeys().hasOnly([
-          'token', 'targetName', 'clientName', 'isActive', 'expiresAt', 'updatedAt'
+          'token', 'mergedPageIds', 'targetName', 'clientName', 'isActive', 'expiresAt', 'updatedAt'
         ]) &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time;
