@@ -1,0 +1,1387 @@
+import React, { useEffect, useState } from 'react';
+import {
+  ArrowLeft,
+  ArrowUpRight,
+  ArrowDownRight,
+  Clock,
+  Download,
+  History,
+  Link2,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  ShieldAlert,
+  Star,
+  Trash2,
+  UploadCloud,
+  X,
+} from 'lucide-react';
+import {
+  adjustAdAccountLimit,
+  createAdAccount,
+  deleteAdAccount,
+  importMetaAccountApi,
+  pruneNonTargetAdAccounts,
+  recordActivityLog,
+  recordNotification,
+  syncAllMetaAccountsFromToken,
+  updateAdAccountDetails,
+  updateAdAccountStatus,
+  updateMetaSpendCapApi,
+} from '../services/firestoreService';
+import { ShareLinkModal } from './ShareLinkModal';
+import { useAuth } from '../lib/authContext';
+import { findExtraNonTargetAccounts, resolveAccountRates } from '../lib/accountFilters';
+import { formatBdt, formatCurrency, formatDateShort, formatDateTime, formatTimeExact } from '../lib/format';
+import type {
+  AccountStatus,
+  AdAccount,
+  Client,
+  SharedLink,
+  SpendingHistory,
+  WorkspacePricing,
+} from '../types';
+
+interface AdAccountsViewProps {
+  accounts: AdAccount[];
+  allAccounts: AdAccount[];
+  clients: Client[];
+  history: SpendingHistory[];
+  sharedLinks: SharedLink[];
+  pricing: WorkspacePricing | null;
+  searchQuery: string;
+  initialAccountId?: string;
+}
+
+type ModalMode =
+  | { type: 'add' }
+  | { type: 'import' }
+  | { type: 'adjust'; account: AdAccount; action: 'Increase' | 'Decrease' | 'Pull Back' }
+  | { type: 'share'; account: AdAccount }
+  | null;
+
+const inputCls =
+  'w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-blue-500 dark:focus:border-blue-400 focus:outline-none';
+
+export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
+  accounts,
+  allAccounts,
+  clients,
+  history,
+  sharedLinks,
+  pricing,
+  searchQuery,
+  initialAccountId,
+}) => {
+  const { can } = useAuth();
+  const canManageAccounts = can('manageAdAccounts');
+  const canShareLinks = can('manageShareLinks');
+  const extraAccounts = findExtraNonTargetAccounts(allAccounts);
+
+  const [statusFilter, setStatusFilter] = useState<'All' | AccountStatus>('All');
+  const [historyAccountId, setHistoryAccountId] = useState<string | null>(initialAccountId || null);
+  const [modal, setModal] = useState<ModalMode>(null);
+  const [autoSyncMinutes, setAutoSyncMinutes] = useState<number>(0);
+  const [syncingId, setSyncingId] = useState<string | null>(null);
+  const [bannerError, setBannerError] = useState<string | null>(null);
+  const [bannerSuccess, setBannerSuccess] = useState<string | null>(null);
+
+  // Add account form
+  const [formClientName, setFormClientName] = useState('');
+  const [formClientId, setFormClientId] = useState('');
+  const [formAccountName, setFormAccountName] = useState('');
+  const [formMetaId, setFormMetaId] = useState('');
+  const [formLimit, setFormLimit] = useState('500');
+  const [formSpent, setFormSpent] = useState('0');
+  const [formNotes, setFormNotes] = useState('');
+  const [formBusy, setFormBusy] = useState(false);
+
+  // Import Meta ID form
+  const [importMetaId, setImportMetaId] = useState('');
+  const [importClientName, setImportClientName] = useState('');
+  const [importClientId, setImportClientId] = useState('');
+
+  // Adjust limit form
+  const [adjustMode, setAdjustMode] = useState<'delta' | 'absolute'>('delta');
+  const [adjustAmount, setAdjustAmount] = useState('');
+  const [adjustNotes, setAdjustNotes] = useState('');
+
+  useEffect(() => {
+    if (!canManageAccounts || autoSyncMinutes <= 0) return;
+    const timer = setInterval(() => {
+      void handleSyncAllMeta();
+    }, autoSyncMinutes * 60_000);
+    return () => clearInterval(timer);
+  }, [canManageAccounts, autoSyncMinutes, accounts]);
+
+  const handleSyncSingleMeta = async (account: AdAccount) => {
+    setSyncingId(account.id);
+    setBannerError(null);
+    try {
+      const res = await importMetaAccountApi(account.metaAccountId);
+      await updateAdAccountDetails(account, {
+        accountName: res.account.accountName,
+        status: res.account.status,
+        amountSpent: res.account.amountSpent,
+        spentToday: res.account.spentToday,
+        spentThisMonth: res.account.spentThisMonth,
+        metaActualSpendCap: res.account.metaActualSpendCap,
+        ...(res.account.metaActualSpendCap > 0 ? { spendingLimit: res.account.metaActualSpendCap } : {}),
+        sourceType: 'meta_api',
+        syncTimestamp: true,
+      });
+      setBannerSuccess(`Synced ${res.account.accountName} from Meta Marketing API.`);
+    } catch (err: any) {
+      setBannerError(err?.message || 'Meta sync failed.');
+      await recordNotification({
+        type: 'sync_failed',
+        title: 'API Synchronization Failed',
+        message: `Failed to sync ${account.accountName}: ${err?.message || 'Unknown error'}`,
+        targetType: 'ad_account',
+        targetId: account.id,
+      });
+    } finally {
+      setSyncingId(null);
+    }
+  };
+
+  const handleSyncAllMeta = async () => {
+    const metaAccounts = accounts.filter(
+      (a) => a.sourceType === 'meta_api' || /^\d+$/.test(a.metaAccountId.replace(/^act_/, ''))
+    );
+    if (metaAccounts.length === 0) return;
+    setSyncingId('ALL');
+    setBannerError(null);
+    let synced = 0;
+    for (const acc of metaAccounts) {
+      try {
+        const res = await importMetaAccountApi(acc.metaAccountId);
+        await updateAdAccountDetails(acc, {
+          accountName: res.account.accountName,
+          status: res.account.status,
+          amountSpent: res.account.amountSpent,
+          spentToday: res.account.spentToday,
+          spentThisMonth: res.account.spentThisMonth,
+          metaActualSpendCap: res.account.metaActualSpendCap,
+          ...(res.account.metaActualSpendCap > 0 ? { spendingLimit: res.account.metaActualSpendCap } : {}),
+          sourceType: 'meta_api',
+          syncTimestamp: true,
+        });
+        synced++;
+      } catch (err: any) {
+        setBannerError(err?.message || `Sync failed on ${acc.accountName}`);
+        break;
+      }
+    }
+    if (synced > 0) setBannerSuccess(`Refreshed ${synced} Meta Ad Account(s).`);
+    setSyncingId(null);
+  };
+
+  const handleDiscoverAndImportAll = async () => {
+    setSyncingId('DISCOVER');
+    setBannerError(null);
+    setBannerSuccess(null);
+    try {
+      const res = await syncAllMetaAccountsFromToken(allAccounts);
+      if (res.totalFound === 0) {
+        setBannerError('No matching selected Meta Ad Accounts were found for this access token.');
+      } else {
+        setBannerSuccess(
+          `Synced ${res.totalFound} selected Meta Ad Account(s): ${res.importedCount} imported, ${res.updatedCount} updated${
+            res.removedCount > 0 ? `, ${res.removedCount} other account(s) removed` : ''
+          }.`
+        );
+      }
+    } catch (err: any) {
+      setBannerError(err?.message || 'Failed to discover Meta Ad Accounts.');
+    } finally {
+      setSyncingId(null);
+    }
+  };
+
+  const handlePruneExtraAccounts = async () => {
+    setSyncingId('PRUNE');
+    setBannerError(null);
+    setBannerSuccess(null);
+    try {
+      const removed = await pruneNonTargetAdAccounts(allAccounts);
+      setBannerSuccess(`Removed ${removed} unselected Ad Account(s). Only your 5 selected Ad Accounts remain.`);
+    } catch (err: any) {
+      setBannerError(err?.message || 'Failed to remove extra Ad Accounts.');
+    } finally {
+      setSyncingId(null);
+    }
+  };
+
+  const handleCreateManualAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!formClientName.trim() || !formAccountName.trim() || !formMetaId.trim()) return;
+    setFormBusy(true);
+    setBannerError(null);
+    try {
+      await createAdAccount({
+        clientId: formClientId || undefined,
+        clientName: formClientName,
+        accountName: formAccountName,
+        metaAccountId: formMetaId,
+        spendingLimit: Number(formLimit || 0),
+        amountSpent: Number(formSpent || 0),
+        notes: formNotes,
+        sourceType: 'manual',
+      });
+      setFormClientName('');
+      setFormClientId('');
+      setFormAccountName('');
+      setFormMetaId('');
+      setFormLimit('500');
+      setFormSpent('0');
+      setFormNotes('');
+      setModal(null);
+      setBannerSuccess('Ad Account registered successfully.');
+    } catch (err: any) {
+      setBannerError(err?.message || 'Failed to add ad account.');
+    } finally {
+      setFormBusy(false);
+    }
+  };
+
+  const handleImportMetaAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!importMetaId.trim()) return;
+    setFormBusy(true);
+    setBannerError(null);
+    try {
+      const res = await importMetaAccountApi(importMetaId);
+      const clientLabel = importClientName.trim() || res.account.accountName;
+      await createAdAccount({
+        clientId: importClientId || undefined,
+        clientName: clientLabel,
+        accountName: res.account.accountName,
+        metaAccountId: res.account.metaAccountId,
+        spendingLimit: res.account.spendingLimit,
+        amountSpent: res.account.amountSpent,
+        spentToday: res.account.spentToday,
+        spentThisMonth: res.account.spentThisMonth,
+        status: res.account.status,
+        currency: res.account.currency,
+        metaActualSpendCap: res.account.metaActualSpendCap,
+        timezoneName: res.account.timezoneName,
+        sourceType: 'meta_api',
+      });
+      setImportMetaId('');
+      setImportClientName('');
+      setImportClientId('');
+      setModal(null);
+      setBannerSuccess(`Imported ${res.account.accountName} (${res.account.metaAccountId}) from Meta API.`);
+    } catch (err: any) {
+      setBannerError(err?.message || 'Unable to import Meta Ad Account.');
+    } finally {
+      setFormBusy(false);
+    }
+  };
+
+  const handleSubmitAdjustment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (modal?.type !== 'adjust') return;
+    const { account, action } = modal;
+    const rawVal = Number(adjustAmount);
+    if (!Number.isFinite(rawVal) || rawVal <= 0) {
+      setBannerError('Please enter a valid positive USD amount.');
+      return;
+    }
+
+    let nextLimit = account.spendingLimit;
+    if (action === 'Increase') {
+      nextLimit = adjustMode === 'delta' ? account.spendingLimit + rawVal : rawVal;
+    } else if (action === 'Decrease') {
+      nextLimit = adjustMode === 'delta' ? account.spendingLimit - rawVal : rawVal;
+    } else if (action === 'Pull Back') {
+      nextLimit = Math.max(account.amountSpent, account.spendingLimit - rawVal);
+    }
+
+    if (nextLimit < 0) {
+      setBannerError('Spending limit cannot be negative.');
+      return;
+    }
+    if (action === 'Decrease' && nextLimit >= account.spendingLimit) {
+      setBannerError('Decreased limit must be lower than the current spending limit.');
+      return;
+    }
+    if (action === 'Increase' && nextLimit <= account.spendingLimit) {
+      setBannerError('Increased limit must be higher than the current spending limit.');
+      return;
+    }
+    if (nextLimit < account.amountSpent) {
+      setBannerError(
+        `Cannot set spending limit (${formatCurrency(nextLimit)}) below already spent amount (${formatCurrency(account.amountSpent)}).`
+      );
+      return;
+    }
+
+    setFormBusy(true);
+    setBannerError(null);
+    try {
+      let syncMode: 'meta_api' | 'internal_allocation' = 'internal_allocation';
+      let extraNote = adjustNotes.trim();
+      if (account.sourceType === 'meta_api') {
+        const metaRes = await updateMetaSpendCapApi(account.metaAccountId, nextLimit, account.currency);
+        syncMode = metaRes.mode;
+        if (!metaRes.metaSynced && metaRes.metaError) {
+          extraNote = extraNote ? `${extraNote} (${metaRes.metaError})` : metaRes.metaError;
+        }
+      }
+
+      await adjustAdAccountLimit({
+        account,
+        newLimit: nextLimit,
+        updateType: action,
+        syncMode,
+        notes: extraNote,
+      });
+
+      setAdjustAmount('');
+      setAdjustNotes('');
+      setModal(null);
+      setBannerSuccess(
+        `${action} applied to ${account.accountName}: ${formatCurrency(account.spendingLimit)} -> ${formatCurrency(nextLimit)}.`
+      );
+    } catch (err: any) {
+      setBannerError(err?.message || 'Failed to update spending limit.');
+    } finally {
+      setFormBusy(false);
+    }
+  };
+
+  const handleToggleDesignated = async (account: AdAccount) => {
+    try {
+      await updateAdAccountDetails(account, {
+        isDesignatedCampaignAccount: !account.isDesignatedCampaignAccount,
+      });
+      await recordActivityLog({
+        action: 'Designated Campaign Account Updated',
+        targetType: 'ad_account',
+        targetId: account.id,
+        targetName: account.accountName,
+        details: `${!account.isDesignatedCampaignAccount ? 'Set' : 'Unset'} as designated Campaign Service Ad Account`,
+      });
+    } catch (err: any) {
+      setBannerError(err?.message || 'Failed to update designated account.');
+    }
+  };
+
+  const exportHistoryCsv = (account: AdAccount, rows: SpendingHistory[]) => {
+    const header = ['Date', 'Time', 'Previous Limit', 'Updated Limit', 'Change', 'Type', 'Sync Mode', 'Admin', 'Notes'];
+    const lines = rows.map((r) => [
+      formatDateShort(r.createdAt),
+      formatTimeExact(r.createdAt),
+      r.previousLimit.toFixed(2),
+      r.newLimit.toFixed(2),
+      `${r.deltaAmount >= 0 ? '+' : '-'}${Math.abs(r.deltaAmount).toFixed(2)}`,
+      r.updateType,
+      r.syncMode,
+      r.adminEmail,
+      `"${(r.notes || '').replace(/"/g, '""')}"`,
+    ]);
+    const csv = [header.join(','), ...lines.map((l) => l.join(','))].join('\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${account.accountName.replace(/\s+/g, '_')}_spending_history.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  // Dedicated History View for a selected Ad Account
+  if (historyAccountId) {
+    const account = accounts.find((a) => a.id === historyAccountId);
+    const accountHistory = history.filter((h) => h.accountId === historyAccountId);
+
+    if (!account) {
+      setHistoryAccountId(null);
+      return null;
+    }
+
+    return (
+      <div className="space-y-6">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => setHistoryAccountId(null)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-2 text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
+            >
+              <ArrowLeft className="h-4 w-4" />
+              Back to Ad Accounts
+            </button>
+            <div>
+              <h2 className="text-xl font-bold text-slate-900 dark:text-white">
+                {account.accountName} — Spending Limit History
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Client: {account.clientName} · Meta ID: <span className="font-mono">{account.metaAccountId}</span> · Immutable Audit Log
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => exportHistoryCsv(account, accountHistory)}
+            className="inline-flex items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-4 py-2 text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
+          >
+            <Download className="h-4 w-4" />
+            Export CSV
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-xs">
+            <div className="text-xs text-slate-500 dark:text-slate-400">Current Spending Limit</div>
+            <div className="mt-1 text-2xl font-bold text-slate-900 dark:text-white tabular-nums">
+              {formatCurrency(account.spendingLimit)}
+            </div>
+          </div>
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-xs">
+            <div className="text-xs text-slate-500 dark:text-slate-400">Lifetime Amount Spent</div>
+            <div className="mt-1 text-2xl font-bold text-slate-900 dark:text-white tabular-nums">
+              {formatCurrency(account.amountSpent)}
+            </div>
+          </div>
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-xs">
+            <div className="text-xs text-slate-500 dark:text-slate-400">Remaining Spending Limit</div>
+            <div className="mt-1 text-2xl font-bold text-blue-700 dark:text-blue-400 tabular-nums">
+              {formatCurrency(account.remainingLimit)}
+            </div>
+          </div>
+        </div>
+
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden shadow-xs">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/60 text-xs font-semibold text-slate-600 dark:text-slate-300">
+                  <th className="py-3.5 px-5">Date</th>
+                  <th className="py-3.5 px-5">Exact Time</th>
+                  <th className="py-3.5 px-5 text-right">Previous Limit</th>
+                  <th className="py-3.5 px-5 text-right">Updated Limit</th>
+                  <th className="py-3.5 px-5 text-right">Change</th>
+                  <th className="py-3.5 px-5">Update Type</th>
+                  <th className="py-3.5 px-5">Allocation Mode</th>
+                  <th className="py-3.5 px-5">Admin</th>
+                  <th className="py-3.5 px-5">Notes</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-sm">
+                {accountHistory.length === 0 ? (
+                  <tr>
+                    <td colSpan={9} className="py-10 text-center text-slate-500 dark:text-slate-400">
+                      No spending limit events logged for this account yet.
+                    </td>
+                  </tr>
+                ) : (
+                  accountHistory.map((row) => (
+                    <tr key={row.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/50 transition-colors">
+                      <td className="py-3.5 px-5 whitespace-nowrap text-slate-900 dark:text-slate-100">
+                        {formatDateShort(row.createdAt)}
+                      </td>
+                      <td className="py-3.5 px-5 whitespace-nowrap font-mono text-xs text-slate-500 dark:text-slate-400">
+                        {formatTimeExact(row.createdAt)}
+                      </td>
+                      <td className="py-3.5 px-5 text-right tabular-nums font-mono text-slate-600 dark:text-slate-400">
+                        {formatCurrency(row.previousLimit)}
+                      </td>
+                      <td className="py-3.5 px-5 text-right tabular-nums font-mono font-semibold text-slate-900 dark:text-white">
+                        {formatCurrency(row.newLimit)}
+                      </td>
+                      <td
+                        className={`py-3.5 px-5 text-right tabular-nums font-mono font-semibold ${
+                          row.deltaAmount >= 0
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : 'text-red-600 dark:text-red-400'
+                        }`}
+                      >
+                        {row.deltaAmount >= 0 ? '+' : '-'}
+                        {formatCurrency(Math.abs(row.deltaAmount))}
+                      </td>
+                      <td className="py-3.5 px-5 whitespace-nowrap font-medium text-slate-800 dark:text-slate-200">
+                        {row.updateType}
+                      </td>
+                      <td className="py-3.5 px-5 whitespace-nowrap text-xs text-slate-600 dark:text-slate-400">
+                        {row.syncMode === 'meta_api' ? 'Official Meta API' : 'Internal Allocation'}
+                      </td>
+                      <td className="py-3.5 px-5 whitespace-nowrap text-xs text-slate-600 dark:text-slate-400">
+                        {row.adminEmail}
+                      </td>
+                      <td className="py-3.5 px-5 text-xs text-slate-500 dark:text-slate-400 max-w-xs truncate">
+                        {row.notes || '—'}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const q = searchQuery.trim().toLowerCase();
+  const filtered = accounts.filter((a) => {
+    const matchStatus = statusFilter === 'All' || a.status === statusFilter;
+    const matchQ =
+      !q ||
+      a.clientName.toLowerCase().includes(q) ||
+      a.accountName.toLowerCase().includes(q) ||
+      a.metaAccountId.toLowerCase().includes(q);
+    return matchStatus && matchQ;
+  });
+
+  return (
+    <div className="space-y-6">
+      {/* Header & Controls */}
+      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+        <div>
+          <h2 className="text-2xl font-bold text-slate-900 dark:text-white tracking-tight">Ad Account Service</h2>
+          <p className="text-sm text-slate-500 dark:text-slate-400">
+            Manage client Meta Ad Accounts, spending limits, pullbacks, Meta API imports, and private client links.
+          </p>
+        </div>
+
+        {canManageAccounts && (
+          <div className="flex flex-wrap items-center gap-2.5">
+            <select
+              value={autoSyncMinutes}
+              onChange={(e) => setAutoSyncMinutes(Number(e.target.value))}
+              aria-label="Auto sync schedule"
+              className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 focus:border-blue-500 focus:outline-none"
+            >
+              <option value={0}>Auto Sync: Off</option>
+              <option value={5}>Auto Sync: Every 5m</option>
+              <option value={15}>Auto Sync: Every 15m</option>
+            </select>
+
+            <button
+              type="button"
+              onClick={handleDiscoverAndImportAll}
+              disabled={syncingId === 'DISCOVER'}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 whitespace-nowrap transition-colors"
+            >
+              <Download className={`h-3.5 w-3.5 ${syncingId === 'DISCOVER' ? 'animate-bounce' : ''}`} />
+              {syncingId === 'DISCOVER' ? 'Pulling All…' : 'Pull All Meta Accounts'}
+            </button>
+
+            <button
+              type="button"
+              onClick={handleSyncAllMeta}
+              disabled={syncingId === 'ALL'}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap transition-colors"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${syncingId === 'ALL' ? 'animate-spin' : ''}`} />
+              Refresh Meta
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setBannerError(null);
+                setModal({ type: 'import' });
+              }}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 dark:border-blue-800/70 bg-blue-50 dark:bg-blue-950/60 px-3.5 py-2 text-xs font-semibold text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/70 whitespace-nowrap transition-colors"
+            >
+              <UploadCloud className="h-3.5 w-3.5" />
+              Ad Account ID Import
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setBannerError(null);
+                setModal({ type: 'add' });
+              }}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#1877F2] to-indigo-600 px-4 py-2 text-xs font-semibold text-white shadow-sm hover:brightness-110 whitespace-nowrap transition-all"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              Add Ad Account
+            </button>
+          </div>
+        )}
+      </div>
+
+      {bannerError && (
+        <div className="flex items-center justify-between gap-3 rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/50 px-4 py-3 text-sm text-red-700 dark:text-red-300">
+          <div className="flex items-center gap-2">
+            <ShieldAlert className="h-4 w-4 shrink-0" />
+            <span>{bannerError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setBannerError(null)}
+            className="text-red-500 dark:text-red-400 hover:text-red-700 dark:hover:text-red-200"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
+      {bannerSuccess && (
+        <div className="flex items-center justify-between gap-3 rounded-xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/50 px-4 py-3 text-sm text-emerald-800 dark:text-emerald-300">
+          <span>{bannerSuccess}</span>
+          <button
+            type="button"
+            onClick={() => setBannerSuccess(null)}
+            className="text-emerald-600 dark:text-emerald-400 hover:text-emerald-800 dark:hover:text-emerald-200"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
+      {extraAccounts.length > 0 && canManageAccounts && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/40 px-4 py-3 text-xs sm:text-sm text-amber-900 dark:text-amber-200">
+          <span>
+            {extraAccounts.length} unselected Meta Ad Account(s) are hidden from view. Only your 5 selected Ad Accounts are active.
+          </span>
+          <button
+            type="button"
+            disabled={syncingId === 'PRUNE'}
+            onClick={handlePruneExtraAccounts}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-50 whitespace-nowrap"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            {syncingId === 'PRUNE' ? 'Removing…' : `Remove ${extraAccounts.length} Other Account(s)`}
+          </button>
+        </div>
+      )}
+
+      {/* Portfolio Spending Limit & Remaining Summary */}
+      {(() => {
+        const totalSpendingLimit = accounts.reduce((sum, a) => sum + a.spendingLimit, 0);
+        const totalAmountSpent = accounts.reduce((sum, a) => sum + a.amountSpent, 0);
+        const totalRemainingSpending = accounts.reduce((sum, a) => sum + Math.max(0, a.remainingLimit), 0);
+        const totalSpentToday = accounts.reduce((sum, a) => sum + (a.spentToday || 0), 0);
+        const totalSpentThisMonth = accounts.reduce((sum, a) => sum + (a.spentThisMonth || 0), 0);
+        const remainingPct =
+          totalSpendingLimit > 0 ? Math.max(0, Math.round((totalRemainingSpending / totalSpendingLimit) * 100)) : 0;
+
+        return (
+          <section className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs">
+              <div className="text-xs font-medium text-slate-500 dark:text-slate-400">Total Spending Limit</div>
+              <div className="mt-1.5 text-2xl font-bold text-slate-900 dark:text-white tabular-nums font-mono">
+                {formatCurrency(totalSpendingLimit)}
+              </div>
+              <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                Across {accounts.length} selected Ad Account{accounts.length === 1 ? '' : 's'}
+              </div>
+            </div>
+
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs">
+              <div className="text-xs font-medium text-slate-500 dark:text-slate-400">Total Lifetime Spent</div>
+              <div className="mt-1.5 text-2xl font-bold text-slate-900 dark:text-white tabular-nums font-mono">
+                {formatCurrency(totalAmountSpent)}
+              </div>
+              <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                Total consumed so far
+              </div>
+            </div>
+
+            <div className="rounded-2xl border border-blue-200/80 dark:border-blue-900/70 bg-blue-50/60 dark:bg-blue-950/30 p-4 shadow-xs">
+              <div className="text-xs font-medium text-blue-700 dark:text-blue-300">Remaining Spending (Baki)</div>
+              <div className="mt-1.5 text-2xl font-bold text-blue-700 dark:text-blue-400 tabular-nums font-mono">
+                {formatCurrency(totalRemainingSpending)}
+              </div>
+              <div className="mt-0.5 text-[11px] text-blue-700/80 dark:text-blue-300/80 tabular-nums">
+                {remainingPct}% of total spending limit left
+              </div>
+            </div>
+
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs">
+              <div className="text-xs font-medium text-slate-500 dark:text-slate-400">This Month / Today</div>
+              <div className="mt-1.5 text-2xl font-bold text-slate-900 dark:text-white tabular-nums font-mono">
+                {formatCurrency(totalSpentThisMonth)}
+              </div>
+              <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                Today: {formatCurrency(totalSpentToday)}
+              </div>
+            </div>
+          </section>
+        );
+      })()}
+
+      {/* Segmented Status Filters */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="inline-flex items-center gap-1 rounded-xl bg-slate-200/70 dark:bg-slate-800 p-1">
+          {(['All', 'Active', 'In Review', 'Disabled'] as const).map((st) => (
+            <button
+              key={st}
+              type="button"
+              onClick={() => setStatusFilter(st)}
+              className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                statusFilter === st
+                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              {st}
+            </button>
+          ))}
+        </div>
+        <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+          Showing {filtered.length} of {accounts.length} Ad Accounts
+        </span>
+      </div>
+
+      {/* Horizontal Ad Account Cards */}
+      {filtered.length === 0 ? (
+        <div className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 p-12 text-center">
+          <h3 className="text-base font-semibold text-slate-900 dark:text-white">No Ad Accounts Found</h3>
+          <p className="mt-1 text-sm text-slate-500 dark:text-slate-400 max-w-md mx-auto">
+            Add a client Ad Account manually or import live account limits and spend directly via the Meta Marketing API.
+          </p>
+          {canManageAccounts && (
+            <div className="mt-5 flex flex-wrap justify-center gap-3">
+              <button
+                type="button"
+                onClick={handleDiscoverAndImportAll}
+                disabled={syncingId === 'DISCOVER'}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+              >
+                <Download className="h-4 w-4" />
+                {syncingId === 'DISCOVER' ? 'Pulling All…' : 'Pull All from Meta Token'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setModal({ type: 'import' })}
+                className="rounded-xl border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/60 px-4 py-2 text-sm font-semibold text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/70"
+              >
+                Import via Meta ID
+              </button>
+              <button
+                type="button"
+                onClick={() => setModal({ type: 'add' })}
+                className="rounded-xl bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700"
+              >
+                Add Ad Account
+              </button>
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="space-y-4">
+          {filtered.map((acc) => {
+            const pct = acc.spendingLimit > 0 ? Math.min(100, Math.round((acc.amountSpent / acc.spendingLimit) * 100)) : 0;
+            const accountShareCount = sharedLinks.filter(
+              (l) => l.linkType === 'ad_account' && l.targetId === acc.id && l.isActive
+            ).length;
+
+            return (
+              <article
+                key={acc.id}
+                className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6 shadow-xs hover:border-blue-200 dark:hover:border-blue-800/80 hover:shadow-md transition-all"
+              >
+                <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-6">
+                  {/* Left: Identity & Status */}
+                  <div className="min-w-0 xl:w-72 shrink-0 space-y-1.5">
+                    <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                      <span className="font-semibold text-slate-700 dark:text-slate-200 truncate">{acc.clientName}</span>
+                      <span aria-hidden="true">·</span>
+                      <span
+                        className={`font-semibold ${
+                          acc.status === 'Active'
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : acc.status === 'In Review'
+                              ? 'text-amber-600 dark:text-amber-400'
+                              : 'text-red-600 dark:text-red-400'
+                        }`}
+                      >
+                        {acc.status}
+                      </span>
+                    </div>
+
+                    <h3 className="text-lg font-bold text-slate-900 dark:text-white truncate">{acc.accountName}</h3>
+
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                      <span className="font-mono text-slate-600 dark:text-slate-300">{acc.metaAccountId}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{acc.sourceType === 'meta_api' ? 'Meta API Synced' : 'Internal Allocation'}</span>
+                      <span aria-hidden="true">·</span>
+                      <span className="tabular-nums">
+                        Buy {formatBdt(resolveAccountRates(acc, pricing).buyingRate)} · Sell{' '}
+                        {formatBdt(resolveAccountRates(acc, pricing).sellingRate)}
+                      </span>
+                    </div>
+
+                    <div className="pt-1 flex flex-wrap items-center gap-3 text-[11px] text-slate-500 dark:text-slate-400">
+                      <span>
+                        Edits: <strong className="text-slate-700 dark:text-slate-200 tabular-nums">{acc.budgetEditsCount}</strong>
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span>Updated {formatDateShort(acc.updatedAt)}</span>
+                      {acc.lastSyncedAt && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="inline-flex items-center gap-1">
+                            <Clock className="h-3 w-3" />
+                            Synced {formatDateTime(acc.lastSyncedAt)}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Middle: Financial Metrics & Progress */}
+                  <div className="flex-1 grid grid-cols-3 gap-4 items-center">
+                    <div className="rounded-xl bg-slate-50/80 dark:bg-slate-800/50 p-3">
+                      <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Total Spending Limit</div>
+                      <div className="mt-0.5 text-base sm:text-lg font-bold text-slate-900 dark:text-white tabular-nums">
+                        {formatCurrency(acc.spendingLimit, acc.currency)}
+                      </div>
+                      <div className="mt-0.5 text-[10px] text-slate-400 dark:text-slate-500">
+                        {acc.metaActualSpendCap && acc.metaActualSpendCap > 0 ? 'Meta Spend Cap' : 'Account Cap'}
+                      </div>
+                    </div>
+                    <div className="rounded-xl bg-slate-50/80 dark:bg-slate-800/50 p-3">
+                      <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Total Spent</div>
+                      <div className="mt-0.5 text-base sm:text-lg font-bold text-slate-800 dark:text-slate-200 tabular-nums">
+                        {formatCurrency(acc.amountSpent, acc.currency)}
+                      </div>
+                      <div className="mt-0.5 text-[10px] text-slate-400 dark:text-slate-500 tabular-nums">
+                        Today: {formatCurrency(acc.spentToday || 0, acc.currency)}
+                      </div>
+                    </div>
+                    <div className="rounded-xl bg-blue-50/70 dark:bg-blue-950/40 p-3">
+                      <div className="text-[11px] font-medium text-blue-700/80 dark:text-blue-300">Remaining Spending</div>
+                      <div className="mt-0.5 text-base sm:text-lg font-bold text-blue-700 dark:text-blue-400 tabular-nums">
+                        {formatCurrency(acc.remainingLimit, acc.currency)}
+                      </div>
+                      <div className="mt-0.5 text-[10px] text-blue-600/80 dark:text-blue-300/80 tabular-nums">
+                        {Math.max(0, 100 - pct)}% remaining
+                      </div>
+                    </div>
+
+                    <div className="col-span-3">
+                      <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 mb-1.5">
+                        <span>Budget utilization</span>
+                        <span className="tabular-nums font-mono font-semibold text-slate-700 dark:text-slate-300">
+                          {pct}% used · {formatCurrency(Math.max(0, acc.remainingLimit), acc.currency)} left
+                        </span>
+                      </div>
+                      <div className="h-2 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                        <div
+                          className={`h-full rounded-full transition-all ${
+                            pct >= 90
+                              ? 'bg-gradient-to-r from-amber-500 to-orange-500'
+                              : 'bg-gradient-to-r from-[#1877F2] to-indigo-500'
+                          }`}
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Right: Actions */}
+                  <div className="flex flex-wrap items-center gap-2 xl:w-[360px] xl:justify-end shrink-0">
+                    {canManageAccounts && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAdjustMode('delta');
+                            setAdjustAmount('');
+                            setAdjustNotes('');
+                            setModal({ type: 'adjust', account: acc, action: 'Increase' });
+                          }}
+                          className="inline-flex items-center gap-1 rounded-xl bg-blue-600 px-3 py-2 text-xs font-semibold text-white hover:bg-blue-700 whitespace-nowrap transition-colors"
+                        >
+                          <ArrowUpRight className="h-3.5 w-3.5" />
+                          Increase Limit
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAdjustMode('delta');
+                            setAdjustAmount('');
+                            setAdjustNotes('');
+                            setModal({ type: 'adjust', account: acc, action: 'Decrease' });
+                          }}
+                          className="inline-flex items-center gap-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap transition-colors"
+                        >
+                          <ArrowDownRight className="h-3.5 w-3.5" />
+                          Decrease Limit
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAdjustMode('delta');
+                            setAdjustAmount('');
+                            setAdjustNotes('');
+                            setModal({ type: 'adjust', account: acc, action: 'Pull Back' });
+                          }}
+                          className="inline-flex items-center gap-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap transition-colors"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" />
+                          Pull Back
+                        </button>
+                      </>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => setHistoryAccountId(acc.id)}
+                      className="inline-flex items-center gap-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap transition-colors"
+                    >
+                      <History className="h-3.5 w-3.5" />
+                      History
+                    </button>
+
+                    {canShareLinks && (
+                      <button
+                        type="button"
+                        onClick={() => setModal({ type: 'share', account: acc })}
+                        className="inline-flex items-center gap-1 rounded-xl border border-blue-200 dark:border-blue-800/70 bg-blue-50 dark:bg-blue-950/60 px-3 py-2 text-xs font-semibold text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/70 whitespace-nowrap transition-colors"
+                      >
+                        <Link2 className="h-3.5 w-3.5" />
+                        Share Link {accountShareCount > 0 ? `(${accountShareCount})` : ''}
+                      </button>
+                    )}
+
+                    {canManageAccounts && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => handleSyncSingleMeta(acc)}
+                          disabled={syncingId === acc.id}
+                          title="Refresh from Meta API"
+                          className="inline-flex items-center gap-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-2 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700"
+                        >
+                          <RefreshCw className={`h-3.5 w-3.5 ${syncingId === acc.id ? 'animate-spin' : ''}`} />
+                        </button>
+
+                        <select
+                          value={acc.status}
+                          onChange={(e) => updateAdAccountStatus(acc, e.target.value as AccountStatus)}
+                          aria-label="Account status"
+                          className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200"
+                        >
+                          <option value="Active">Active</option>
+                          <option value="In Review">In Review</option>
+                          <option value="Disabled">Disabled</option>
+                        </select>
+
+                        <button
+                          type="button"
+                          onClick={() => handleToggleDesignated(acc)}
+                          title={
+                            acc.isDesignatedCampaignAccount
+                              ? 'Designated for Ad Campaign Service'
+                              : 'Mark as Designated Campaign Account'
+                          }
+                          className={`rounded-xl border p-2 transition-colors ${
+                            acc.isDesignatedCampaignAccount
+                              ? 'border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400'
+                              : 'border-slate-200 dark:border-slate-700 text-slate-400 dark:text-slate-500 hover:text-slate-700 dark:hover:text-slate-200'
+                          }`}
+                        >
+                          <Star className="h-3.5 w-3.5" />
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (window.confirm(`Remove Ad Account "${acc.accountName}"?`)) {
+                              void deleteAdAccount(acc);
+                            }
+                          }}
+                          title="Remove Ad Account"
+                          className="rounded-xl border border-slate-200 dark:border-slate-700 p-2 text-slate-400 dark:text-slate-500 hover:border-red-200 dark:hover:border-red-800 hover:text-red-600 dark:hover:text-red-400 transition-colors"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Modal: Add Ad Account */}
+      {modal?.type === 'add' && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-4">
+          <form
+            onSubmit={handleCreateManualAccount}
+            className="w-full max-w-lg rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-2xl space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-lg font-bold text-slate-900 dark:text-white">Add New Ad Account</h3>
+              <button
+                type="button"
+                onClick={() => setModal(null)}
+                className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            {clients.length > 0 && (
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Select Existing Client (Optional)
+                </label>
+                <select
+                  value={formClientId}
+                  onChange={(e) => {
+                    const id = e.target.value;
+                    setFormClientId(id);
+                    const found = clients.find((c) => c.id === id);
+                    if (found) setFormClientName(found.name);
+                  }}
+                  className={inputCls}
+                >
+                  <option value="">Custom Client Name</option>
+                  {clients.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Client Name *</label>
+              <input
+                required
+                type="text"
+                value={formClientName}
+                onChange={(e) => setFormClientName(e.target.value)}
+                placeholder="e.g. Zarvi Studio"
+                className={inputCls}
+              />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Ad Account Name *</label>
+                <input
+                  required
+                  type="text"
+                  value={formAccountName}
+                  onChange={(e) => setFormAccountName(e.target.value)}
+                  placeholder="e.g. EM_Century Centre"
+                  className={inputCls}
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Meta Ad Account ID *</label>
+                <input
+                  required
+                  type="text"
+                  value={formMetaId}
+                  onChange={(e) => setFormMetaId(e.target.value)}
+                  placeholder="e.g. act_1093847561"
+                  className={`${inputCls} font-mono`}
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Initial Spending Limit (USD) *
+                </label>
+                <input
+                  required
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  value={formLimit}
+                  onChange={(e) => setFormLimit(e.target.value)}
+                  className={`${inputCls} tabular-nums`}
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Current Amount Spent (USD)
+                </label>
+                <input
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  value={formSpent}
+                  onChange={(e) => setFormSpent(e.target.value)}
+                  className={`${inputCls} tabular-nums`}
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Account Notes</label>
+              <textarea
+                rows={2}
+                value={formNotes}
+                onChange={(e) => setFormNotes(e.target.value)}
+                placeholder="Billing cycle, internal allocation notes…"
+                className={inputCls}
+              />
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setModal(null)}
+                className="rounded-xl border border-slate-200 dark:border-slate-700 px-4 py-2 text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={formBusy}
+                className="rounded-xl bg-blue-600 px-5 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
+              >
+                {formBusy ? 'Saving…' : 'Save Ad Account'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Modal: Ad Account ID Import (Meta API) */}
+      {modal?.type === 'import' && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-4">
+          <form
+            onSubmit={handleImportMetaAccount}
+            className="w-full max-w-lg rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-2xl space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-lg font-bold text-slate-900 dark:text-white">Ad Account ID Import</h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Retrieve live account details via official Meta Marketing API
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setModal(null)}
+                className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Meta Ad Account ID *</label>
+              <input
+                required
+                type="text"
+                value={importMetaId}
+                onChange={(e) => setImportMetaId(e.target.value)}
+                placeholder="e.g. act_123456789012345 or 123456789012345"
+                className={`${inputCls} font-mono`}
+              />
+            </div>
+
+            {clients.length > 0 && (
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Assign Client (Optional)
+                </label>
+                <select
+                  value={importClientId}
+                  onChange={(e) => {
+                    const id = e.target.value;
+                    setImportClientId(id);
+                    const found = clients.find((c) => c.id === id);
+                    if (found) setImportClientName(found.name);
+                  }}
+                  className={inputCls}
+                >
+                  <option value="">Use custom client label</option>
+                  {clients.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Client Label</label>
+              <input
+                type="text"
+                value={importClientName}
+                onChange={(e) => setImportClientName(e.target.value)}
+                placeholder="Defaults to Meta Account Name if left blank"
+                className={inputCls}
+              />
+            </div>
+
+            <div className="rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 p-3 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+              Retrieves Account Name, ID, Status, Currency, Spend Cap, Lifetime Spend, Today &amp; Monthly Spend using your server-side <code className="font-mono">META_ACCESS_TOKEN</code>.
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setModal(null)}
+                className="rounded-xl border border-slate-200 dark:border-slate-700 px-4 py-2 text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={formBusy}
+                className="inline-flex items-center gap-2 rounded-xl bg-blue-600 px-5 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
+              >
+                <UploadCloud className="h-4 w-4" />
+                {formBusy ? 'Importing…' : 'Import Data'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Modal: Increase / Decrease / Pull Back */}
+      {modal?.type === 'adjust' && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-4">
+          <form
+            onSubmit={handleSubmitAdjustment}
+            className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-2xl space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-lg font-bold text-slate-900 dark:text-white">
+                  {modal.action === 'Pull Back' ? 'Pull Back Budget' : `${modal.action} Spending Limit`}
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {modal.account.accountName} · {modal.account.clientName}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setModal(null)}
+                className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-3 gap-3 rounded-xl bg-slate-50 dark:bg-slate-800/70 p-3.5 text-xs">
+              <div>
+                <div className="text-slate-500 dark:text-slate-400">Current Limit</div>
+                <div className="mt-0.5 font-bold text-slate-900 dark:text-white tabular-nums">
+                  {formatCurrency(modal.account.spendingLimit)}
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-500 dark:text-slate-400">Spent</div>
+                <div className="mt-0.5 font-bold text-slate-800 dark:text-slate-200 tabular-nums">
+                  {formatCurrency(modal.account.amountSpent)}
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-500 dark:text-slate-400">Remaining</div>
+                <div className="mt-0.5 font-bold text-blue-700 dark:text-blue-400 tabular-nums">
+                  {formatCurrency(modal.account.remainingLimit)}
+                </div>
+              </div>
+            </div>
+
+            {modal.action !== 'Pull Back' && (
+              <div className="flex rounded-xl bg-slate-100 dark:bg-slate-800 p-1">
+                <button
+                  type="button"
+                  onClick={() => setAdjustMode('delta')}
+                  className={`flex-1 rounded-lg py-1.5 text-xs font-semibold transition-colors ${
+                    adjustMode === 'delta'
+                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  {modal.action} By Amount
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAdjustMode('absolute')}
+                  className={`flex-1 rounded-lg py-1.5 text-xs font-semibold transition-colors ${
+                    adjustMode === 'absolute'
+                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  Set New Total Limit
+                </button>
+              </div>
+            )}
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                {modal.action === 'Pull Back'
+                  ? 'Amount to Pull Back (USD)'
+                  : adjustMode === 'delta'
+                    ? `Adjustment Amount (USD)`
+                    : 'New Spending Limit (USD)'}
+              </label>
+              <input
+                required
+                type="number"
+                min="0.01"
+                step="0.01"
+                max={modal.action === 'Pull Back' ? Math.max(0.01, modal.account.remainingLimit) : undefined}
+                value={adjustAmount}
+                onChange={(e) => setAdjustAmount(e.target.value)}
+                placeholder="e.g. 200"
+                className={`${inputCls} tabular-nums`}
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Reason / Audit Note</label>
+              <input
+                type="text"
+                value={adjustNotes}
+                onChange={(e) => setAdjustNotes(e.target.value)}
+                placeholder="Optional note recorded in permanent history"
+                className={inputCls}
+              />
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setModal(null)}
+                className="rounded-xl border border-slate-200 dark:border-slate-700 px-4 py-2 text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={formBusy}
+                className="rounded-xl bg-blue-600 px-5 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
+              >
+                {formBusy ? 'Updating…' : `Confirm ${modal.action}`}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Modal: Share Link Manager */}
+      <ShareLinkModal
+        open={modal?.type === 'share'}
+        onClose={() => setModal(null)}
+        linkType="ad_account"
+        targetId={modal?.type === 'share' ? modal.account.id : ''}
+        targetName={modal?.type === 'share' ? modal.account.accountName : ''}
+        clientName={modal?.type === 'share' ? modal.account.clientName : ''}
+        existingLinks={sharedLinks}
+      />
+    </div>
+  );
+};

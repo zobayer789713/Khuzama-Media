@@ -1,0 +1,634 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: deny everything by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Reusable Security Primitives ---
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() &&
+        request.auth.token.email_verified == true &&
+        ('email' in request.auth.token) &&
+        request.auth.token.email is string;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidEmailId(id) {
+      return id is string &&
+        id.size() >= 3 &&
+        id.size() <= 200 &&
+        id.matches('^[a-z0-9._%+\\-]+@[a-z0-9.\\-]+\\.[a-z]{2,}$');
+    }
+
+    function isValidShareToken(token) {
+      return token is string && token.size() >= 24 && token.size() <= 128 && token.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isSuperAdmin() {
+      return isVerifiedUser() && request.auth.token.email.lower() == 'hridoy.az789@gmail.com';
+    }
+
+    function hasTeamUserDoc() {
+      return isVerifiedUser() &&
+        exists(/databases/$(database)/documents/team_users/$(request.auth.token.email.lower()));
+    }
+
+    function teamUserData() {
+      return get(/databases/$(database)/documents/team_users/$(request.auth.token.email.lower())).data;
+    }
+
+    function isActiveTeamUser() {
+      return hasTeamUserDoc() && teamUserData().status == 'Active';
+    }
+
+    function hasPerm(permKey) {
+      return isSuperAdmin() || (
+        isActiveTeamUser() && (
+          teamUserData().role == 'admin' ||
+          (teamUserData().permissions is map &&
+            permKey in teamUserData().permissions &&
+            teamUserData().permissions[permKey] == true)
+        )
+      );
+    }
+
+    function isAdmin() {
+      return isSuperAdmin() || (
+        isActiveTeamUser() && teamUserData().role == 'admin'
+      ) || (
+        isVerifiedUser() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isOptionalString(data, key, maxLen) {
+      return !(key in data) || data[key] == null || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isOptionalNumber(data, key) {
+      return !(key in data) || data[key] == null || (data[key] is number);
+    }
+
+    function isOptionalNonNegativeNumber(data, key) {
+      return !(key in data) || data[key] == null || (data[key] is number && data[key] >= 0);
+    }
+
+    function isOptionalTimestamp(data, key) {
+      return !(key in data) || data[key] == null || (data[key] is timestamp);
+    }
+
+    // --- Validation Helpers ---
+    function isValidAdminUser(data) {
+      return data.keys().hasAll(['uid', 'email', 'role', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'createdAt']) &&
+        isValidId(data.uid) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
+        data.role == 'admin' &&
+        isOptionalString(data, 'displayName', 120) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidPermissionsMap(perms) {
+      return perms is map &&
+        perms.keys().hasAll([
+          'viewDashboard', 'viewAdAccounts', 'manageAdAccounts',
+          'viewCampaigns', 'manageCampaigns', 'manageClients',
+          'manageShareLinks', 'viewActivityLogs', 'manageUsers'
+        ]) &&
+        perms.keys().hasOnly([
+          'viewDashboard', 'viewAdAccounts', 'manageAdAccounts',
+          'viewCampaigns', 'manageCampaigns', 'manageClients',
+          'manageShareLinks', 'viewActivityLogs', 'manageUsers'
+        ]) &&
+        perms.viewDashboard is bool &&
+        perms.viewAdAccounts is bool &&
+        perms.manageAdAccounts is bool &&
+        perms.viewCampaigns is bool &&
+        perms.manageCampaigns is bool &&
+        perms.manageClients is bool &&
+        perms.manageShareLinks is bool &&
+        perms.viewActivityLogs is bool &&
+        perms.manageUsers is bool;
+    }
+
+    function isValidTeamUser(data) {
+      return data.keys().hasAll([
+          'id', 'email', 'displayName', 'role', 'status',
+          'permissions', 'createdByEmail', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'email', 'displayName', 'role', 'status',
+          'permissions', 'notes', 'uid', 'lastLoginAt',
+          'createdByEmail', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidEmailId(data.id) &&
+        isValidEmailId(data.email) &&
+        data.id == data.email &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
+        data.role in ['admin', 'manager', 'analyst', 'viewer', 'custom'] &&
+        data.status in ['Active', 'Suspended'] &&
+        isValidPermissionsMap(data.permissions) &&
+        isOptionalString(data, 'notes', 500) &&
+        isOptionalString(data, 'uid', 128) &&
+        isOptionalTimestamp(data, 'lastLoginAt') &&
+        data.createdByEmail is string && data.createdByEmail.size() >= 3 && data.createdByEmail.size() <= 200 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidClient(data) {
+      return data.keys().hasAll(['id', 'name', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'name', 'phone', 'email', 'notes', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 140 &&
+        isOptionalString(data, 'phone', 40) &&
+        isOptionalString(data, 'email', 200) &&
+        isOptionalString(data, 'notes', 2000) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAdAccount(data) {
+      return data.keys().hasAll([
+          'id', 'clientName', 'accountName', 'metaAccountId', 'status',
+          'spendingLimit', 'amountSpent', 'remainingLimit', 'budgetEditsCount',
+          'sourceType', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'clientId', 'clientName', 'accountName', 'metaAccountId', 'status',
+          'currency', 'spendingLimit', 'amountSpent', 'remainingLimit',
+          'spentToday', 'spentThisMonth', 'budgetEditsCount', 'sourceType',
+          'metaActualSpendCap', 'isDesignatedCampaignAccount',
+          'dollarBuyingRate', 'dollarSellingRate',
+          'notes', 'timezoneName', 'lastSyncedAt', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isOptionalString(data, 'clientId', 128) &&
+        data.clientName is string && data.clientName.size() >= 1 && data.clientName.size() <= 140 &&
+        data.accountName is string && data.accountName.size() >= 1 && data.accountName.size() <= 160 &&
+        data.metaAccountId is string && data.metaAccountId.size() >= 1 && data.metaAccountId.size() <= 80 &&
+        data.status in ['Active', 'Disabled', 'In Review'] &&
+        isOptionalString(data, 'currency', 10) &&
+        data.spendingLimit is number && data.spendingLimit >= 0 &&
+        data.amountSpent is number && data.amountSpent >= 0 &&
+        data.remainingLimit is number &&
+        isOptionalNumber(data, 'spentToday') &&
+        isOptionalNumber(data, 'spentThisMonth') &&
+        data.budgetEditsCount is number && data.budgetEditsCount >= 0 &&
+        data.sourceType in ['meta_api', 'manual'] &&
+        isOptionalNumber(data, 'metaActualSpendCap') &&
+        (!('isDesignatedCampaignAccount' in data) || data.isDesignatedCampaignAccount is bool) &&
+        isOptionalNonNegativeNumber(data, 'dollarBuyingRate') &&
+        isOptionalNonNegativeNumber(data, 'dollarSellingRate') &&
+        isOptionalString(data, 'notes', 2000) &&
+        isOptionalString(data, 'timezoneName', 80) &&
+        isOptionalTimestamp(data, 'lastSyncedAt') &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSpendingHistory(data) {
+      return data.keys().hasAll([
+          'id', 'accountId', 'accountName', 'clientName', 'previousLimit',
+          'newLimit', 'deltaAmount', 'updateType', 'syncMode',
+          'adminEmail', 'adminUid', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'accountId', 'accountName', 'clientName', 'previousLimit',
+          'newLimit', 'deltaAmount', 'updateType', 'syncMode',
+          'adminEmail', 'adminUid', 'notes', 'createdAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.accountId) &&
+        data.accountName is string && data.accountName.size() >= 1 && data.accountName.size() <= 160 &&
+        data.clientName is string && data.clientName.size() >= 1 && data.clientName.size() <= 140 &&
+        data.previousLimit is number &&
+        data.newLimit is number &&
+        data.deltaAmount is number &&
+        data.updateType in ['Initial', 'Increase', 'Decrease', 'Pull Back', 'Meta Sync'] &&
+        data.syncMode in ['meta_api', 'internal_allocation'] &&
+        data.adminEmail is string && data.adminEmail.size() >= 3 && data.adminEmail.size() <= 200 &&
+        isValidId(data.adminUid) &&
+        data.adminUid == request.auth.uid &&
+        isOptionalString(data, 'notes', 1000) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidFacebookPage(data) {
+      return data.keys().hasAll(['id', 'pageName', 'clientName', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'id', 'metaPageId', 'pageName', 'profileImageUrl', 'clientId',
+          'clientName', 'designatedAccountId', 'notes', 'lastSyncedAt',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isOptionalString(data, 'metaPageId', 80) &&
+        data.pageName is string && data.pageName.size() >= 1 && data.pageName.size() <= 160 &&
+        isOptionalString(data, 'profileImageUrl', 500) &&
+        isOptionalString(data, 'clientId', 128) &&
+        data.clientName is string && data.clientName.size() >= 1 && data.clientName.size() <= 140 &&
+        isOptionalString(data, 'designatedAccountId', 128) &&
+        isOptionalString(data, 'notes', 1000) &&
+        isOptionalTimestamp(data, 'lastSyncedAt') &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCampaign(data) {
+      return data.keys().hasAll([
+          'id', 'pageId', 'pageName', 'campaignName', 'status', 'objective',
+          'budget', 'amountSpent', 'impressions', 'reach', 'clicks',
+          'results', 'costPerResult', 'sourceType', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'pageId', 'pageName', 'adAccountId', 'metaCampaignId',
+          'campaignName', 'status', 'objective', 'budget', 'budgetType',
+          'amountSpent', 'impressions', 'reach', 'clicks', 'linkClicks',
+          'messagingConversations', 'leads', 'purchases', 'purchaseValue',
+          'results', 'costPerResult', 'cpm', 'cpc', 'ctr', 'roas',
+          'startDate', 'endDate', 'dailySeries',
+          'dollarBuyingRate', 'dollarSellingRate',
+          'sourceType', 'lastSyncedAt', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.pageId) &&
+        data.pageName is string && data.pageName.size() >= 1 && data.pageName.size() <= 160 &&
+        isOptionalString(data, 'adAccountId', 128) &&
+        isOptionalString(data, 'metaCampaignId', 80) &&
+        data.campaignName is string && data.campaignName.size() >= 1 && data.campaignName.size() <= 200 &&
+        data.status in ['Active', 'Paused', 'Completed'] &&
+        data.objective is string && data.objective.size() >= 1 && data.objective.size() <= 100 &&
+        data.budget is number && data.budget >= 0 &&
+        (!('budgetType' in data) || data.budgetType in ['daily', 'lifetime']) &&
+        data.amountSpent is number && data.amountSpent >= 0 &&
+        data.impressions is number && data.impressions >= 0 &&
+        data.reach is number && data.reach >= 0 &&
+        data.clicks is number && data.clicks >= 0 &&
+        isOptionalNumber(data, 'linkClicks') &&
+        isOptionalNumber(data, 'messagingConversations') &&
+        isOptionalNumber(data, 'leads') &&
+        isOptionalNumber(data, 'purchases') &&
+        isOptionalNumber(data, 'purchaseValue') &&
+        data.results is number && data.results >= 0 &&
+        data.costPerResult is number && data.costPerResult >= 0 &&
+        isOptionalNumber(data, 'cpm') &&
+        isOptionalNumber(data, 'cpc') &&
+        isOptionalNumber(data, 'ctr') &&
+        isOptionalNumber(data, 'roas') &&
+        isOptionalString(data, 'startDate', 40) &&
+        isOptionalString(data, 'endDate', 40) &&
+        (!('dailySeries' in data) || (data.dailySeries is list && data.dailySeries.size() <= 90 && (data.dailySeries.size() == 0 || data.dailySeries[0] is map))) &&
+        isOptionalNonNegativeNumber(data, 'dollarBuyingRate') &&
+        isOptionalNonNegativeNumber(data, 'dollarSellingRate') &&
+        data.sourceType in ['meta_api', 'manual'] &&
+        isOptionalTimestamp(data, 'lastSyncedAt') &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspacePricing(data) {
+      return data.keys().hasAll([
+          'id', 'defaultBuyingRate', 'defaultSellingRate', 'currencyCode', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'defaultBuyingRate', 'defaultSellingRate',
+          'campaignBuyingRate', 'campaignSellingRate',
+          'currencyCode', 'updatedByEmail', 'updatedAt'
+        ]) &&
+        data.id == 'pricing' &&
+        data.defaultBuyingRate is number && data.defaultBuyingRate >= 0 &&
+        data.defaultSellingRate is number && data.defaultSellingRate >= 0 &&
+        isOptionalNonNegativeNumber(data, 'campaignBuyingRate') &&
+        isOptionalNonNegativeNumber(data, 'campaignSellingRate') &&
+        data.currencyCode is string && data.currencyCode.size() >= 1 && data.currencyCode.size() <= 10 &&
+        isOptionalString(data, 'updatedByEmail', 200) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSharedLink(data) {
+      return data.keys().hasAll([
+          'id', 'token', 'linkType', 'targetId', 'targetName',
+          'isActive', 'createdByEmail', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'token', 'linkType', 'targetId', 'targetName',
+          'clientName', 'isActive', 'expiresAt', 'createdByEmail',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidShareToken(data.token) &&
+        data.linkType in ['ad_account', 'campaign_report'] &&
+        isValidId(data.targetId) &&
+        data.targetName is string && data.targetName.size() >= 1 && data.targetName.size() <= 160 &&
+        isOptionalString(data, 'clientName', 140) &&
+        data.isActive is bool &&
+        isOptionalTimestamp(data, 'expiresAt') &&
+        data.createdByEmail is string && data.createdByEmail.size() >= 3 && data.createdByEmail.size() <= 200 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSharedSnapshot(data) {
+      return data.keys().hasAll(['token', 'linkType', 'targetId', 'isActive', 'payload', 'updatedAt']) &&
+        data.keys().hasOnly(['token', 'linkType', 'targetId', 'isActive', 'expiresAt', 'payload', 'updatedAt']) &&
+        isValidShareToken(data.token) &&
+        data.linkType in ['ad_account', 'campaign_report'] &&
+        isValidId(data.targetId) &&
+        data.isActive is bool &&
+        isOptionalTimestamp(data, 'expiresAt') &&
+        data.payload is map &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasAll(['id', 'type', 'title', 'message', 'isRead', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'type', 'title', 'message', 'targetType', 'targetId', 'isRead', 'createdAt']) &&
+        isValidId(data.id) &&
+        data.type in ['limit_updated', 'account_added', 'status_changed', 'campaign_detected', 'campaign_paused', 'campaign_completed', 'sync_failed'] &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 160 &&
+        data.message is string && data.message.size() >= 1 && data.message.size() <= 500 &&
+        isOptionalString(data, 'targetType', 60) &&
+        isOptionalString(data, 'targetId', 128) &&
+        data.isRead is bool &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidActivityLog(data) {
+      return data.keys().hasAll([
+          'id', 'action', 'actorEmail', 'actorUid', 'targetType',
+          'targetName', 'details', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'action', 'actorEmail', 'actorUid', 'targetType',
+          'targetId', 'targetName', 'details', 'createdAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.action is string && data.action.size() >= 1 && data.action.size() <= 100 &&
+        data.actorEmail is string && data.actorEmail.size() >= 3 && data.actorEmail.size() <= 200 &&
+        isValidId(data.actorUid) &&
+        data.actorUid == request.auth.uid &&
+        data.targetType is string && data.targetType.size() >= 1 && data.targetType.size() <= 60 &&
+        isOptionalString(data, 'targetId', 128) &&
+        data.targetName is string && data.targetName.size() >= 1 && data.targetName.size() <= 160 &&
+        data.details is string && data.details.size() >= 1 && data.details.size() <= 1000 &&
+        data.createdAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+    match /admins/{uid} {
+      allow get: if isSignedIn() && isValidId(uid) && (request.auth.uid == uid || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidId(uid) && isValidAdminUser(incoming()) && incoming().createdAt == request.time;
+      allow update: if isAdmin() && isValidId(uid) && isValidAdminUser(incoming()) && incoming().createdAt == existing().createdAt;
+      allow delete: if false;
+    }
+
+    match /team_users/{emailId} {
+      allow get: if (isVerifiedUser() && isValidEmailId(emailId) && request.auth.token.email.lower() == emailId) ||
+        (isValidEmailId(emailId) && hasPerm('manageUsers'));
+      allow list: if hasPerm('manageUsers');
+      allow create: if hasPerm('manageUsers') &&
+        isValidEmailId(emailId) &&
+        isValidTeamUser(incoming()) &&
+        incoming().id == emailId &&
+        incoming().email == emailId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidEmailId(emailId) &&
+        isValidTeamUser(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().email == existing().email &&
+        incoming().createdByEmail == existing().createdByEmail &&
+        incoming().createdAt == existing().createdAt && (
+          (
+            hasPerm('manageUsers') &&
+            (emailId != 'hridoy.az789@gmail.com' || isSuperAdmin()) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'displayName', 'role', 'status', 'permissions', 'notes', 'updatedAt'
+            ]) &&
+            incoming().updatedAt == request.time
+          ) || (
+            isVerifiedUser() &&
+            request.auth.token.email.lower() == emailId &&
+            existing().status == 'Active' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['uid', 'lastLoginAt']) &&
+            incoming().uid == request.auth.uid &&
+            incoming().lastLoginAt == request.time
+          )
+        );
+      allow delete: if hasPerm('manageUsers') &&
+        isValidEmailId(emailId) &&
+        emailId != 'hridoy.az789@gmail.com';
+    }
+
+    match /clients/{clientId} {
+      allow get: if isValidId(clientId) && (
+        hasPerm('manageClients') || hasPerm('viewDashboard') ||
+        hasPerm('viewAdAccounts') || hasPerm('manageAdAccounts') ||
+        hasPerm('viewCampaigns') || hasPerm('manageCampaigns')
+      );
+      allow list: if hasPerm('manageClients') || hasPerm('viewDashboard') ||
+        hasPerm('viewAdAccounts') || hasPerm('manageAdAccounts') ||
+        hasPerm('viewCampaigns') || hasPerm('manageCampaigns');
+      allow create: if hasPerm('manageClients') && isValidId(clientId) && isValidClient(incoming()) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if hasPerm('manageClients') && isValidId(clientId) && isValidClient(incoming()) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'phone', 'email', 'notes', 'updatedAt']) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if hasPerm('manageClients') && isValidId(clientId);
+    }
+
+    match /ad_accounts/{accountId} {
+      allow get: if isValidId(accountId) && (
+        hasPerm('viewAdAccounts') || hasPerm('manageAdAccounts') ||
+        hasPerm('viewDashboard') || hasPerm('viewCampaigns') || hasPerm('manageCampaigns')
+      );
+      allow list: if hasPerm('viewAdAccounts') || hasPerm('manageAdAccounts') ||
+        hasPerm('viewDashboard') || hasPerm('viewCampaigns') || hasPerm('manageCampaigns');
+      allow create: if hasPerm('manageAdAccounts') && isValidId(accountId) && isValidAdAccount(incoming()) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isValidId(accountId) && isValidAdAccount(incoming()) && (
+        (
+          hasPerm('manageAdAccounts') &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'clientId', 'clientName', 'accountName', 'metaAccountId', 'status',
+            'currency', 'spendingLimit', 'amountSpent', 'remainingLimit',
+            'spentToday', 'spentThisMonth', 'budgetEditsCount', 'sourceType',
+            'metaActualSpendCap', 'isDesignatedCampaignAccount',
+            'dollarBuyingRate', 'dollarSellingRate',
+            'notes', 'timezoneName', 'lastSyncedAt', 'updatedAt'
+          ])
+        ) || (
+          hasPerm('manageCampaigns') &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['dollarBuyingRate', 'dollarSellingRate', 'updatedAt'])
+        ) || (
+          hasPerm('manageClients') &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['clientId', 'clientName', 'updatedAt'])
+        )
+      ) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if hasPerm('manageAdAccounts') && isValidId(accountId);
+    }
+
+    match /spending_history/{historyId} {
+      allow get: if isValidId(historyId) && (hasPerm('viewAdAccounts') || hasPerm('manageAdAccounts') || hasPerm('viewDashboard'));
+      allow list: if hasPerm('viewAdAccounts') || hasPerm('manageAdAccounts') || hasPerm('viewDashboard');
+      allow create: if hasPerm('manageAdAccounts') && isValidId(historyId) && isValidSpendingHistory(incoming()) && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    match /facebook_pages/{pageId} {
+      allow get: if isValidId(pageId) && (
+        hasPerm('viewCampaigns') || hasPerm('manageCampaigns') ||
+        hasPerm('viewDashboard') || hasPerm('manageClients')
+      );
+      allow list: if hasPerm('viewCampaigns') || hasPerm('manageCampaigns') ||
+        hasPerm('viewDashboard') || hasPerm('manageClients');
+      allow create: if hasPerm('manageCampaigns') && isValidId(pageId) && isValidFacebookPage(incoming()) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isValidId(pageId) && isValidFacebookPage(incoming()) && (
+        (
+          hasPerm('manageCampaigns') &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'metaPageId', 'pageName', 'profileImageUrl', 'clientId',
+            'clientName', 'designatedAccountId', 'notes', 'lastSyncedAt', 'updatedAt'
+          ])
+        ) || (
+          hasPerm('manageClients') &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['clientId', 'clientName', 'updatedAt'])
+        )
+      ) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if hasPerm('manageCampaigns') && isValidId(pageId);
+    }
+
+    match /campaigns/{campaignId} {
+      allow get: if isValidId(campaignId) && (
+        hasPerm('viewCampaigns') || hasPerm('manageCampaigns') ||
+        hasPerm('viewDashboard') || hasPerm('manageAdAccounts')
+      );
+      allow list: if hasPerm('viewCampaigns') || hasPerm('manageCampaigns') ||
+        hasPerm('viewDashboard') || hasPerm('manageAdAccounts');
+      allow create: if hasPerm('manageCampaigns') && isValidId(campaignId) && isValidCampaign(incoming()) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isValidId(campaignId) && isValidCampaign(incoming()) && (
+        (
+          hasPerm('manageCampaigns') &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'pageId', 'pageName', 'adAccountId', 'metaCampaignId',
+            'campaignName', 'status', 'objective', 'budget', 'budgetType',
+            'amountSpent', 'impressions', 'reach', 'clicks', 'linkClicks',
+            'messagingConversations', 'leads', 'purchases', 'purchaseValue',
+            'results', 'costPerResult', 'cpm', 'cpc', 'ctr', 'roas',
+            'startDate', 'endDate', 'dailySeries',
+            'dollarBuyingRate', 'dollarSellingRate',
+            'sourceType', 'lastSyncedAt', 'updatedAt'
+          ])
+        ) || (
+          hasPerm('manageAdAccounts') &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'dollarBuyingRate', 'dollarSellingRate', 'updatedAt'
+          ])
+        )
+      ) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if hasPerm('manageCampaigns') && isValidId(campaignId);
+    }
+
+    match /workspace_settings/{settingId} {
+      allow get: if isValidId(settingId) && (
+        hasPerm('viewDashboard') || hasPerm('viewAdAccounts') || hasPerm('manageAdAccounts') ||
+        hasPerm('viewCampaigns') || hasPerm('manageCampaigns')
+      );
+      allow list: if hasPerm('viewDashboard') || hasPerm('viewAdAccounts') || hasPerm('manageAdAccounts') ||
+        hasPerm('viewCampaigns') || hasPerm('manageCampaigns');
+      allow create: if (hasPerm('manageAdAccounts') || hasPerm('manageCampaigns')) &&
+        isValidId(settingId) &&
+        settingId == 'pricing' &&
+        isValidWorkspacePricing(incoming()) &&
+        incoming().updatedAt == request.time;
+      allow update: if (hasPerm('manageAdAccounts') || hasPerm('manageCampaigns')) &&
+        isValidId(settingId) &&
+        settingId == 'pricing' &&
+        isValidWorkspacePricing(incoming()) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'defaultBuyingRate', 'defaultSellingRate',
+          'campaignBuyingRate', 'campaignSellingRate',
+          'currencyCode', 'updatedByEmail', 'updatedAt'
+        ]) &&
+        incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    match /shared_links/{linkId} {
+      allow get: if isValidId(linkId) && (
+        hasPerm('manageShareLinks') || hasPerm('viewAdAccounts') || hasPerm('manageAdAccounts') ||
+        hasPerm('viewCampaigns') || hasPerm('manageCampaigns') || hasPerm('manageClients')
+      );
+      allow list: if hasPerm('manageShareLinks') || hasPerm('viewAdAccounts') || hasPerm('manageAdAccounts') ||
+        hasPerm('viewCampaigns') || hasPerm('manageCampaigns') || hasPerm('manageClients');
+      allow create: if hasPerm('manageShareLinks') && isValidId(linkId) && isValidSharedLink(incoming()) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if hasPerm('manageShareLinks') && isValidId(linkId) && isValidSharedLink(incoming()) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'token', 'targetName', 'clientName', 'isActive', 'expiresAt', 'updatedAt'
+        ]) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if hasPerm('manageShareLinks') && isValidId(linkId);
+    }
+
+    match /shared_snapshots/{shareToken} {
+      allow get: if isValidShareToken(shareToken) && (
+        hasPerm('manageShareLinks') || hasPerm('manageAdAccounts') || hasPerm('manageCampaigns') ||
+        (
+          resource != null &&
+          resource.data.isActive == true &&
+          (!('expiresAt' in resource.data) || resource.data.expiresAt == null || resource.data.expiresAt > request.time)
+        )
+      );
+      allow list: if hasPerm('manageShareLinks') || hasPerm('manageAdAccounts') || hasPerm('manageCampaigns');
+      allow create: if (hasPerm('manageShareLinks') || hasPerm('manageAdAccounts') || hasPerm('manageCampaigns')) &&
+        isValidShareToken(shareToken) && isValidSharedSnapshot(incoming()) && incoming().token == shareToken && incoming().updatedAt == request.time;
+      allow update: if (hasPerm('manageShareLinks') || hasPerm('manageAdAccounts') || hasPerm('manageCampaigns')) &&
+        isValidShareToken(shareToken) && isValidSharedSnapshot(incoming()) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['isActive', 'expiresAt', 'payload', 'updatedAt']) &&
+        incoming().updatedAt == request.time;
+      allow delete: if (hasPerm('manageShareLinks') || hasPerm('manageAdAccounts') || hasPerm('manageCampaigns')) && isValidShareToken(shareToken);
+    }
+
+    match /notifications/{notificationId} {
+      allow get: if isValidId(notificationId) && (hasPerm('viewActivityLogs') || hasPerm('viewDashboard'));
+      allow list: if hasPerm('viewActivityLogs') || hasPerm('viewDashboard');
+      allow create: if (isSuperAdmin() || isActiveTeamUser()) && isValidId(notificationId) && isValidNotification(incoming()) && incoming().createdAt == request.time;
+      allow update: if (hasPerm('viewActivityLogs') || isSuperAdmin()) && isValidId(notificationId) && isValidNotification(incoming()) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['isRead']) &&
+        incoming().createdAt == existing().createdAt;
+      allow delete: if (hasPerm('viewActivityLogs') || isSuperAdmin()) && isValidId(notificationId);
+    }
+
+    match /activity_logs/{logId} {
+      allow get: if isValidId(logId) && (hasPerm('viewActivityLogs') || hasPerm('viewDashboard'));
+      allow list: if hasPerm('viewActivityLogs') || hasPerm('viewDashboard');
+      allow create: if (isSuperAdmin() || isActiveTeamUser()) && isValidId(logId) && isValidActivityLog(incoming()) && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+  }
+}

@@ -1,0 +1,237 @@
+import type { AdAccount, Campaign, CampaignStatus, WorkspacePricing } from '../types';
+
+export const DEFAULT_BUYING_RATE = 122;
+export const DEFAULT_SELLING_RATE = 135;
+
+export interface TargetAccountRule {
+  label: string;
+  nameTokens: string[];
+  metaIds: string[];
+}
+
+export const TARGET_AD_ACCOUNTS: TargetAccountRule[] = [
+  {
+    label: 'Marhaba Food',
+    nameTokens: ['marhabafood'],
+    metaIds: [],
+  },
+  {
+    label: '3052_Bunonghar.Fox Pro',
+    nameTokens: ['3052bunongharfoxpro', '3052bunonghar'],
+    metaIds: [],
+  },
+  {
+    label: 'Style Bazar',
+    nameTokens: [],
+    metaIds: ['1780151276419080'],
+  },
+  {
+    label: '3051_Pasoori.Fox Pro',
+    nameTokens: ['3051pasoorifoxpro', '3051pasoori'],
+    metaIds: [],
+  },
+  {
+    label: 'Tasnim Business',
+    nameTokens: ['tasnimbusiness'],
+    metaIds: [],
+  },
+];
+
+export function normalizeAlphaNum(value?: string | null): string {
+  return (value || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
+}
+
+export function normalizeMetaAccountId(metaAccountId?: string | null): string {
+  return (metaAccountId || '').trim().toLowerCase().replace(/^act_/, '');
+}
+
+export function isTargetAdAccount(acc: { accountName?: string | null; metaAccountId?: string | null }): boolean {
+  const normId = normalizeMetaAccountId(acc.metaAccountId);
+  const normName = normalizeAlphaNum(acc.accountName);
+
+  return TARGET_AD_ACCOUNTS.some((rule) => {
+    if (normId && rule.metaIds.includes(normId)) return true;
+    if (normName && rule.nameTokens.some((tok) => normName === tok || normName.includes(tok))) {
+      return true;
+    }
+    return false;
+  });
+}
+
+function getTargetAccountOrder(acc: { accountName?: string | null; metaAccountId?: string | null }): number {
+  const normId = normalizeMetaAccountId(acc.metaAccountId);
+  const normName = normalizeAlphaNum(acc.accountName);
+  const idx = TARGET_AD_ACCOUNTS.findIndex((rule) => {
+    if (normId && rule.metaIds.includes(normId)) return true;
+    if (normName && rule.nameTokens.some((tok) => normName === tok || normName.includes(tok))) return true;
+    return false;
+  });
+  return idx === -1 ? 999 : idx;
+}
+
+export function filterAndDeduplicateTargetAccounts(accounts: AdAccount[]): AdAccount[] {
+  const matching = accounts.filter((a) => isTargetAdAccount(a));
+  const byKey = new Map<string, AdAccount>();
+
+  for (const acc of matching) {
+    const key = normalizeMetaAccountId(acc.metaAccountId) || normalizeAlphaNum(acc.accountName) || acc.id;
+    const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, acc);
+      continue;
+    }
+    // Prefer meta_api or more recently updated record
+    const existingScore =
+      (existing.sourceType === 'meta_api' ? 10 : 0) +
+      (existing.dollarSellingRate != null ? 5 : 0) +
+      (existing.isDesignatedCampaignAccount ? 3 : 0);
+    const nextScore =
+      (acc.sourceType === 'meta_api' ? 10 : 0) +
+      (acc.dollarSellingRate != null ? 5 : 0) +
+      (acc.isDesignatedCampaignAccount ? 3 : 0);
+    if (
+      nextScore > existingScore ||
+      (nextScore === existingScore && acc.updatedAt.getTime() > existing.updatedAt.getTime())
+    ) {
+      byKey.set(key, acc);
+    }
+  }
+
+  return Array.from(byKey.values()).sort((a, b) => getTargetAccountOrder(a) - getTargetAccountOrder(b));
+}
+
+export function findExtraNonTargetAccounts(accounts: AdAccount[]): AdAccount[] {
+  const kept = filterAndDeduplicateTargetAccounts(accounts);
+  const keptDocIds = new Set(kept.map((k) => k.id));
+  return accounts.filter((a) => !keptDocIds.has(a.id));
+}
+
+export function filterCampaignsForTargetAccounts(campaigns: Campaign[], allAccounts: AdAccount[]): Campaign[] {
+  if (allAccounts.length === 0) return campaigns;
+  const keptAccounts = filterAndDeduplicateTargetAccounts(allAccounts);
+  const keptIds = new Set<string>();
+  for (const a of keptAccounts) {
+    keptIds.add(a.id.toLowerCase());
+    if (a.metaAccountId) {
+      keptIds.add(a.metaAccountId.toLowerCase());
+      keptIds.add(normalizeMetaAccountId(a.metaAccountId));
+      keptIds.add(`act_${normalizeMetaAccountId(a.metaAccountId)}`);
+    }
+  }
+
+  const excludedIds = new Set<string>();
+  for (const a of allAccounts) {
+    if (!isTargetAdAccount(a) && a.metaAccountId) {
+      excludedIds.add(a.metaAccountId.toLowerCase());
+      excludedIds.add(normalizeMetaAccountId(a.metaAccountId));
+      excludedIds.add(`act_${normalizeMetaAccountId(a.metaAccountId)}`);
+    }
+  }
+
+  return campaigns.filter((c) => {
+    const rawAccId = (c.adAccountId || '').trim().toLowerCase();
+    if (!rawAccId) return true;
+    const normAccId = normalizeMetaAccountId(rawAccId);
+    if (keptIds.has(rawAccId) || keptIds.has(normAccId)) return true;
+    if (excludedIds.has(rawAccId) || excludedIds.has(normAccId)) return false;
+    // Also exclude if it doesn't belong to any of the 5 kept accounts when kept accounts are loaded
+    if (keptAccounts.length > 0 && rawAccId.startsWith('act_')) return false;
+    return true;
+  });
+}
+
+const CAMPAIGN_STATUS_PRIORITY: Record<CampaignStatus, number> = {
+  Active: 0,
+  Paused: 1,
+  Completed: 2,
+};
+
+export function sortCampaignsByPriority<
+  T extends { status: CampaignStatus; updatedAt?: Date | string | null; startDate?: string | null }
+>(list: T[]): T[] {
+  return [...list].sort((a, b) => {
+    const pa = CAMPAIGN_STATUS_PRIORITY[a.status] ?? 1;
+    const pb = CAMPAIGN_STATUS_PRIORITY[b.status] ?? 1;
+    if (pa !== pb) return pa - pb;
+    const ta = a.updatedAt ? new Date(a.updatedAt).getTime() : 0;
+    const tb = b.updatedAt ? new Date(b.updatedAt).getTime() : 0;
+    if (tb !== ta) return tb - ta;
+    return (b.startDate || '').localeCompare(a.startDate || '');
+  });
+}
+
+export function findAccountForCampaign(
+  campaign: Pick<Campaign, 'adAccountId'>,
+  accounts: AdAccount[]
+): AdAccount | undefined {
+  const raw = (campaign.adAccountId || '').trim().toLowerCase();
+  if (!raw) return undefined;
+  const norm = normalizeMetaAccountId(raw);
+  return accounts.find(
+    (a) =>
+      a.id.toLowerCase() === raw ||
+      a.metaAccountId.toLowerCase() === raw ||
+      normalizeMetaAccountId(a.metaAccountId) === norm
+  );
+}
+
+export function resolveAccountRates(
+  account: Pick<AdAccount, 'dollarBuyingRate' | 'dollarSellingRate'> | undefined,
+  pricing: WorkspacePricing | null
+): { buyingRate: number; sellingRate: number } {
+  const globalBuy = pricing?.defaultBuyingRate ?? DEFAULT_BUYING_RATE;
+  const globalSell = pricing?.defaultSellingRate ?? DEFAULT_SELLING_RATE;
+  const buyingRate =
+    account?.dollarBuyingRate !== undefined && account?.dollarBuyingRate !== null
+      ? Number(account.dollarBuyingRate)
+      : globalBuy;
+  const sellingRate =
+    account?.dollarSellingRate !== undefined && account?.dollarSellingRate !== null
+      ? Number(account.dollarSellingRate)
+      : globalSell;
+  return { buyingRate, sellingRate };
+}
+
+export function resolveCampaignRates(
+  campaign: Pick<Campaign, 'dollarBuyingRate' | 'dollarSellingRate' | 'adAccountId'>,
+  accounts: AdAccount[],
+  pricing: WorkspacePricing | null
+): { buyingRate: number; sellingRate: number; source: 'campaign' | 'account' | 'default' } {
+  const matchedAccount = findAccountForCampaign(campaign, accounts);
+  const accRates = resolveAccountRates(matchedAccount, pricing);
+
+  const hasCmpBuy = campaign.dollarBuyingRate !== undefined && campaign.dollarBuyingRate !== null;
+  const hasCmpSell = campaign.dollarSellingRate !== undefined && campaign.dollarSellingRate !== null;
+
+  const buyingRate = hasCmpBuy ? Number(campaign.dollarBuyingRate) : accRates.buyingRate;
+  const sellingRate = hasCmpSell ? Number(campaign.dollarSellingRate) : accRates.sellingRate;
+
+  const hasAccRate =
+    (matchedAccount?.dollarBuyingRate !== undefined && matchedAccount?.dollarBuyingRate !== null) ||
+    (matchedAccount?.dollarSellingRate !== undefined && matchedAccount?.dollarSellingRate !== null);
+
+  const source = hasCmpBuy || hasCmpSell ? 'campaign' : hasAccRate ? 'account' : 'default';
+  return { buyingRate, sellingRate, source };
+}
+
+export function computeCampaignProfit(amountSpentUsd: number, buyingRate: number, sellingRate: number) {
+  const spent = Math.max(0, Number(amountSpentUsd || 0));
+  const buy = Math.max(0, Number(buyingRate || 0));
+  const sell = Math.max(0, Number(sellingRate || 0));
+  const buyingCostBdt = spent * buy;
+  const salesRevenueBdt = spent * sell;
+  const profitBdt = salesRevenueBdt - buyingCostBdt;
+  const profitPerUsd = sell - buy;
+  const marginPct = salesRevenueBdt > 0 ? (profitBdt / salesRevenueBdt) * 100 : 0;
+
+  return {
+    spent,
+    buyingRate: buy,
+    sellingRate: sell,
+    buyingCostBdt,
+    salesRevenueBdt,
+    profitBdt,
+    profitPerUsd,
+    marginPct,
+  };
+}

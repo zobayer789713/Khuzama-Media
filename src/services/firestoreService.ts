@@ -1,0 +1,1911 @@
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  onSnapshot,
+  orderBy,
+  query,
+  serverTimestamp,
+  setDoc,
+  Timestamp,
+  updateDoc,
+  where,
+} from 'firebase/firestore';
+import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
+import type {
+  AccountStatus,
+  ActivityLog,
+  AdAccount,
+  AdAccountSharePayload,
+  AppNotification,
+  Campaign,
+  CampaignReportSharePayload,
+  CampaignStatus,
+  Client,
+  DailyPoint,
+  FacebookPage,
+  MetaApiStatus,
+  NotificationType,
+  SharedLink,
+  SharedSnapshot,
+  ShareLinkType,
+  SpendingHistory,
+  SyncMode,
+  TeamRole,
+  TeamUser,
+  TeamUserStatus,
+  UpdateType,
+  UserPermissions,
+  WorkspacePricing,
+} from '../types';
+import { normalizePermissions } from '../lib/permissions';
+import {
+  DEFAULT_BUYING_RATE,
+  DEFAULT_SELLING_RATE,
+  findExtraNonTargetAccounts,
+  isTargetAdAccount,
+  normalizeMetaAccountId,
+  resolveAccountRates,
+} from '../lib/accountFilters';
+
+export function makeId(prefix: string): string {
+  const bytes = new Uint8Array(6);
+  crypto.getRandomValues(bytes);
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `${prefix}_${Date.now()}_${hex}`;
+}
+
+export function generateSecureToken(): string {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-';
+  const bytes = new Uint8Array(36);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => alphabet[b % alphabet.length]).join('');
+}
+
+function toDate(val: any): Date {
+  if (!val) return new Date();
+  if (val instanceof Timestamp) return val.toDate();
+  if (val instanceof Date) return val;
+  if (typeof val?.toDate === 'function') return val.toDate();
+  return new Date(val);
+}
+
+function toOptionalDate(val: any): Date | null {
+  if (!val) return null;
+  return toDate(val);
+}
+
+// --- Real-time Subscriptions ---
+
+export function subscribeClients(onData: (items: Client[]) => void) {
+  const q = query(collection(db, 'clients'), orderBy('createdAt', 'desc'));
+  return onSnapshot(
+    q,
+    (snap) => {
+      onData(
+        snap.docs.map((d) => {
+          const v = d.data();
+          return {
+            id: v.id || d.id,
+            name: v.name || '',
+            phone: v.phone || '',
+            email: v.email || '',
+            notes: v.notes || '',
+            createdAt: toDate(v.createdAt),
+            updatedAt: toDate(v.updatedAt),
+          };
+        })
+      );
+    },
+    (err) => handleFirestoreError(err, OperationType.LIST, 'clients')
+  );
+}
+
+export function subscribeAdAccounts(onData: (items: AdAccount[]) => void) {
+  const q = query(collection(db, 'ad_accounts'), orderBy('updatedAt', 'desc'));
+  return onSnapshot(
+    q,
+    (snap) => {
+      onData(
+        snap.docs.map((d) => {
+          const v = d.data();
+          return {
+            id: v.id || d.id,
+            clientId: v.clientId || '',
+            clientName: v.clientName || '',
+            accountName: v.accountName || '',
+            metaAccountId: v.metaAccountId || '',
+            status: (v.status as AccountStatus) || 'Active',
+            currency: v.currency || 'USD',
+            spendingLimit: Number(v.spendingLimit || 0),
+            amountSpent: Number(v.amountSpent || 0),
+            remainingLimit: Number(v.remainingLimit ?? Math.max(0, Number(v.spendingLimit || 0) - Number(v.amountSpent || 0))),
+            spentToday: Number(v.spentToday || 0),
+            spentThisMonth: Number(v.spentThisMonth || 0),
+            budgetEditsCount: Number(v.budgetEditsCount || 0),
+            sourceType: v.sourceType === 'meta_api' ? 'meta_api' : 'manual',
+            metaActualSpendCap: v.metaActualSpendCap ?? null,
+            isDesignatedCampaignAccount: Boolean(v.isDesignatedCampaignAccount),
+            dollarBuyingRate: v.dollarBuyingRate !== undefined && v.dollarBuyingRate !== null ? Number(v.dollarBuyingRate) : null,
+            dollarSellingRate: v.dollarSellingRate !== undefined && v.dollarSellingRate !== null ? Number(v.dollarSellingRate) : null,
+            notes: v.notes || '',
+            timezoneName: v.timezoneName || 'UTC',
+            lastSyncedAt: toOptionalDate(v.lastSyncedAt),
+            createdAt: toDate(v.createdAt),
+            updatedAt: toDate(v.updatedAt),
+          };
+        })
+      );
+    },
+    (err) => handleFirestoreError(err, OperationType.LIST, 'ad_accounts')
+  );
+}
+
+export function subscribeSpendingHistory(onData: (items: SpendingHistory[]) => void) {
+  const q = query(collection(db, 'spending_history'), orderBy('createdAt', 'desc'));
+  return onSnapshot(
+    q,
+    (snap) => {
+      onData(
+        snap.docs.map((d) => {
+          const v = d.data();
+          return {
+            id: v.id || d.id,
+            accountId: v.accountId,
+            accountName: v.accountName,
+            clientName: v.clientName,
+            previousLimit: Number(v.previousLimit || 0),
+            newLimit: Number(v.newLimit || 0),
+            deltaAmount: Number(v.deltaAmount || 0),
+            updateType: v.updateType as UpdateType,
+            syncMode: (v.syncMode as SyncMode) || 'internal_allocation',
+            adminEmail: v.adminEmail,
+            adminUid: v.adminUid,
+            notes: v.notes || '',
+            createdAt: toDate(v.createdAt),
+          };
+        })
+      );
+    },
+    (err) => handleFirestoreError(err, OperationType.LIST, 'spending_history')
+  );
+}
+
+export function subscribeFacebookPages(onData: (items: FacebookPage[]) => void) {
+  const q = query(collection(db, 'facebook_pages'), orderBy('createdAt', 'desc'));
+  return onSnapshot(
+    q,
+    (snap) => {
+      onData(
+        snap.docs.map((d) => {
+          const v = d.data();
+          return {
+            id: v.id || d.id,
+            metaPageId: v.metaPageId || '',
+            pageName: v.pageName || '',
+            profileImageUrl: v.profileImageUrl || '',
+            clientId: v.clientId || '',
+            clientName: v.clientName || '',
+            designatedAccountId: v.designatedAccountId || '',
+            notes: v.notes || '',
+            lastSyncedAt: toOptionalDate(v.lastSyncedAt),
+            createdAt: toDate(v.createdAt),
+            updatedAt: toDate(v.updatedAt),
+          };
+        })
+      );
+    },
+    (err) => handleFirestoreError(err, OperationType.LIST, 'facebook_pages')
+  );
+}
+
+export function subscribeCampaigns(onData: (items: Campaign[]) => void) {
+  const q = query(collection(db, 'campaigns'), orderBy('updatedAt', 'desc'));
+  return onSnapshot(
+    q,
+    (snap) => {
+      onData(
+        snap.docs.map((d) => {
+          const v = d.data();
+          return {
+            id: v.id || d.id,
+            pageId: v.pageId,
+            pageName: v.pageName,
+            adAccountId: v.adAccountId || '',
+            metaCampaignId: v.metaCampaignId || '',
+            campaignName: v.campaignName,
+            status: (v.status as CampaignStatus) || 'Active',
+            objective: v.objective || 'Engagement',
+            budget: Number(v.budget || 0),
+            budgetType: v.budgetType === 'lifetime' ? 'lifetime' : 'daily',
+            amountSpent: Number(v.amountSpent || 0),
+            impressions: Number(v.impressions || 0),
+            reach: Number(v.reach || 0),
+            clicks: Number(v.clicks || 0),
+            linkClicks: Number(v.linkClicks || 0),
+            messagingConversations: Number(v.messagingConversations || 0),
+            leads: Number(v.leads || 0),
+            purchases: Number(v.purchases || 0),
+            purchaseValue: Number(v.purchaseValue || 0),
+            results: Number(v.results || 0),
+            costPerResult: Number(v.costPerResult || 0),
+            cpm: Number(v.cpm || 0),
+            cpc: Number(v.cpc || 0),
+            ctr: Number(v.ctr || 0),
+            roas: Number(v.roas || 0),
+            startDate: v.startDate || '',
+            endDate: v.endDate || '',
+            dailySeries: Array.isArray(v.dailySeries) ? v.dailySeries : [],
+            dollarBuyingRate: v.dollarBuyingRate !== undefined && v.dollarBuyingRate !== null ? Number(v.dollarBuyingRate) : null,
+            dollarSellingRate: v.dollarSellingRate !== undefined && v.dollarSellingRate !== null ? Number(v.dollarSellingRate) : null,
+            sourceType: v.sourceType === 'meta_api' ? 'meta_api' : 'manual',
+            lastSyncedAt: toOptionalDate(v.lastSyncedAt),
+            createdAt: toDate(v.createdAt),
+            updatedAt: toDate(v.updatedAt),
+          };
+        })
+      );
+    },
+    (err) => handleFirestoreError(err, OperationType.LIST, 'campaigns')
+  );
+}
+
+export function subscribeWorkspacePricing(onData: (pricing: WorkspacePricing | null) => void) {
+  return onSnapshot(
+    doc(db, 'workspace_settings', 'pricing'),
+    (snap) => {
+      if (!snap.exists()) {
+        onData({
+          id: 'pricing',
+          defaultBuyingRate: DEFAULT_BUYING_RATE,
+          defaultSellingRate: DEFAULT_SELLING_RATE,
+          currencyCode: 'BDT',
+          updatedAt: new Date(),
+        });
+        return;
+      }
+      const v = snap.data();
+      onData({
+        id: 'pricing',
+        defaultBuyingRate: Number(v.defaultBuyingRate ?? DEFAULT_BUYING_RATE),
+        defaultSellingRate: Number(v.defaultSellingRate ?? DEFAULT_SELLING_RATE),
+        currencyCode: v.currencyCode || 'BDT',
+        updatedByEmail: v.updatedByEmail || '',
+        updatedAt: toDate(v.updatedAt),
+      });
+    },
+    (err) => handleFirestoreError(err, OperationType.GET, 'workspace_settings/pricing')
+  );
+}
+
+export async function saveWorkspacePricing(input: {
+  defaultBuyingRate: number;
+  defaultSellingRate: number;
+}) {
+  const user = auth.currentUser;
+  const buy = Math.max(0, Number(input.defaultBuyingRate || 0));
+  const sell = Math.max(0, Number(input.defaultSellingRate || 0));
+  try {
+    await setDoc(doc(db, 'workspace_settings', 'pricing'), {
+      id: 'pricing',
+      defaultBuyingRate: Number(buy.toFixed(2)),
+      defaultSellingRate: Number(sell.toFixed(2)),
+      currencyCode: 'BDT',
+      updatedByEmail: (user?.email || 'hridoy.az789@gmail.com').slice(0, 200),
+      updatedAt: serverTimestamp(),
+    });
+    await recordActivityLog({
+      action: 'Dollar Rates Updated',
+      targetType: 'workspace_settings',
+      targetId: 'pricing',
+      targetName: 'Default USD Rates',
+      details: `Updated default Buying Rate: ৳${buy.toFixed(2)} / Selling Rate: ৳${sell.toFixed(2)}`,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, 'workspace_settings/pricing');
+  }
+}
+
+export function subscribeSharedLinks(onData: (items: SharedLink[]) => void) {
+  const q = query(collection(db, 'shared_links'), orderBy('createdAt', 'desc'));
+  return onSnapshot(
+    q,
+    (snap) => {
+      onData(
+        snap.docs.map((d) => {
+          const v = d.data();
+          return {
+            id: v.id || d.id,
+            token: v.token,
+            linkType: v.linkType as ShareLinkType,
+            targetId: v.targetId,
+            targetName: v.targetName,
+            clientName: v.clientName || '',
+            isActive: Boolean(v.isActive),
+            expiresAt: toOptionalDate(v.expiresAt),
+            createdByEmail: v.createdByEmail,
+            createdAt: toDate(v.createdAt),
+            updatedAt: toDate(v.updatedAt),
+          };
+        })
+      );
+    },
+    (err) => handleFirestoreError(err, OperationType.LIST, 'shared_links')
+  );
+}
+
+export function subscribeNotifications(onData: (items: AppNotification[]) => void) {
+  const q = query(collection(db, 'notifications'), orderBy('createdAt', 'desc'));
+  return onSnapshot(
+    q,
+    (snap) => {
+      onData(
+        snap.docs.map((d) => {
+          const v = d.data();
+          return {
+            id: v.id || d.id,
+            type: v.type as NotificationType,
+            title: v.title,
+            message: v.message,
+            targetType: v.targetType || '',
+            targetId: v.targetId || '',
+            isRead: Boolean(v.isRead),
+            createdAt: toDate(v.createdAt),
+          };
+        })
+      );
+    },
+    (err) => handleFirestoreError(err, OperationType.LIST, 'notifications')
+  );
+}
+
+export function subscribeActivityLogs(onData: (items: ActivityLog[]) => void) {
+  const q = query(collection(db, 'activity_logs'), orderBy('createdAt', 'desc'));
+  return onSnapshot(
+    q,
+    (snap) => {
+      onData(
+        snap.docs.map((d) => {
+          const v = d.data();
+          return {
+            id: v.id || d.id,
+            action: v.action,
+            actorEmail: v.actorEmail,
+            actorUid: v.actorUid,
+            targetType: v.targetType,
+            targetId: v.targetId || '',
+            targetName: v.targetName,
+            details: v.details,
+            createdAt: toDate(v.createdAt),
+          };
+        })
+      );
+    },
+    (err) => handleFirestoreError(err, OperationType.LIST, 'activity_logs')
+  );
+}
+
+// --- Audit & Notification Helpers ---
+
+export async function recordNotification(input: {
+  type: NotificationType;
+  title: string;
+  message: string;
+  targetType?: string;
+  targetId?: string;
+}) {
+  const id = makeId('notif');
+  try {
+    await setDoc(doc(db, 'notifications', id), {
+      id,
+      type: input.type,
+      title: input.title.slice(0, 160),
+      message: input.message.slice(0, 500),
+      targetType: input.targetType || null,
+      targetId: input.targetId || null,
+      isRead: false,
+      createdAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `notifications/${id}`);
+  }
+}
+
+export async function recordActivityLog(input: {
+  action: string;
+  targetType: string;
+  targetId?: string;
+  targetName: string;
+  details: string;
+}) {
+  const user = auth.currentUser;
+  if (!user) return;
+  const id = makeId('log');
+  try {
+    await setDoc(doc(db, 'activity_logs', id), {
+      id,
+      action: input.action.slice(0, 100),
+      actorEmail: (user.email || 'admin@adpulse.app').slice(0, 200),
+      actorUid: user.uid,
+      targetType: input.targetType.slice(0, 60),
+      targetId: input.targetId || null,
+      targetName: input.targetName.slice(0, 160),
+      details: input.details.slice(0, 1000),
+      createdAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `activity_logs/${id}`);
+  }
+}
+
+export async function markNotificationRead(id: string) {
+  try {
+    await updateDoc(doc(db, 'notifications', id), { isRead: true });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `notifications/${id}`);
+  }
+}
+
+export async function markAllNotificationsRead(ids: string[]) {
+  await Promise.all(ids.map((id) => markNotificationRead(id)));
+}
+
+// --- Clients CRUD ---
+
+export async function createClient(input: {
+  name: string;
+  phone?: string;
+  email?: string;
+  notes?: string;
+}): Promise<string> {
+  const id = makeId('cli');
+  try {
+    await setDoc(doc(db, 'clients', id), {
+      id,
+      name: input.name.trim().slice(0, 140),
+      phone: (input.phone || '').trim().slice(0, 40) || null,
+      email: (input.email || '').trim().slice(0, 200) || null,
+      notes: (input.notes || '').trim().slice(0, 2000) || null,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await recordActivityLog({
+      action: 'Client Added',
+      targetType: 'client',
+      targetId: id,
+      targetName: input.name.trim(),
+      details: `Added client profile ${input.name.trim()}`,
+    });
+    return id;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `clients/${id}`);
+  }
+}
+
+export async function updateClient(
+  id: string,
+  input: { name: string; phone?: string; email?: string; notes?: string }
+) {
+  try {
+    await updateDoc(doc(db, 'clients', id), {
+      name: input.name.trim().slice(0, 140),
+      phone: (input.phone || '').trim().slice(0, 40) || null,
+      email: (input.email || '').trim().slice(0, 200) || null,
+      notes: (input.notes || '').trim().slice(0, 2000) || null,
+      updatedAt: serverTimestamp(),
+    });
+    await recordActivityLog({
+      action: 'Client Updated',
+      targetType: 'client',
+      targetId: id,
+      targetName: input.name.trim(),
+      details: `Updated client profile details`,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `clients/${id}`);
+  }
+}
+
+export async function deleteClient(id: string, name: string) {
+  try {
+    await deleteDoc(doc(db, 'clients', id));
+    await recordActivityLog({
+      action: 'Client Deleted',
+      targetType: 'client',
+      targetId: id,
+      targetName: name,
+      details: `Removed client profile ${name}`,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `clients/${id}`);
+  }
+}
+
+// --- Ad Accounts & Spending Limits ---
+
+export async function createAdAccount(input: {
+  clientId?: string;
+  clientName: string;
+  accountName: string;
+  metaAccountId: string;
+  spendingLimit: number;
+  amountSpent?: number;
+  spentToday?: number;
+  spentThisMonth?: number;
+  status?: AccountStatus;
+  currency?: string;
+  sourceType?: 'meta_api' | 'manual';
+  metaActualSpendCap?: number | null;
+  timezoneName?: string;
+  notes?: string;
+  isDesignatedCampaignAccount?: boolean;
+}): Promise<string> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Admin authentication required');
+
+  const id = makeId('acc');
+  const limit = Math.max(0, Number(input.spendingLimit || 0));
+  const spent = Math.max(0, Number(input.amountSpent || 0));
+  const remaining = Number((limit - spent).toFixed(2));
+  const sourceType = input.sourceType || 'manual';
+
+  try {
+    await setDoc(doc(db, 'ad_accounts', id), {
+      id,
+      clientId: input.clientId || null,
+      clientName: input.clientName.trim().slice(0, 140),
+      accountName: input.accountName.trim().slice(0, 160),
+      metaAccountId: input.metaAccountId.trim().slice(0, 80),
+      status: input.status || 'Active',
+      currency: (input.currency || 'USD').slice(0, 10),
+      spendingLimit: limit,
+      amountSpent: spent,
+      remainingLimit: remaining,
+      spentToday: Number(input.spentToday || 0),
+      spentThisMonth: Number(input.spentThisMonth || spent),
+      budgetEditsCount: 0,
+      sourceType,
+      metaActualSpendCap: input.metaActualSpendCap ?? null,
+      isDesignatedCampaignAccount: Boolean(input.isDesignatedCampaignAccount),
+      notes: (input.notes || '').trim().slice(0, 2000) || null,
+      timezoneName: (input.timezoneName || 'UTC').slice(0, 80),
+      lastSyncedAt: sourceType === 'meta_api' ? serverTimestamp() : null,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    const histId = makeId('hist');
+    await setDoc(doc(db, 'spending_history', histId), {
+      id: histId,
+      accountId: id,
+      accountName: input.accountName.trim().slice(0, 160),
+      clientName: input.clientName.trim().slice(0, 140),
+      previousLimit: 0,
+      newLimit: limit,
+      deltaAmount: limit,
+      updateType: sourceType === 'meta_api' ? 'Meta Sync' : 'Initial',
+      syncMode: sourceType === 'meta_api' ? 'meta_api' : 'internal_allocation',
+      adminEmail: user.email || 'admin@adpulse.app',
+      adminUid: user.uid,
+      notes: sourceType === 'meta_api' ? 'Imported via Meta Marketing API' : 'Initial ad account setup',
+      createdAt: serverTimestamp(),
+    });
+
+    await Promise.all([
+      recordNotification({
+        type: 'account_added',
+        title: 'New Ad Account Added',
+        message: `${input.accountName.trim()} (${input.clientName.trim()}) registered with $${limit.toFixed(2)} limit.`,
+        targetType: 'ad_account',
+        targetId: id,
+      }),
+      recordActivityLog({
+        action: sourceType === 'meta_api' ? 'Meta Ad Account Imported' : 'Ad Account Added',
+        targetType: 'ad_account',
+        targetId: id,
+        targetName: input.accountName.trim(),
+        details: `Client: ${input.clientName.trim()} · Meta ID: ${input.metaAccountId.trim()} · Limit: $${limit.toFixed(2)}`,
+      }),
+    ]);
+
+    return id;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `ad_accounts/${id}`);
+  }
+}
+
+export async function adjustAdAccountLimit(input: {
+  account: AdAccount;
+  newLimit: number;
+  updateType: 'Increase' | 'Decrease' | 'Pull Back';
+  syncMode: SyncMode;
+  notes?: string;
+}) {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Admin authentication required');
+
+  const { account, newLimit, updateType, syncMode, notes } = input;
+  const previousLimit = account.spendingLimit;
+  const roundedNew = Math.max(0, Number(newLimit.toFixed(2)));
+  const deltaAmount = Number((roundedNew - previousLimit).toFixed(2));
+  const remainingLimit = Number((roundedNew - account.amountSpent).toFixed(2));
+
+  try {
+    await updateDoc(doc(db, 'ad_accounts', account.id), {
+      spendingLimit: roundedNew,
+      remainingLimit,
+      budgetEditsCount: account.budgetEditsCount + 1,
+      metaActualSpendCap: syncMode === 'meta_api' ? roundedNew : account.metaActualSpendCap ?? null,
+      updatedAt: serverTimestamp(),
+    });
+
+    const histId = makeId('hist');
+    await setDoc(doc(db, 'spending_history', histId), {
+      id: histId,
+      accountId: account.id,
+      accountName: account.accountName,
+      clientName: account.clientName,
+      previousLimit,
+      newLimit: roundedNew,
+      deltaAmount,
+      updateType,
+      syncMode,
+      adminEmail: user.email || 'admin@adpulse.app',
+      adminUid: user.uid,
+      notes: (notes || '').trim().slice(0, 1000) || null,
+      createdAt: serverTimestamp(),
+    });
+
+    const sign = deltaAmount >= 0 ? '+' : '-';
+    await Promise.all([
+      recordNotification({
+        type: 'limit_updated',
+        title: `Spending Limit ${updateType}`,
+        message: `${account.accountName} updated from $${previousLimit.toFixed(2)} to $${roundedNew.toFixed(2)} (${sign}$${Math.abs(deltaAmount).toFixed(2)}).`,
+        targetType: 'ad_account',
+        targetId: account.id,
+      }),
+      recordActivityLog({
+        action: `Spending Limit ${updateType}`,
+        targetType: 'ad_account',
+        targetId: account.id,
+        targetName: account.accountName,
+        details: `${updateType}: $${previousLimit.toFixed(2)} -> $${roundedNew.toFixed(2)} (${syncMode === 'meta_api' ? 'Synced via Meta API' : 'Internal Allocation'})`,
+      }),
+      syncSnapshotsForTarget('ad_account', account.id),
+    ]);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `ad_accounts/${account.id}`);
+  }
+}
+
+export async function updateAdAccountStatus(account: AdAccount, status: AccountStatus) {
+  try {
+    await updateDoc(doc(db, 'ad_accounts', account.id), {
+      status,
+      updatedAt: serverTimestamp(),
+    });
+    await Promise.all([
+      recordNotification({
+        type: 'status_changed',
+        title: 'Account Status Changed',
+        message: `${account.accountName} status changed from ${account.status} to ${status}.`,
+        targetType: 'ad_account',
+        targetId: account.id,
+      }),
+      recordActivityLog({
+        action: 'Account Status Changed',
+        targetType: 'ad_account',
+        targetId: account.id,
+        targetName: account.accountName,
+        details: `Status updated: ${account.status} -> ${status}`,
+      }),
+      syncSnapshotsForTarget('ad_account', account.id),
+    ]);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `ad_accounts/${account.id}`);
+  }
+}
+
+export async function updateAdAccountDetails(
+  account: AdAccount,
+  updates: Partial<{
+    clientId: string;
+    clientName: string;
+    accountName: string;
+    notes: string;
+    amountSpent: number;
+    spentToday: number;
+    spentThisMonth: number;
+    status: AccountStatus;
+    spendingLimit: number;
+    metaActualSpendCap: number | null;
+    isDesignatedCampaignAccount: boolean;
+    dollarBuyingRate: number | null;
+    dollarSellingRate: number | null;
+    sourceType: 'meta_api' | 'manual';
+    syncTimestamp: boolean;
+  }>
+) {
+  const nextLimit = updates.spendingLimit !== undefined ? updates.spendingLimit : account.spendingLimit;
+  const nextSpent = updates.amountSpent !== undefined ? updates.amountSpent : account.amountSpent;
+  const payload: Record<string, any> = {
+    updatedAt: serverTimestamp(),
+  };
+
+  if (updates.clientId !== undefined) payload.clientId = updates.clientId || null;
+  if (updates.clientName !== undefined) payload.clientName = updates.clientName.slice(0, 140);
+  if (updates.accountName !== undefined) payload.accountName = updates.accountName.slice(0, 160);
+  if (updates.notes !== undefined) payload.notes = updates.notes.slice(0, 2000) || null;
+  if (updates.amountSpent !== undefined) payload.amountSpent = nextSpent;
+  if (updates.spentToday !== undefined) payload.spentToday = updates.spentToday;
+  if (updates.spentThisMonth !== undefined) payload.spentThisMonth = updates.spentThisMonth;
+  if (updates.status !== undefined) payload.status = updates.status;
+  if (updates.spendingLimit !== undefined) payload.spendingLimit = nextLimit;
+  if (updates.metaActualSpendCap !== undefined) payload.metaActualSpendCap = updates.metaActualSpendCap;
+  if (updates.isDesignatedCampaignAccount !== undefined)
+    payload.isDesignatedCampaignAccount = updates.isDesignatedCampaignAccount;
+  if (updates.dollarBuyingRate !== undefined) {
+    payload.dollarBuyingRate =
+      updates.dollarBuyingRate === null ? null : Math.max(0, Number(Number(updates.dollarBuyingRate).toFixed(2)));
+  }
+  if (updates.dollarSellingRate !== undefined) {
+    payload.dollarSellingRate =
+      updates.dollarSellingRate === null ? null : Math.max(0, Number(Number(updates.dollarSellingRate).toFixed(2)));
+  }
+  if (updates.sourceType !== undefined) payload.sourceType = updates.sourceType;
+  if (updates.syncTimestamp) payload.lastSyncedAt = serverTimestamp();
+
+  payload.remainingLimit = Number((nextLimit - nextSpent).toFixed(2));
+
+  try {
+    await updateDoc(doc(db, 'ad_accounts', account.id), payload);
+    await syncSnapshotsForTarget('ad_account', account.id);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `ad_accounts/${account.id}`);
+  }
+}
+
+export async function deleteAdAccount(account: AdAccount) {
+  try {
+    await deleteDoc(doc(db, 'ad_accounts', account.id));
+    await recordActivityLog({
+      action: 'Ad Account Removed',
+      targetType: 'ad_account',
+      targetId: account.id,
+      targetName: account.accountName,
+      details: `Deleted Ad Account ${account.accountName} (${account.metaAccountId})`,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `ad_accounts/${account.id}`);
+  }
+}
+
+// --- Facebook Pages & Campaigns ---
+
+export async function createFacebookPage(input: {
+  metaPageId?: string;
+  pageName: string;
+  profileImageUrl?: string;
+  clientId?: string;
+  clientName: string;
+  designatedAccountId?: string;
+  notes?: string;
+}): Promise<string> {
+  const id = makeId('page');
+  try {
+    await setDoc(doc(db, 'facebook_pages', id), {
+      id,
+      metaPageId: (input.metaPageId || '').trim().slice(0, 80) || null,
+      pageName: input.pageName.trim().slice(0, 160),
+      profileImageUrl: (input.profileImageUrl || '').trim().slice(0, 500) || null,
+      clientId: input.clientId || null,
+      clientName: input.clientName.trim().slice(0, 140),
+      designatedAccountId: input.designatedAccountId || null,
+      notes: (input.notes || '').trim().slice(0, 1000) || null,
+      lastSyncedAt: null,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await recordActivityLog({
+      action: 'Facebook Page Added',
+      targetType: 'facebook_page',
+      targetId: id,
+      targetName: input.pageName.trim(),
+      details: `Linked Facebook Page ${input.pageName.trim()} to client ${input.clientName.trim()}`,
+    });
+    return id;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `facebook_pages/${id}`);
+  }
+}
+
+export async function updateFacebookPage(
+  id: string,
+  updates: Partial<{
+    pageName: string;
+    profileImageUrl: string;
+    clientId: string;
+    clientName: string;
+    designatedAccountId: string;
+    notes: string;
+  }>
+) {
+  const payload: Record<string, any> = { updatedAt: serverTimestamp() };
+  if (updates.pageName !== undefined) payload.pageName = updates.pageName.trim().slice(0, 160);
+  if (updates.profileImageUrl !== undefined) payload.profileImageUrl = updates.profileImageUrl.trim().slice(0, 500) || null;
+  if (updates.clientId !== undefined) payload.clientId = updates.clientId || null;
+  if (updates.clientName !== undefined) payload.clientName = updates.clientName.trim().slice(0, 140);
+  if (updates.designatedAccountId !== undefined) payload.designatedAccountId = updates.designatedAccountId || null;
+  if (updates.notes !== undefined) payload.notes = updates.notes.trim().slice(0, 1000) || null;
+
+  try {
+    await updateDoc(doc(db, 'facebook_pages', id), payload);
+    await syncSnapshotsForTarget('campaign_report', id);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `facebook_pages/${id}`);
+  }
+}
+
+export async function deleteFacebookPage(id: string, name: string) {
+  try {
+    await deleteDoc(doc(db, 'facebook_pages', id));
+    await recordActivityLog({
+      action: 'Facebook Page Removed',
+      targetType: 'facebook_page',
+      targetId: id,
+      targetName: name,
+      details: `Removed Facebook Page ${name}`,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `facebook_pages/${id}`);
+  }
+}
+
+export async function createCampaign(input: {
+  pageId: string;
+  pageName: string;
+  adAccountId?: string;
+  metaCampaignId?: string;
+  campaignName: string;
+  status: CampaignStatus;
+  objective: string;
+  budget: number;
+  budgetType: 'daily' | 'lifetime';
+  amountSpent: number;
+  impressions: number;
+  reach: number;
+  clicks: number;
+  linkClicks: number;
+  messagingConversations: number;
+  leads: number;
+  purchases: number;
+  purchaseValue: number;
+  startDate?: string;
+  endDate?: string;
+  dailySeries?: DailyPoint[];
+  dollarBuyingRate?: number | null;
+  dollarSellingRate?: number | null;
+  sourceType?: 'meta_api' | 'manual';
+}): Promise<string> {
+  const id = makeId('cmp');
+  const results =
+    input.messagingConversations + input.leads + input.purchases || input.linkClicks || input.clicks;
+  const costPerResult = results > 0 ? Number((input.amountSpent / results).toFixed(2)) : 0;
+  const cpm = input.impressions > 0 ? Number(((input.amountSpent / input.impressions) * 1000).toFixed(2)) : 0;
+  const cpc = input.clicks > 0 ? Number((input.amountSpent / input.clicks).toFixed(2)) : 0;
+  const ctr = input.impressions > 0 ? Number(((input.clicks / input.impressions) * 100).toFixed(2)) : 0;
+  const roas = input.amountSpent > 0 && input.purchaseValue > 0 ? Number((input.purchaseValue / input.amountSpent).toFixed(2)) : 0;
+
+  try {
+    await setDoc(doc(db, 'campaigns', id), {
+      id,
+      pageId: input.pageId,
+      pageName: input.pageName.slice(0, 160),
+      adAccountId: input.adAccountId || null,
+      metaCampaignId: input.metaCampaignId || null,
+      campaignName: input.campaignName.trim().slice(0, 200),
+      status: input.status,
+      objective: input.objective.trim().slice(0, 100),
+      budget: Number(input.budget || 0),
+      budgetType: input.budgetType,
+      amountSpent: Number(input.amountSpent || 0),
+      impressions: Number(input.impressions || 0),
+      reach: Number(input.reach || 0),
+      clicks: Number(input.clicks || 0),
+      linkClicks: Number(input.linkClicks || 0),
+      messagingConversations: Number(input.messagingConversations || 0),
+      leads: Number(input.leads || 0),
+      purchases: Number(input.purchases || 0),
+      purchaseValue: Number(input.purchaseValue || 0),
+      results,
+      costPerResult,
+      cpm,
+      cpc,
+      ctr,
+      roas,
+      startDate: input.startDate || null,
+      endDate: input.endDate || null,
+      dailySeries: (input.dailySeries || []).slice(-90),
+      dollarBuyingRate:
+        input.dollarBuyingRate !== undefined && input.dollarBuyingRate !== null
+          ? Math.max(0, Number(Number(input.dollarBuyingRate).toFixed(2)))
+          : null,
+      dollarSellingRate:
+        input.dollarSellingRate !== undefined && input.dollarSellingRate !== null
+          ? Math.max(0, Number(Number(input.dollarSellingRate).toFixed(2)))
+          : null,
+      sourceType: input.sourceType || 'manual',
+      lastSyncedAt: input.sourceType === 'meta_api' ? serverTimestamp() : null,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    await Promise.all([
+      recordNotification({
+        type: 'campaign_detected',
+        title: 'Campaign Added',
+        message: `${input.campaignName.trim()} added under ${input.pageName}.`,
+        targetType: 'campaign',
+        targetId: id,
+      }),
+      recordActivityLog({
+        action: 'Campaign Created',
+        targetType: 'campaign',
+        targetId: id,
+        targetName: input.campaignName.trim(),
+        details: `Page: ${input.pageName} · Status: ${input.status} · Budget: $${Number(input.budget || 0).toFixed(2)}`,
+      }),
+      syncSnapshotsForTarget('campaign_report', input.pageId),
+    ]);
+
+    return id;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `campaigns/${id}`);
+  }
+}
+
+export async function updateCampaignStatus(campaign: Campaign, status: CampaignStatus) {
+  try {
+    await updateDoc(doc(db, 'campaigns', campaign.id), {
+      status,
+      updatedAt: serverTimestamp(),
+    });
+    const notifType: NotificationType =
+      status === 'Paused' ? 'campaign_paused' : status === 'Completed' ? 'campaign_completed' : 'campaign_detected';
+    await Promise.all([
+      recordNotification({
+        type: notifType,
+        title: `Campaign ${status}`,
+        message: `${campaign.campaignName} (${campaign.pageName}) marked as ${status}.`,
+        targetType: 'campaign',
+        targetId: campaign.id,
+      }),
+      recordActivityLog({
+        action: `Campaign ${status}`,
+        targetType: 'campaign',
+        targetId: campaign.id,
+        targetName: campaign.campaignName,
+        details: `Status changed: ${campaign.status} -> ${status}`,
+      }),
+      syncSnapshotsForTarget('campaign_report', campaign.pageId),
+    ]);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `campaigns/${campaign.id}`);
+  }
+}
+
+export async function updateCampaignMetrics(
+  campaign: Campaign,
+  updates: Partial<{
+    campaignName: string;
+    status: CampaignStatus;
+    objective: string;
+    budget: number;
+    budgetType: 'daily' | 'lifetime';
+    amountSpent: number;
+    impressions: number;
+    reach: number;
+    clicks: number;
+    linkClicks: number;
+    messagingConversations: number;
+    leads: number;
+    purchases: number;
+    purchaseValue: number;
+    results: number;
+    costPerResult: number;
+    cpm: number;
+    cpc: number;
+    ctr: number;
+    roas: number;
+    startDate: string;
+    endDate: string;
+    dailySeries: DailyPoint[];
+    dollarBuyingRate: number | null;
+    dollarSellingRate: number | null;
+    sourceType: 'meta_api' | 'manual';
+  }>
+) {
+  try {
+    await updateDoc(doc(db, 'campaigns', campaign.id), {
+      ...updates,
+      dailySeries: updates.dailySeries ? updates.dailySeries.slice(-90) : campaign.dailySeries,
+      lastSyncedAt: updates.sourceType === 'meta_api' ? serverTimestamp() : campaign.lastSyncedAt || null,
+      updatedAt: serverTimestamp(),
+    });
+    await syncSnapshotsForTarget('campaign_report', campaign.pageId);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `campaigns/${campaign.id}`);
+  }
+}
+
+export async function updateCampaignRates(
+  campaign: Campaign,
+  rates: { dollarBuyingRate: number | null; dollarSellingRate: number | null }
+) {
+  try {
+    await updateDoc(doc(db, 'campaigns', campaign.id), {
+      dollarBuyingRate:
+        rates.dollarBuyingRate === null ? null : Math.max(0, Number(Number(rates.dollarBuyingRate).toFixed(2))),
+      dollarSellingRate:
+        rates.dollarSellingRate === null ? null : Math.max(0, Number(Number(rates.dollarSellingRate).toFixed(2))),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `campaigns/${campaign.id}`);
+  }
+}
+
+export async function applyRatesToCampaigns(
+  campaigns: Campaign[],
+  rates: { dollarBuyingRate: number; dollarSellingRate: number }
+) {
+  const buy = Math.max(0, Number(rates.dollarBuyingRate.toFixed(2)));
+  const sell = Math.max(0, Number(rates.dollarSellingRate.toFixed(2)));
+  await Promise.all(
+    campaigns.map((cmp) =>
+      updateDoc(doc(db, 'campaigns', cmp.id), {
+        dollarBuyingRate: buy,
+        dollarSellingRate: sell,
+        updatedAt: serverTimestamp(),
+      })
+    )
+  );
+}
+
+export async function deleteCampaign(campaign: Campaign) {
+  try {
+    await deleteDoc(doc(db, 'campaigns', campaign.id));
+    await syncSnapshotsForTarget('campaign_report', campaign.pageId);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `campaigns/${campaign.id}`);
+  }
+}
+
+// --- Client Private Share Links & Snapshots ---
+
+async function buildAccountSnapshotPayload(accountId: string): Promise<AdAccountSharePayload | null> {
+  const accSnap = await getDoc(doc(db, 'ad_accounts', accountId));
+  if (!accSnap.exists()) return null;
+  const a = accSnap.data();
+
+  const histQ = query(collection(db, 'spending_history'), where('accountId', '==', accountId));
+  const histSnap = await getDocs(histQ);
+  const histList = histSnap.docs
+    .map((d) => {
+      const v = d.data();
+      return {
+        date: toDate(v.createdAt).toISOString(),
+        previousLimit: Number(v.previousLimit || 0),
+        newLimit: Number(v.newLimit || 0),
+        deltaAmount: Number(v.deltaAmount || 0),
+        updateType: String(v.updateType || 'Update'),
+      };
+    })
+    .sort((x, y) => y.date.localeCompare(x.date));
+
+  const cmpQ = query(collection(db, 'campaigns'), where('adAccountId', '==', a.metaAccountId));
+  const cmpSnap = await getDocs(cmpQ);
+  const activeCampaignCount = cmpSnap.docs.filter((d) => d.data().status === 'Active').length;
+
+  const limit = Number(a.spendingLimit || 0);
+  const spent = Number(a.amountSpent || 0);
+
+  // Build clean chart bars from recent history + current status
+  const chartPoints = histList
+    .slice(0, 6)
+    .reverse()
+    .map((h) => ({
+      label: new Date(h.date).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }),
+      spent: Number((spent * 0.85).toFixed(2)),
+      limit: h.newLimit,
+    }));
+
+  if (chartPoints.length === 0) {
+    chartPoints.push({
+      label: 'Current',
+      spent,
+      limit,
+    });
+  } else {
+    chartPoints[chartPoints.length - 1] = {
+      label: 'Current',
+      spent,
+      limit,
+    };
+  }
+
+  return {
+    clientName: a.clientName || '',
+    accountName: a.accountName || '',
+    metaAccountId: a.metaAccountId || '',
+    status: (a.status as AccountStatus) || 'Active',
+    currency: a.currency || 'USD',
+    spendingLimit: limit,
+    amountSpent: spent,
+    remainingLimit: Number((limit - spent).toFixed(2)),
+    spentToday: Number(a.spentToday || 0),
+    spentThisMonth: Number(a.spentThisMonth || spent),
+    activeCampaignCount,
+    lastSyncedAt: a.lastSyncedAt ? toDate(a.lastSyncedAt).toISOString() : null,
+    recentActivity: histList.slice(0, 12),
+    spendingChart: chartPoints,
+  };
+}
+
+async function buildCampaignReportPayload(pageId: string): Promise<CampaignReportSharePayload | null> {
+  const pageSnap = await getDoc(doc(db, 'facebook_pages', pageId));
+  if (!pageSnap.exists()) return null;
+  const p = pageSnap.data();
+
+  const cmpQ = query(collection(db, 'campaigns'), where('pageId', '==', pageId));
+  const cmpSnap = await getDocs(cmpQ);
+
+  const campaigns = cmpSnap.docs.map((d) => {
+    const v = d.data();
+    return {
+      id: v.id || d.id,
+      campaignName: v.campaignName,
+      status: (v.status as CampaignStatus) || 'Active',
+      objective: v.objective || 'Engagement',
+      budget: Number(v.budget || 0),
+      budgetType: (v.budgetType === 'lifetime' ? 'lifetime' : 'daily') as 'daily' | 'lifetime',
+      amountSpent: Number(v.amountSpent || 0),
+      impressions: Number(v.impressions || 0),
+      reach: Number(v.reach || 0),
+      clicks: Number(v.clicks || 0),
+      linkClicks: Number(v.linkClicks || 0),
+      messagingConversations: Number(v.messagingConversations || 0),
+      leads: Number(v.leads || 0),
+      purchases: Number(v.purchases || 0),
+      purchaseValue: Number(v.purchaseValue || 0),
+      results: Number(v.results || 0),
+      costPerResult: Number(v.costPerResult || 0),
+      cpm: Number(v.cpm || 0),
+      cpc: Number(v.cpc || 0),
+      ctr: Number(v.ctr || 0),
+      roas: Number(v.roas || 0),
+      startDate: v.startDate || '',
+      endDate: v.endDate || '',
+      dailySeries: Array.isArray(v.dailySeries) ? v.dailySeries : [],
+    };
+  });
+
+  return {
+    pageName: p.pageName || '',
+    profileImageUrl: p.profileImageUrl || '',
+    clientName: p.clientName || '',
+    lastSyncedAt: p.lastSyncedAt ? toDate(p.lastSyncedAt).toISOString() : null,
+    campaigns,
+  };
+}
+
+export async function syncSnapshotsForTarget(linkType: ShareLinkType, targetId: string) {
+  try {
+    const q = query(
+      collection(db, 'shared_links'),
+      where('linkType', '==', linkType),
+      where('targetId', '==', targetId)
+    );
+    const linksSnap = await getDocs(q);
+    if (linksSnap.empty) return;
+
+    const payload =
+      linkType === 'ad_account'
+        ? await buildAccountSnapshotPayload(targetId)
+        : await buildCampaignReportPayload(targetId);
+
+    if (!payload) return;
+
+    await Promise.all(
+      linksSnap.docs.map((linkDoc) => {
+        const l = linkDoc.data();
+        return setDoc(doc(db, 'shared_snapshots', l.token), {
+          token: l.token,
+          linkType,
+          targetId,
+          isActive: Boolean(l.isActive),
+          expiresAt: l.expiresAt || null,
+          payload,
+          updatedAt: serverTimestamp(),
+        });
+      })
+    );
+  } catch (err) {
+    console.error('Failed to sync share snapshots:', err);
+  }
+}
+
+export async function generateShareLink(input: {
+  linkType: ShareLinkType;
+  targetId: string;
+  targetName: string;
+  clientName?: string;
+  expiresAt?: Date | null;
+}): Promise<SharedLink> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Admin authentication required');
+
+  const id = makeId('lnk');
+  const token = generateSecureToken();
+  const expiresTimestamp = input.expiresAt ? Timestamp.fromDate(input.expiresAt) : null;
+
+  const payload =
+    input.linkType === 'ad_account'
+      ? await buildAccountSnapshotPayload(input.targetId)
+      : await buildCampaignReportPayload(input.targetId);
+
+  if (!payload) {
+    throw new Error('Target resource could not be found.');
+  }
+
+  try {
+    await setDoc(doc(db, 'shared_links', id), {
+      id,
+      token,
+      linkType: input.linkType,
+      targetId: input.targetId,
+      targetName: input.targetName.slice(0, 160),
+      clientName: (input.clientName || '').slice(0, 140) || null,
+      isActive: true,
+      expiresAt: expiresTimestamp,
+      createdByEmail: user.email || 'admin@adpulse.app',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    await setDoc(doc(db, 'shared_snapshots', token), {
+      token,
+      linkType: input.linkType,
+      targetId: input.targetId,
+      isActive: true,
+      expiresAt: expiresTimestamp,
+      payload,
+      updatedAt: serverTimestamp(),
+    });
+
+    await recordActivityLog({
+      action: 'Client Share Link Generated',
+      targetType: input.linkType,
+      targetId: input.targetId,
+      targetName: input.targetName,
+      details: `Generated private ${input.linkType === 'ad_account' ? 'Ad Account' : 'Campaign Report'} link`,
+    });
+
+    return {
+      id,
+      token,
+      linkType: input.linkType,
+      targetId: input.targetId,
+      targetName: input.targetName,
+      clientName: input.clientName,
+      isActive: true,
+      expiresAt: input.expiresAt || null,
+      createdByEmail: user.email || 'admin@adpulse.app',
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `shared_links/${id}`);
+  }
+}
+
+export async function toggleShareLink(link: SharedLink, isActive: boolean) {
+  try {
+    await Promise.all([
+      updateDoc(doc(db, 'shared_links', link.id), {
+        isActive,
+        updatedAt: serverTimestamp(),
+      }),
+      updateDoc(doc(db, 'shared_snapshots', link.token), {
+        isActive,
+        updatedAt: serverTimestamp(),
+      }),
+      recordActivityLog({
+        action: isActive ? 'Share Link Enabled' : 'Share Link Disabled',
+        targetType: link.linkType,
+        targetId: link.targetId,
+        targetName: link.targetName,
+        details: `${isActive ? 'Re-activated' : 'Disabled'} client share link`,
+      }),
+    ]);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `shared_links/${link.id}`);
+  }
+}
+
+export async function updateShareLinkExpiration(link: SharedLink, expiresAt: Date | null) {
+  const expiresTimestamp = expiresAt ? Timestamp.fromDate(expiresAt) : null;
+  try {
+    await Promise.all([
+      updateDoc(doc(db, 'shared_links', link.id), {
+        expiresAt: expiresTimestamp,
+        updatedAt: serverTimestamp(),
+      }),
+      updateDoc(doc(db, 'shared_snapshots', link.token), {
+        expiresAt: expiresTimestamp,
+        updatedAt: serverTimestamp(),
+      }),
+    ]);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `shared_links/${link.id}`);
+  }
+}
+
+export async function regenerateShareLink(link: SharedLink): Promise<string> {
+  const newToken = generateSecureToken();
+  const payload =
+    link.linkType === 'ad_account'
+      ? await buildAccountSnapshotPayload(link.targetId)
+      : await buildCampaignReportPayload(link.targetId);
+
+  if (!payload) throw new Error('Target resource not found.');
+
+  const expiresTimestamp = link.expiresAt ? Timestamp.fromDate(link.expiresAt) : null;
+
+  try {
+    await deleteDoc(doc(db, 'shared_snapshots', link.token));
+    await setDoc(doc(db, 'shared_snapshots', newToken), {
+      token: newToken,
+      linkType: link.linkType,
+      targetId: link.targetId,
+      isActive: true,
+      expiresAt: expiresTimestamp,
+      payload,
+      updatedAt: serverTimestamp(),
+    });
+    await updateDoc(doc(db, 'shared_links', link.id), {
+      token: newToken,
+      isActive: true,
+      updatedAt: serverTimestamp(),
+    });
+    await recordActivityLog({
+      action: 'Share Link Regenerated',
+      targetType: link.linkType,
+      targetId: link.targetId,
+      targetName: link.targetName,
+      details: `Revoked old token and generated new private link`,
+    });
+    return newToken;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `shared_links/${link.id}`);
+  }
+}
+
+export async function deleteShareLink(link: SharedLink) {
+  try {
+    await Promise.all([
+      deleteDoc(doc(db, 'shared_links', link.id)),
+      deleteDoc(doc(db, 'shared_snapshots', link.token)),
+    ]);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `shared_links/${link.id}`);
+  }
+}
+
+export async function fetchPublicShareSnapshot(token: string): Promise<SharedSnapshot | null> {
+  if (!token || token.length < 24) return null;
+  try {
+    const snap = await getDoc(doc(db, 'shared_snapshots', token));
+    if (!snap.exists()) return null;
+    const v = snap.data();
+    return {
+      token: v.token,
+      linkType: v.linkType as ShareLinkType,
+      targetId: v.targetId,
+      isActive: Boolean(v.isActive),
+      expiresAt: toOptionalDate(v.expiresAt),
+      payload: v.payload,
+      updatedAt: toDate(v.updatedAt),
+    };
+  } catch (err) {
+    console.error('Public share snapshot lookup blocked or unavailable:', err);
+    return null;
+  }
+}
+
+// --- Server-Side Meta Marketing API Proxy Calls ---
+
+async function apiFetch<T>(url: string, init: RequestInit = {}): Promise<T> {
+  const user = auth.currentUser;
+  const token = user ? await user.getIdToken() : null;
+  if (!token) throw new Error('Authentication required');
+
+  const res = await fetch(url, {
+    ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+      ...(init.headers || {}),
+    },
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data?.error || `Request failed (${res.status})`);
+  }
+  return data as T;
+}
+
+export function fetchMetaStatus(): Promise<MetaApiStatus> {
+  return apiFetch<MetaApiStatus>('/api/meta/status');
+}
+
+export function importMetaAccountApi(adAccountId: string) {
+  return apiFetch<{
+    ok: boolean;
+    account: {
+      metaAccountId: string;
+      accountName: string;
+      status: AccountStatus;
+      currency: string;
+      metaActualSpendCap: number;
+      spendingLimit: number;
+      amountSpent: number;
+      spentToday: number;
+      spentThisMonth: number;
+      timezoneName: string;
+    };
+  }>('/api/meta/import-account', {
+    method: 'POST',
+    body: JSON.stringify({ adAccountId }),
+  });
+}
+
+export function discoverMetaAccountsApi() {
+  return apiFetch<{
+    ok: boolean;
+    accounts: Array<{
+      metaAccountId: string;
+      accountName: string;
+      status: AccountStatus;
+      currency: string;
+      metaActualSpendCap: number;
+      spendingLimit: number;
+      amountSpent: number;
+      spentToday: number;
+      spentThisMonth: number;
+      timezoneName: string;
+    }>;
+  }>('/api/meta/discover-accounts', {
+    method: 'POST',
+  });
+}
+
+export async function pruneNonTargetAdAccounts(existingAccounts: AdAccount[]): Promise<number> {
+  const extras = findExtraNonTargetAccounts(existingAccounts);
+  if (extras.length === 0) return 0;
+
+  let removedCount = 0;
+  for (const extra of extras) {
+    try {
+      await deleteDoc(doc(db, 'ad_accounts', extra.id));
+      removedCount++;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `ad_accounts/${extra.id}`);
+    }
+  }
+
+  if (removedCount > 0) {
+    await recordActivityLog({
+      action: 'Removed Unselected Ad Accounts',
+      targetType: 'ad_account',
+      targetName: `${removedCount} Ad Account(s)`,
+      details: `Kept only the 5 selected Ad Accounts and removed ${removedCount} unselected or duplicate record(s).`,
+    });
+  }
+  return removedCount;
+}
+
+export async function syncAllMetaAccountsFromToken(existingAccounts: AdAccount[]): Promise<{
+  totalFound: number;
+  importedCount: number;
+  updatedCount: number;
+  removedCount: number;
+  discoveredIds: string[];
+}> {
+  const res = await discoverMetaAccountsApi();
+  let importedCount = 0;
+  let updatedCount = 0;
+  const discoveredIds: string[] = [];
+
+  const targetAccounts = existingAccounts.filter((a) => isTargetAdAccount(a));
+  const byMetaId = new Map<string, AdAccount>();
+  for (const acc of targetAccounts) {
+    const key = normalizeMetaAccountId(acc.metaAccountId);
+    if (!byMetaId.has(key)) byMetaId.set(key, acc);
+  }
+
+  for (const remote of res.accounts) {
+    discoveredIds.push(remote.metaAccountId);
+    const key = normalizeMetaAccountId(remote.metaAccountId);
+    const existing = byMetaId.get(key);
+    if (existing) {
+      await updateAdAccountDetails(existing, {
+        accountName: remote.accountName,
+        status: remote.status,
+        amountSpent: remote.amountSpent,
+        spentToday: remote.spentToday,
+        spentThisMonth: remote.spentThisMonth,
+        metaActualSpendCap: remote.metaActualSpendCap,
+        ...(remote.metaActualSpendCap > 0 ? { spendingLimit: remote.metaActualSpendCap } : {}),
+        sourceType: 'meta_api',
+        syncTimestamp: true,
+      });
+      updatedCount++;
+    } else {
+      await createAdAccount({
+        clientName: remote.accountName,
+        accountName: remote.accountName,
+        metaAccountId: remote.metaAccountId,
+        spendingLimit: remote.spendingLimit,
+        amountSpent: remote.amountSpent,
+        spentToday: remote.spentToday,
+        spentThisMonth: remote.spentThisMonth,
+        status: remote.status,
+        currency: remote.currency,
+        metaActualSpendCap: remote.metaActualSpendCap,
+        timezoneName: remote.timezoneName,
+        sourceType: 'meta_api',
+      });
+      importedCount++;
+    }
+  }
+
+  const removedCount = await pruneNonTargetAdAccounts(existingAccounts);
+
+  return {
+    totalFound: res.accounts.length,
+    importedCount,
+    updatedCount,
+    removedCount,
+    discoveredIds,
+  };
+}
+
+export function updateMetaSpendCapApi(adAccountId: string, spendCapUsd: number, currency = 'USD') {
+  return apiFetch<{
+    ok: boolean;
+    metaSynced: boolean;
+    mode: SyncMode;
+    metaError?: string;
+  }>('/api/meta/update-spend-cap', {
+    method: 'POST',
+    body: JSON.stringify({ adAccountId, spendCapUsd, currency }),
+  });
+}
+
+export function syncMetaCampaignsApi(params: {
+  adAccountId: string;
+  datePreset?: string;
+  since?: string;
+  until?: string;
+}) {
+  return apiFetch<{
+    ok: boolean;
+    adAccountId: string;
+    pages: Array<{ metaPageId: string; pageName: string; profileImageUrl: string }>;
+    campaigns: Array<{
+      metaCampaignId: string;
+      adAccountId: string;
+      metaPageId: string;
+      pageName: string;
+      pageProfileImageUrl: string;
+      campaignName: string;
+      status: CampaignStatus;
+      objective: string;
+      budget: number;
+      budgetType: 'daily' | 'lifetime';
+      amountSpent: number;
+      impressions: number;
+      reach: number;
+      clicks: number;
+      linkClicks: number;
+      messagingConversations: number;
+      leads: number;
+      purchases: number;
+      purchaseValue: number;
+      results: number;
+      costPerResult: number;
+      cpm: number;
+      cpc: number;
+      ctr: number;
+      roas: number;
+      startDate: string;
+      endDate: string;
+      dailySeries: DailyPoint[];
+    }>;
+  }>('/api/meta/sync-campaigns', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+}
+
+export function fetchMetaCampaignInsightsApi(params: {
+  campaignId: string;
+  datePreset?: string;
+  since?: string;
+  until?: string;
+}) {
+  return apiFetch<{ ok: boolean; dailySeries: DailyPoint[] }>('/api/meta/campaign-insights', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+}
+
+export async function syncAccountCampaignsToFirestore(params: {
+  adAccountId: string;
+  existingPages: FacebookPage[];
+  existingCampaigns: Campaign[];
+  accounts?: AdAccount[];
+  pricing?: WorkspacePricing | null;
+  datePreset?: string;
+}): Promise<{ campaignsCount: number; pagesCount: number; adAccountId: string }> {
+  const res = await syncMetaCampaignsApi({
+    adAccountId: params.adAccountId,
+    datePreset: params.datePreset || 'last_30d',
+  });
+
+  const normSyncAccId = normalizeMetaAccountId(res.adAccountId || params.adAccountId);
+  const parentAccount = (params.accounts || []).find(
+    (a) => normalizeMetaAccountId(a.metaAccountId) === normSyncAccId || a.id === params.adAccountId
+  );
+  const resolvedDefaultRates = resolveAccountRates(parentAccount, params.pricing || null);
+
+  const pageIdByMetaPageId = new Map<string, string>();
+  for (const existing of params.existingPages) {
+    if (existing.metaPageId) pageIdByMetaPageId.set(existing.metaPageId, existing.id);
+  }
+
+  for (const mp of res.pages) {
+    if (!pageIdByMetaPageId.has(mp.metaPageId)) {
+      const createdId = await createFacebookPage({
+        metaPageId: mp.metaPageId,
+        pageName: mp.pageName,
+        profileImageUrl: mp.profileImageUrl,
+        clientName: mp.pageName,
+        designatedAccountId: res.adAccountId,
+      });
+      pageIdByMetaPageId.set(mp.metaPageId, createdId);
+    }
+  }
+
+  for (const mc of res.campaigns) {
+    let localPageId = pageIdByMetaPageId.get(mc.metaPageId);
+    if (!localPageId) {
+      localPageId = await createFacebookPage({
+        metaPageId: mc.metaPageId,
+        pageName: mc.pageName,
+        profileImageUrl: mc.pageProfileImageUrl,
+        clientName: mc.pageName,
+        designatedAccountId: res.adAccountId,
+      });
+      pageIdByMetaPageId.set(mc.metaPageId, localPageId);
+    }
+
+    const existingCmp = params.existingCampaigns.find((c) => c.metaCampaignId === mc.metaCampaignId);
+    if (existingCmp) {
+      await updateCampaignMetrics(existingCmp, {
+        campaignName: mc.campaignName,
+        status: mc.status,
+        objective: mc.objective,
+        budget: mc.budget,
+        budgetType: mc.budgetType,
+        amountSpent: mc.amountSpent,
+        impressions: mc.impressions,
+        reach: mc.reach,
+        clicks: mc.clicks,
+        linkClicks: mc.linkClicks,
+        messagingConversations: mc.messagingConversations,
+        leads: mc.leads,
+        purchases: mc.purchases,
+        purchaseValue: mc.purchaseValue,
+        results: mc.results,
+        costPerResult: mc.costPerResult,
+        cpm: mc.cpm,
+        cpc: mc.cpc,
+        ctr: mc.ctr,
+        roas: mc.roas,
+        startDate: mc.startDate,
+        endDate: mc.endDate,
+        dailySeries: mc.dailySeries,
+        dollarBuyingRate:
+          existingCmp.dollarBuyingRate !== undefined && existingCmp.dollarBuyingRate !== null
+            ? existingCmp.dollarBuyingRate
+            : resolvedDefaultRates.buyingRate,
+        dollarSellingRate:
+          existingCmp.dollarSellingRate !== undefined && existingCmp.dollarSellingRate !== null
+            ? existingCmp.dollarSellingRate
+            : resolvedDefaultRates.sellingRate,
+        sourceType: 'meta_api',
+      });
+    } else {
+      await createCampaign({
+        pageId: localPageId,
+        pageName: mc.pageName,
+        adAccountId: mc.adAccountId,
+        metaCampaignId: mc.metaCampaignId,
+        campaignName: mc.campaignName,
+        status: mc.status,
+        objective: mc.objective,
+        budget: mc.budget,
+        budgetType: mc.budgetType,
+        amountSpent: mc.amountSpent,
+        impressions: mc.impressions,
+        reach: mc.reach,
+        clicks: mc.clicks,
+        linkClicks: mc.linkClicks,
+        messagingConversations: mc.messagingConversations,
+        leads: mc.leads,
+        purchases: mc.purchases,
+        purchaseValue: mc.purchaseValue,
+        startDate: mc.startDate,
+        endDate: mc.endDate,
+        dailySeries: mc.dailySeries,
+        dollarBuyingRate: resolvedDefaultRates.buyingRate,
+        dollarSellingRate: resolvedDefaultRates.sellingRate,
+        sourceType: 'meta_api',
+      });
+    }
+  }
+
+  return {
+    campaignsCount: res.campaigns.length,
+    pagesCount: res.pages.length,
+    adAccountId: res.adAccountId,
+  };
+}
+
+// --- Team Users & RBAC Permissions CRUD ---
+
+export function subscribeTeamUsers(onData: (items: TeamUser[]) => void) {
+  const q = query(collection(db, 'team_users'), orderBy('createdAt', 'desc'));
+  return onSnapshot(
+    q,
+    (snap) => {
+      onData(
+        snap.docs.map((d) => {
+          const v = d.data();
+          const role = (v.role as TeamRole) || 'viewer';
+          return {
+            id: v.id || d.id,
+            email: v.email || d.id,
+            displayName: v.displayName || v.email || d.id,
+            role,
+            status: (v.status as TeamUserStatus) || 'Active',
+            permissions: normalizePermissions(v.permissions, role),
+            notes: v.notes || '',
+            uid: v.uid || null,
+            lastLoginAt: toOptionalDate(v.lastLoginAt),
+            createdByEmail: v.createdByEmail || '',
+            createdAt: toDate(v.createdAt),
+            updatedAt: toDate(v.updatedAt),
+          };
+        })
+      );
+    },
+    (err) => handleFirestoreError(err, OperationType.LIST, 'team_users')
+  );
+}
+
+export async function createTeamUser(input: {
+  email: string;
+  displayName: string;
+  role: TeamRole;
+  status: TeamUserStatus;
+  permissions: UserPermissions;
+  notes?: string;
+}): Promise<string> {
+  const emailLower = input.email.trim().toLowerCase();
+  if (!/^[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}$/.test(emailLower)) {
+    throw new Error('Please enter a valid email address (e.g. name@gmail.com).');
+  }
+
+  const ref = doc(db, 'team_users', emailLower);
+  const existingSnap = await getDoc(ref);
+  if (existingSnap.exists()) {
+    throw new Error(`A user with email "${emailLower}" already exists.`);
+  }
+
+  const currentUser = auth.currentUser;
+  const normalizedPerms = normalizePermissions(input.permissions, input.role);
+
+  try {
+    await setDoc(ref, {
+      id: emailLower,
+      email: emailLower,
+      displayName: input.displayName.trim().slice(0, 120),
+      role: input.role,
+      status: input.status,
+      permissions: normalizedPerms,
+      notes: (input.notes || '').trim().slice(0, 500) || null,
+      uid: null,
+      lastLoginAt: null,
+      createdByEmail: (currentUser?.email || 'hridoy.az789@gmail.com').slice(0, 200),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    await recordActivityLog({
+      action: 'User Created',
+      targetType: 'team_user',
+      targetId: emailLower,
+      targetName: `${input.displayName.trim()} (${emailLower})`,
+      details: `Created ${input.role} user (${input.status})`,
+    });
+
+    return emailLower;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `team_users/${emailLower}`);
+  }
+}
+
+export async function updateTeamUser(
+  emailId: string,
+  input: {
+    displayName: string;
+    role: TeamRole;
+    status: TeamUserStatus;
+    permissions: UserPermissions;
+    notes?: string;
+  }
+) {
+  const normalizedPerms = normalizePermissions(input.permissions, input.role);
+  try {
+    await updateDoc(doc(db, 'team_users', emailId), {
+      displayName: input.displayName.trim().slice(0, 120),
+      role: input.role,
+      status: input.status,
+      permissions: normalizedPerms,
+      notes: (input.notes || '').trim().slice(0, 500) || null,
+      updatedAt: serverTimestamp(),
+    });
+
+    await recordActivityLog({
+      action: 'User Permissions Updated',
+      targetType: 'team_user',
+      targetId: emailId,
+      targetName: `${input.displayName.trim()} (${emailId})`,
+      details: `Updated role to ${input.role}, status to ${input.status}`,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `team_users/${emailId}`);
+  }
+}
+
+export async function deleteTeamUser(userRecord: TeamUser) {
+  try {
+    await deleteDoc(doc(db, 'team_users', userRecord.id));
+    await recordActivityLog({
+      action: 'User Removed',
+      targetType: 'team_user',
+      targetId: userRecord.id,
+      targetName: `${userRecord.displayName} (${userRecord.email})`,
+      details: `Removed team access for ${userRecord.email}`,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `team_users/${userRecord.id}`);
+  }
+}
+

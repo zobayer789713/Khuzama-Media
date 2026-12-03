@@ -1,0 +1,298 @@
+{
+  "entities": {
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Authenticated platform administrator.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "role": { "type": "string", "enum": ["admin"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "role", "createdAt"]
+    },
+    "TeamUser": {
+      "title": "TeamUser",
+      "description": "Admin-created workspace user with role and granular RBAC permission flags.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z0-9._%+\\-]+@[a-z0-9.\\-]+\\.[a-z]{2,}$", "maxLength": 200 },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "role": { "type": "string", "enum": ["admin", "manager", "analyst", "viewer", "custom"] },
+        "status": { "type": "string", "enum": ["Active", "Suspended"] },
+        "permissions": { "type": "object" },
+        "notes": { "type": "string", "maxLength": 500 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "lastLoginAt": { "type": "string", "format": "date-time" },
+        "createdByEmail": { "type": "string", "maxLength": 200 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "email", "displayName", "role", "status", "permissions", "createdByEmail", "createdAt", "updatedAt"]
+    },
+    "Client": {
+      "title": "Client",
+      "description": "Agency client who owns assigned Ad Accounts and Facebook Pages.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "email": { "type": "string", "maxLength": 200 },
+        "notes": { "type": "string", "maxLength": 2000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "createdAt", "updatedAt"]
+    },
+    "AdAccount": {
+      "title": "AdAccount",
+      "description": "Meta Ad Account managed by the agency with spending limits and sync status.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "clientId": { "type": "string", "maxLength": 128 },
+        "clientName": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "accountName": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "metaAccountId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "status": { "type": "string", "enum": ["Active", "Disabled", "In Review"] },
+        "currency": { "type": "string", "maxLength": 10 },
+        "spendingLimit": { "type": "number" },
+        "amountSpent": { "type": "number" },
+        "remainingLimit": { "type": "number" },
+        "spentToday": { "type": "number" },
+        "spentThisMonth": { "type": "number" },
+        "budgetEditsCount": { "type": "number" },
+        "sourceType": { "type": "string", "enum": ["meta_api", "manual"] },
+        "metaActualSpendCap": { "type": "number" },
+        "isDesignatedCampaignAccount": { "type": "boolean" },
+        "dollarBuyingRate": { "type": "number" },
+        "dollarSellingRate": { "type": "number" },
+        "notes": { "type": "string", "maxLength": 2000 },
+        "timezoneName": { "type": "string", "maxLength": 80 },
+        "lastSyncedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "clientName", "accountName", "metaAccountId", "status", "spendingLimit", "amountSpent", "remainingLimit", "budgetEditsCount", "sourceType", "createdAt", "updatedAt"]
+    },
+    "SpendingHistory": {
+      "title": "SpendingHistory",
+      "description": "Immutable financial audit log for ad account spending limit updates and pullbacks.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "accountId": { "type": "string", "maxLength": 128 },
+        "accountName": { "type": "string", "maxLength": 160 },
+        "clientName": { "type": "string", "maxLength": 140 },
+        "previousLimit": { "type": "number" },
+        "newLimit": { "type": "number" },
+        "deltaAmount": { "type": "number" },
+        "updateType": { "type": "string", "enum": ["Initial", "Increase", "Decrease", "Pull Back", "Meta Sync"] },
+        "syncMode": { "type": "string", "enum": ["meta_api", "internal_allocation"] },
+        "adminEmail": { "type": "string", "maxLength": 200 },
+        "adminUid": { "type": "string", "maxLength": 128 },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "accountId", "accountName", "clientName", "previousLimit", "newLimit", "deltaAmount", "updateType", "syncMode", "adminEmail", "adminUid", "createdAt"]
+    },
+    "FacebookPage": {
+      "title": "FacebookPage",
+      "description": "Client Facebook Page used to organize Ad Campaign Service reports.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "metaPageId": { "type": "string", "maxLength": 80 },
+        "pageName": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "profileImageUrl": { "type": "string", "maxLength": 500 },
+        "clientId": { "type": "string", "maxLength": 128 },
+        "clientName": { "type": "string", "maxLength": 140 },
+        "designatedAccountId": { "type": "string", "maxLength": 128 },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "lastSyncedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "pageName", "clientName", "createdAt", "updatedAt"]
+    },
+    "Campaign": {
+      "title": "Campaign",
+      "description": "Meta advertising campaign linked to a Facebook Page.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "pageId": { "type": "string", "maxLength": 128 },
+        "pageName": { "type": "string", "maxLength": 160 },
+        "adAccountId": { "type": "string", "maxLength": 128 },
+        "metaCampaignId": { "type": "string", "maxLength": 80 },
+        "campaignName": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "status": { "type": "string", "enum": ["Active", "Paused", "Completed"] },
+        "objective": { "type": "string", "maxLength": 100 },
+        "budget": { "type": "number" },
+        "budgetType": { "type": "string", "enum": ["daily", "lifetime"] },
+        "amountSpent": { "type": "number" },
+        "impressions": { "type": "number" },
+        "reach": { "type": "number" },
+        "clicks": { "type": "number" },
+        "linkClicks": { "type": "number" },
+        "messagingConversations": { "type": "number" },
+        "leads": { "type": "number" },
+        "purchases": { "type": "number" },
+        "purchaseValue": { "type": "number" },
+        "results": { "type": "number" },
+        "costPerResult": { "type": "number" },
+        "cpm": { "type": "number" },
+        "cpc": { "type": "number" },
+        "ctr": { "type": "number" },
+        "roas": { "type": "number" },
+        "startDate": { "type": "string", "maxLength": 40 },
+        "endDate": { "type": "string", "maxLength": 40 },
+        "dailySeries": { "type": "array" },
+        "dollarBuyingRate": { "type": "number" },
+        "dollarSellingRate": { "type": "number" },
+        "sourceType": { "type": "string", "enum": ["meta_api", "manual"] },
+        "lastSyncedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "pageId", "pageName", "campaignName", "status", "objective", "budget", "amountSpent", "impressions", "reach", "clicks", "results", "costPerResult", "sourceType", "createdAt", "updatedAt"]
+    },
+    "SharedLink": {
+      "title": "SharedLink",
+      "description": "Admin-managed private share link metadata.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "token": { "type": "string", "minLength": 24, "maxLength": 128 },
+        "linkType": { "type": "string", "enum": ["ad_account", "campaign_report"] },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "targetName": { "type": "string", "maxLength": 160 },
+        "clientName": { "type": "string", "maxLength": 140 },
+        "isActive": { "type": "boolean" },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "createdByEmail": { "type": "string", "maxLength": 200 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "token", "linkType", "targetId", "targetName", "isActive", "createdByEmail", "createdAt", "updatedAt"]
+    },
+    "SharedSnapshot": {
+      "title": "SharedSnapshot",
+      "description": "Read-only PII-free projection accessible via secret share token.",
+      "type": "object",
+      "properties": {
+        "token": { "type": "string", "minLength": 24, "maxLength": 128 },
+        "linkType": { "type": "string", "enum": ["ad_account", "campaign_report"] },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "isActive": { "type": "boolean" },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "payload": { "type": "object" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["token", "linkType", "targetId", "isActive", "payload", "updatedAt"]
+    },
+    "Notification": {
+      "title": "Notification",
+      "description": "Admin operational alert notification.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "type": { "type": "string", "enum": ["limit_updated", "account_added", "status_changed", "campaign_detected", "campaign_paused", "campaign_completed", "sync_failed"] },
+        "title": { "type": "string", "maxLength": 160 },
+        "message": { "type": "string", "maxLength": 500 },
+        "targetType": { "type": "string", "maxLength": 60 },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "isRead": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "type", "title", "message", "isRead", "createdAt"]
+    },
+    "ActivityLog": {
+      "title": "ActivityLog",
+      "description": "Immutable admin audit trail log.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "action": { "type": "string", "maxLength": 100 },
+        "actorEmail": { "type": "string", "maxLength": 200 },
+        "actorUid": { "type": "string", "maxLength": 128 },
+        "targetType": { "type": "string", "maxLength": 60 },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "targetName": { "type": "string", "maxLength": 160 },
+        "details": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "action", "actorEmail", "actorUid", "targetType", "targetName", "details", "createdAt"]
+    },
+    "WorkspacePricing": {
+      "title": "WorkspacePricing",
+      "description": "Dynamic agency default USD buying and client selling rates in BDT separated for Ad Accounts and Ad Campaigns.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "defaultBuyingRate": { "type": "number" },
+        "defaultSellingRate": { "type": "number" },
+        "campaignBuyingRate": { "type": "number" },
+        "campaignSellingRate": { "type": "number" },
+        "currencyCode": { "type": "string", "maxLength": 10 },
+        "updatedByEmail": { "type": "string", "maxLength": 200 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "defaultBuyingRate", "defaultSellingRate", "currencyCode", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Authorized admin records."
+    },
+    "/team_users/{emailId}": {
+      "schema": { "$ref": "#/entities/TeamUser" },
+      "description": "Admin-managed team users and granular RBAC permissions keyed by lowercase email."
+    },
+    "/clients/{clientId}": {
+      "schema": { "$ref": "#/entities/Client" },
+      "description": "Client profiles."
+    },
+    "/ad_accounts/{accountId}": {
+      "schema": { "$ref": "#/entities/AdAccount" },
+      "description": "Managed Meta Ad Accounts."
+    },
+    "/spending_history/{historyId}": {
+      "schema": { "$ref": "#/entities/SpendingHistory" },
+      "description": "Immutable spending limit update history."
+    },
+    "/facebook_pages/{pageId}": {
+      "schema": { "$ref": "#/entities/FacebookPage" },
+      "description": "Client Facebook Pages for campaign grouping."
+    },
+    "/campaigns/{campaignId}": {
+      "schema": { "$ref": "#/entities/Campaign" },
+      "description": "Meta advertising campaigns linked to Facebook Pages."
+    },
+    "/shared_links/{linkId}": {
+      "schema": { "$ref": "#/entities/SharedLink" },
+      "description": "Admin-managed private share links."
+    },
+    "/shared_snapshots/{shareToken}": {
+      "schema": { "$ref": "#/entities/SharedSnapshot" },
+      "description": "Read-only client snapshot documents keyed by unguessable share token."
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/Notification" },
+      "description": "Admin notifications."
+    },
+    "/activity_logs/{logId}": {
+      "schema": { "$ref": "#/entities/ActivityLog" },
+      "description": "Immutable admin activity logs."
+    },
+    "/workspace_settings/{settingId}": {
+      "schema": { "$ref": "#/entities/WorkspacePricing" },
+      "description": "Workspace configuration documents including dynamic dollar buying and selling rates."
+    }
+  }
+}

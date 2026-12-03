@@ -1,0 +1,62 @@
+export function formatCurrency(value: number, currency = 'USD'): string {
+  const safeVal = Number.isFinite(value) ? value : 0;
+  try {
+    return new Intl.NumberFormat('en-US', {
+      style: 'currency',
+      currency: currency || 'USD',
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    }).format(safeVal);
+  } catch {
+    return `$${safeVal.toFixed(2)}`;
+  }
+}
+
+export function formatBdt(value: number): string {
+  const safeVal = Number.isFinite(value) ? value : 0;
+  const sign = safeVal < 0 ? '-' : '';
+  const abs = Math.abs(safeVal);
+  const formatted = new Intl.NumberFormat('en-US', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }).format(abs);
+  return `${sign}৳${formatted}`;
+}
+
+export function formatNumber(value: number): string {
+  const safeVal = Number.isFinite(value) ? value : 0;
+  return new Intl.NumberFormat('en-US').format(Math.round(safeVal));
+}
+
+export function formatCompact(value: number): string {
+  const safeVal = Number.isFinite(value) ? value : 0;
+  if (safeVal >= 1_000_000) return `${(safeVal / 1_000_000).toFixed(1)}M`;
+  if (safeVal >= 1_000) return `${(safeVal / 1_000).toFixed(1)}K`;
+  return String(Math.round(safeVal));
+}
+
+export function formatDateShort(date: Date | string | null | undefined): string {
+  if (!date) return '—';
+  const d = typeof date === 'string' ? new Date(date) : date;
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+}
+
+export function formatTimeExact(date: Date | string | null | undefined): string {
+  if (!date) return '—';
+  const d = typeof date === 'string' ? new Date(date) : date;
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+
+export function formatDateTime(date: Date | string | null | undefined): string {
+  if (!date) return 'Never';
+  const d = typeof date === 'string' ? new Date(date) : date;
+  if (Number.isNaN(d.getTime())) return 'Never';
+  return `${formatDateShort(d)} · ${d.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' })}`;
+}
+
+export function buildShareUrl(token: string): string {
+  if (typeof window === 'undefined') return `/?share=${token}`;
+  return `${window.location.origin}/?share=${encodeURIComponent(token)}`;
+}
