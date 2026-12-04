@@ -17,11 +17,13 @@ import {
   createCampaign,
   createFacebookPage,
   deleteCampaign,
+  fetchMetaAccountSummaryApi,
   fetchMetaCampaignInsightsApi,
   pruneNonKhuzamaCampaignData,
   recordNotification,
   syncAccountCampaignsToFirestore,
   updateCampaignStatus,
+  type MetaAccountBillingSummary,
 } from '../services/firestoreService';
 import { PageAvatar } from './PageAvatar';
 import { TrendAreaChart } from './Charts';
@@ -75,7 +77,30 @@ type DateFilterPreset = 'all' | 'today' | 'yesterday' | 'last_7d' | 'last_30d' |
 
 const AUTO_CAMPAIGN_SYNC_COOLDOWN_MS = 3 * 60 * 1000;
 const AUTO_CAMPAIGN_SYNC_INTERVAL_MS = 5 * 60 * 1000;
+const KHUZAMA_SUMMARY_CACHE_KEY = 'khuzama_account_summary_v1';
 let lastAutoCampaignSyncAt = 0;
+
+function readCachedKhuzamaSummary(): MetaAccountBillingSummary | null {
+  try {
+    const raw = window.localStorage.getItem(KHUZAMA_SUMMARY_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed.outstandingBalance === 'number') {
+      return parsed as MetaAccountBillingSummary;
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  return null;
+}
+
+function writeCachedKhuzamaSummary(summary: MetaAccountBillingSummary) {
+  try {
+    window.localStorage.setItem(KHUZAMA_SUMMARY_CACHE_KEY, JSON.stringify(summary));
+  } catch {
+    // Ignore storage write errors
+  }
+}
 
 const inputCls =
   'w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-blue-500 dark:focus:border-blue-400 focus:outline-none';
@@ -131,7 +156,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
   searchQuery,
   initialPageId,
 }) => {
-  const { can } = useAuth();
+  const { can, isAdmin } = useAuth();
   const canManageCampaigns = can('manageCampaigns');
   const canShareLinks = can('manageShareLinks');
 
@@ -141,6 +166,10 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
   const [cleaning, setCleaning] = useState(false);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [bannerSuccess, setBannerSuccess] = useState<string | null>(null);
+  const [khuzamaSummary, setKhuzamaSummary] = useState<MetaAccountBillingSummary | null>(() =>
+    readCachedKhuzamaSummary()
+  );
+  const [loadingBalance, setLoadingBalance] = useState(false);
 
   // Modals
   const [showAddPage, setShowAddPage] = useState(false);
@@ -210,6 +239,27 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
   const latestSyncInputsRef = useRef({ rawPagesList, rawCampaignsList, pricing });
   latestSyncInputsRef.current = { rawPagesList, rawCampaignsList, pricing };
 
+  const refreshKhuzamaBalance = async () => {
+    if (!isAdmin) return;
+    setLoadingBalance(true);
+    try {
+      const res = await fetchMetaAccountSummaryApi(KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID);
+      if (res.account) {
+        setKhuzamaSummary(res.account);
+        writeCachedKhuzamaSummary(res.account);
+      }
+    } catch {
+      // Non-fatal fallback; cached summary stays visible if available
+    } finally {
+      setLoadingBalance(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!isAdmin) return;
+    void refreshKhuzamaBalance();
+  }, [isAdmin]);
+
   // Automatically pull newly launched campaigns and new Facebook Pages for Khuzama Media
   useEffect(() => {
     if (!canManageCampaigns) return;
@@ -220,13 +270,17 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
       lastAutoCampaignSyncAt = now;
       setSyncing(true);
       try {
-        await syncAccountCampaignsToFirestore({
+        const res = await syncAccountCampaignsToFirestore({
           adAccountId: KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID,
           existingPages: latestSyncInputsRef.current.rawPagesList,
           existingCampaigns: latestSyncInputsRef.current.rawCampaignsList,
           pricing: latestSyncInputsRef.current.pricing,
           datePreset: 'last_30d',
         });
+        if (res.accountSummary) {
+          setKhuzamaSummary(res.accountSummary);
+          writeCachedKhuzamaSummary(res.accountSummary);
+        }
       } catch {
         // Silent background check; manual Sync button surfaces detailed diagnostics if needed
       } finally {
@@ -383,6 +437,13 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
         pricing,
         datePreset: 'last_30d',
       });
+
+      if (res.accountSummary) {
+        setKhuzamaSummary(res.accountSummary);
+        writeCachedKhuzamaSummary(res.accountSummary);
+      } else if (isAdmin) {
+        void refreshKhuzamaBalance();
+      }
 
       setBannerSuccess(
         `Synchronized ${res.campaignsCount} ${KHUZAMA_CAMPAIGN_ACCOUNT_NAME} (${KHUZAMA_CAMPAIGN_ACCOUNT_ID}) campaign(s) across ${res.pagesCount} Facebook Page(s).`
@@ -542,9 +603,9 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
           </p>
         </div>
 
-        {canManageCampaigns && (
+        {(canManageCampaigns || isAdmin) && (
           <div className="flex flex-wrap items-center gap-2.5">
-            <div className="flex items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs">
               <span className="text-slate-500 dark:text-slate-400 whitespace-nowrap">Campaign Account:</span>
               <span className="font-semibold text-slate-900 dark:text-white whitespace-nowrap">
                 {KHUZAMA_CAMPAIGN_ACCOUNT_NAME}
@@ -552,16 +613,42 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
               <span className="font-mono text-blue-700 dark:text-blue-400 whitespace-nowrap">
                 {KHUZAMA_CAMPAIGN_ACCOUNT_ID}
               </span>
+              {isAdmin && (
+                <>
+                  <span className="text-slate-300 dark:text-slate-700" aria-hidden="true">
+                    ·
+                  </span>
+                  <span className="text-slate-500 dark:text-slate-400 whitespace-nowrap">Outstanding:</span>
+                  <span className="font-mono font-bold text-violet-700 dark:text-violet-300 tabular-nums whitespace-nowrap">
+                    {khuzamaSummary
+                      ? formatCurrency(khuzamaSummary.outstandingBalance, khuzamaSummary.currency)
+                      : loadingBalance
+                        ? 'Loading…'
+                        : '—'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void refreshKhuzamaBalance()}
+                    disabled={loadingBalance}
+                    title="Refresh Khuzama Media Outstanding Balance"
+                    className="ml-0.5 text-slate-400 hover:text-violet-600 dark:hover:text-violet-300 disabled:opacity-50"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${loadingBalance ? 'animate-spin' : ''}`} />
+                  </button>
+                </>
+              )}
             </div>
 
-            <button
-              type="button"
-              onClick={() => setShowAddPage(true)}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 dark:bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 dark:hover:bg-blue-700 whitespace-nowrap transition-colors"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              Add Facebook Page
-            </button>
+            {canManageCampaigns && (
+              <button
+                type="button"
+                onClick={() => setShowAddPage(true)}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 dark:bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 dark:hover:bg-blue-700 whitespace-nowrap transition-colors"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                Add Facebook Page
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -760,7 +847,12 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3.5">
               {(() => {
                 const cs = metrics.costSummary;
-                const kpiCards: Array<{ label: string; value: string; tone?: 'blue' }> = [
+                const kpiCards: Array<{
+                  label: string;
+                  value: string;
+                  subtext?: string;
+                  tone?: 'blue' | 'violet';
+                }> = [
                   { label: 'Amount Spent', value: formatCurrency(metrics.spent) },
                   { label: 'Spent This Month', value: formatCurrency(metrics.spentThisMonth), tone: 'blue' },
                   { label: 'Reach', value: formatCompact(metrics.reach) },
@@ -783,21 +875,53 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
 
                 kpiCards.push({ label: 'Active Campaigns', value: formatNumber(metrics.activeCampaigns) });
 
+                if (isAdmin) {
+                  kpiCards.push({
+                    label: 'Outstanding Balance',
+                    value: khuzamaSummary
+                      ? formatCurrency(khuzamaSummary.outstandingBalance, khuzamaSummary.currency)
+                      : loadingBalance
+                        ? 'Loading…'
+                        : '—',
+                    subtext: `${KHUZAMA_CAMPAIGN_ACCOUNT_NAME} · Admin only`,
+                    tone: 'violet',
+                  });
+                }
+
                 return kpiCards.map((kpi) => (
                   <div
                     key={kpi.label}
-                    className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs hover:border-blue-200 dark:hover:border-slate-700 transition-colors"
+                    className={`rounded-2xl border p-4 shadow-xs transition-colors ${
+                      kpi.tone === 'violet'
+                        ? 'border-violet-200/80 dark:border-violet-900/60 bg-violet-50/70 dark:bg-violet-950/30'
+                        : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-blue-200 dark:hover:border-slate-700'
+                    }`}
                   >
-                    <div className="text-xs text-slate-500 dark:text-slate-400">{kpi.label}</div>
+                    <div
+                      className={`text-xs ${
+                        kpi.tone === 'violet'
+                          ? 'font-medium text-violet-700 dark:text-violet-300'
+                          : 'text-slate-500 dark:text-slate-400'
+                      }`}
+                    >
+                      {kpi.label}
+                    </div>
                     <div
                       className={`mt-1 text-lg font-bold tabular-nums ${
                         kpi.tone === 'blue'
                           ? 'text-blue-700 dark:text-blue-400'
-                          : 'text-slate-900 dark:text-white'
+                          : kpi.tone === 'violet'
+                            ? 'font-mono text-violet-700 dark:text-violet-300'
+                            : 'text-slate-900 dark:text-white'
                       }`}
                     >
                       {kpi.value}
                     </div>
+                    {kpi.subtext && (
+                      <div className="mt-0.5 text-[11px] text-violet-600/80 dark:text-violet-400/80 truncate">
+                        {kpi.subtext}
+                      </div>
+                    )}
                   </div>
                 ));
               })()}

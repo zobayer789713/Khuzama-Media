@@ -2027,6 +2027,23 @@ export function updateMetaSpendCapApi(adAccountId: string, spendCapUsd: number, 
   });
 }
 
+export interface MetaAccountBillingSummary {
+  metaAccountId: string;
+  accountName: string;
+  status: AccountStatus;
+  currency: string;
+  spendingLimit: number;
+  amountSpent: number;
+  outstandingBalance: number;
+}
+
+export function fetchMetaAccountSummaryApi(adAccountId: string) {
+  return apiFetch<{ ok: boolean; account: MetaAccountBillingSummary }>('/api/meta/account-summary', {
+    method: 'POST',
+    body: JSON.stringify({ adAccountId }),
+  });
+}
+
 export function syncMetaCampaignsApi(params: {
   adAccountId: string;
   datePreset?: string;
@@ -2036,6 +2053,7 @@ export function syncMetaCampaignsApi(params: {
   return apiFetch<{
     ok: boolean;
     adAccountId: string;
+    accountSummary?: MetaAccountBillingSummary | null;
     pages: Array<{ metaPageId: string; pageName: string; profileImageUrl: string }>;
     campaigns: Array<{
       metaCampaignId: string;
@@ -2178,7 +2196,12 @@ export async function pruneNonKhuzamaCampaignData(
 
 const campaignSyncInFlight = new Map<
   string,
-  Promise<{ campaignsCount: number; pagesCount: number; adAccountId: string }>
+  Promise<{
+    campaignsCount: number;
+    pagesCount: number;
+    adAccountId: string;
+    accountSummary?: MetaAccountBillingSummary | null;
+  }>
 >();
 
 export async function syncAccountCampaignsToFirestore(params: {
@@ -2188,7 +2211,12 @@ export async function syncAccountCampaignsToFirestore(params: {
   accounts?: AdAccount[];
   pricing?: WorkspacePricing | null;
   datePreset?: string;
-}): Promise<{ campaignsCount: number; pagesCount: number; adAccountId: string }> {
+}): Promise<{
+  campaignsCount: number;
+  pagesCount: number;
+  adAccountId: string;
+  accountSummary?: MetaAccountBillingSummary | null;
+}> {
   const lockKey = normalizeMetaAccountId(params.adAccountId) || params.adAccountId;
   const activePromise = campaignSyncInFlight.get(lockKey);
   if (activePromise) return activePromise;
@@ -2405,6 +2433,7 @@ export async function syncAccountCampaignsToFirestore(params: {
       campaignsCount: res.campaigns.length,
       pagesCount: res.pages.length,
       adAccountId: res.adAccountId,
+      accountSummary: res.accountSummary ?? null,
     };
   })();
 

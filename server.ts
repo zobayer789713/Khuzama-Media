@@ -415,6 +415,38 @@ async function fetchAccountOverviewFromMeta(cleanId: string) {
   };
 }
 
+async function fetchAccountBillingSnapshot(cleanId: string) {
+  const account = await metaGraphFetch<{
+    id: string;
+    account_id: string;
+    name?: string;
+    account_status?: number;
+    currency?: string;
+    spend_cap?: string;
+    amount_spent?: string;
+    balance?: string;
+  }>(`/act_${cleanId}`, {
+    params: {
+      fields: 'id,account_id,name,account_status,currency,spend_cap,amount_spent,balance',
+    },
+  });
+
+  const currency = account.currency || 'USD';
+  const amountSpent = minorUnitsToMajor(account.amount_spent, currency);
+  const metaSpendCap = minorUnitsToMajor(account.spend_cap, currency);
+  const outstandingBalance = minorUnitsToMajor(account.balance, currency);
+
+  return {
+    metaAccountId: account.id || `act_${cleanId}`,
+    accountName: (account.name || `Meta Ad Account ${cleanId}`).trim(),
+    status: mapMetaAccountStatus(Number(account.account_status ?? 1)),
+    currency,
+    spendingLimit: metaSpendCap > 0 ? metaSpendCap : amountSpent,
+    amountSpent,
+    outstandingBalance,
+  };
+}
+
 type RawMetaCampaign = {
   id: string;
   name: string;
@@ -810,6 +842,27 @@ async function startServer() {
     }
   });
 
+  // Fetch lightweight Ad Account billing summary (e.g. Khuzama Media Outstanding Balance)
+  app.post(
+    '/api/meta/account-summary',
+    requirePermission(['viewCampaigns', 'manageCampaigns', 'viewAdAccounts', 'manageAdAccounts']),
+    async (req, res) => {
+      const rawAccountId = req.body?.adAccountId || process.env.META_DEFAULT_AD_ACCOUNT_ID;
+      const cleanId = sanitizeAdAccountId(rawAccountId);
+      if (!cleanId) {
+        res.status(400).json({ error: 'Invalid Meta Ad Account ID.' });
+        return;
+      }
+
+      try {
+        const account = await fetchAccountBillingSnapshot(cleanId);
+        res.json({ ok: true, account });
+      } catch (err: any) {
+        res.status(err.status || 500).json({ error: err.message || 'Failed to fetch Meta Ad Account balance.' });
+      }
+    }
+  );
+
   // Import or refresh a Meta Ad Account via official Graph API
   app.post('/api/meta/import-account', requirePermission(['manageAdAccounts']), async (req, res) => {
     const cleanId = sanitizeAdAccountId(req.body?.adAccountId);
@@ -1054,10 +1107,14 @@ async function startServer() {
     const until = typeof req.body?.until === 'string' ? req.body.until : '';
 
     try {
-      const result = await fetchAccountCampaignsFromMeta(cleanId, { datePreset, since, until });
+      const [result, accountSummary] = await Promise.all([
+        fetchAccountCampaignsFromMeta(cleanId, { datePreset, since, until }),
+        fetchAccountBillingSnapshot(cleanId).catch(() => null),
+      ]);
       res.json({
         ok: true,
         ...result,
+        accountSummary,
       });
     } catch (err: any) {
       res.status(err.status || 500).json({ error: err.message || 'Failed to sync campaigns from Meta API.' });
