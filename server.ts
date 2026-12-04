@@ -731,6 +731,10 @@ async function startServer() {
   const defaultAllowedOrigins = new Set([
     `https://${firebaseConfig.projectId}.web.app`,
     `https://${firebaseConfig.projectId}.firebaseapp.com`,
+    'https://khuzama-media-portal.web.app',
+    'https://khuzama-media-portal.firebaseapp.com',
+    'https://khuzamamedia.xyz',
+    'https://www.khuzamamedia.xyz',
     'http://localhost:3000',
     'http://127.0.0.1:3000',
     'http://localhost:5173',

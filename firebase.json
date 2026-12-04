@@ -1,5 +1,6 @@
 {
   "hosting": {
+    "site": "khuzama-media-portal",
     "public": "dist",
     "ignore": [
       "firebase.json",

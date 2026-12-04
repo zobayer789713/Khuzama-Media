@@ -127,6 +127,7 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
         activeCampaignCount: res.account.activeCampaignCount,
         spentToday: res.account.spentToday,
         spentThisMonth: res.account.spentThisMonth,
+        monthlySpend: res.account.monthlySpend,
         metaActualSpendCap: res.account.metaActualSpendCap,
         ...(res.account.metaActualSpendCap > 0 ? { spendingLimit: res.account.metaActualSpendCap } : {}),
         sourceType: 'meta_api',
@@ -166,6 +167,7 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
           activeCampaignCount: res.account.activeCampaignCount,
           spentToday: res.account.spentToday,
           spentThisMonth: res.account.spentThisMonth,
+          monthlySpend: res.account.monthlySpend,
           metaActualSpendCap: res.account.metaActualSpendCap,
           ...(res.account.metaActualSpendCap > 0 ? { spendingLimit: res.account.metaActualSpendCap } : {}),
           sourceType: 'meta_api',
@@ -805,13 +807,14 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
             return (
               <article
                 key={acc.id}
-                className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6 shadow-xs hover:border-blue-200 dark:hover:border-blue-800/80 hover:shadow-md transition-all"
+                className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6 shadow-xs hover:border-blue-200 dark:hover:border-blue-800/80 hover:shadow-md transition-all space-y-5"
               >
-                <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-6">
-                  {/* Left: Identity & Status */}
-                  <div className="min-w-0 xl:w-72 shrink-0 space-y-1.5">
-                    <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-                      <span className="font-semibold text-slate-700 dark:text-slate-200 truncate">{acc.clientName}</span>
+                {/* Top Row: Account Identity & Action Controls */}
+                <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4">
+                  {/* Identity & Status */}
+                  <div className="min-w-0 space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                      <span className="font-semibold text-slate-700 dark:text-slate-200">{acc.clientName}</span>
                       <span aria-hidden="true">·</span>
                       <span
                         className={`font-semibold ${
@@ -824,17 +827,15 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
                       >
                         {acc.status}
                       </span>
-                    </div>
-
-                    <h3 className="text-lg font-bold text-slate-900 dark:text-white truncate">{acc.accountName}</h3>
-
-                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                      <span aria-hidden="true">·</span>
                       <span className="font-mono text-slate-600 dark:text-slate-300">{acc.metaAccountId}</span>
                       <span aria-hidden="true">·</span>
                       <span>{acc.sourceType === 'meta_api' ? 'Meta API Synced' : 'Internal Allocation'}</span>
                     </div>
 
-                    <div className="pt-1 flex flex-wrap items-center gap-3 text-[11px] text-slate-500 dark:text-slate-400">
+                    <h3 className="text-lg sm:text-xl font-bold text-slate-900 dark:text-white truncate">{acc.accountName}</h3>
+
+                    <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-500 dark:text-slate-400">
                       <span>
                         Edits: <strong className="text-slate-700 dark:text-slate-200 tabular-nums">{acc.budgetEditsCount}</strong>
                       </span>
@@ -852,78 +853,8 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
                     </div>
                   </div>
 
-                  {/* Middle: Financial Metrics & Progress */}
-                  <div className={`flex-1 grid grid-cols-2 sm:grid-cols-3 ${isAdmin ? 'xl:grid-cols-5' : 'xl:grid-cols-4'} gap-3 items-stretch`}>
-                    <div className="rounded-xl bg-slate-50/80 dark:bg-slate-800/50 p-3">
-                      <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Total Spending Limit</div>
-                      <div className="mt-0.5 text-base sm:text-lg font-bold text-slate-900 dark:text-white tabular-nums">
-                        {formatCurrency(acc.spendingLimit, acc.currency)}
-                      </div>
-                      <div className="mt-0.5 text-[10px] text-slate-400 dark:text-slate-500">
-                        {acc.metaActualSpendCap && acc.metaActualSpendCap > 0 ? 'Meta Spend Cap' : 'Account Cap'}
-                      </div>
-                    </div>
-                    <div className="rounded-xl bg-slate-50/80 dark:bg-slate-800/50 p-3">
-                      <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Total Spent</div>
-                      <div className="mt-0.5 text-base sm:text-lg font-bold text-slate-800 dark:text-slate-200 tabular-nums">
-                        {formatCurrency(acc.amountSpent, acc.currency)}
-                      </div>
-                      <div className="mt-0.5 text-[10px] text-slate-400 dark:text-slate-500 tabular-nums">
-                        Today: {formatCurrency(acc.spentToday || 0, acc.currency)}
-                      </div>
-                    </div>
-                    <div className="rounded-xl bg-blue-50/70 dark:bg-blue-950/40 p-3">
-                      <div className="text-[11px] font-medium text-blue-700/80 dark:text-blue-300">Remaining Spending</div>
-                      <div className="mt-0.5 text-base sm:text-lg font-bold text-blue-700 dark:text-blue-400 tabular-nums">
-                        {formatCurrency(acc.remainingLimit, acc.currency)}
-                      </div>
-                      <div className="mt-0.5 text-[10px] text-blue-600/80 dark:text-blue-300/80 tabular-nums">
-                        {Math.max(0, 100 - pct)}% remaining
-                      </div>
-                    </div>
-                    <div className="rounded-xl bg-emerald-50/60 dark:bg-emerald-950/30 p-3">
-                      <div className="text-[11px] font-medium text-emerald-700/90 dark:text-emerald-300">Active Campaigns</div>
-                      <div className="mt-0.5 text-base sm:text-lg font-bold text-emerald-700 dark:text-emerald-400 tabular-nums">
-                        {formatNumber(acc.activeCampaignCount ?? 0)}
-                      </div>
-                      <div className="mt-0.5 text-[10px] text-emerald-700/75 dark:text-emerald-300/75">
-                        Running now
-                      </div>
-                    </div>
-                    {isAdmin && (
-                      <div className="rounded-xl border border-violet-200/70 dark:border-violet-900/50 bg-violet-50/70 dark:bg-violet-950/30 p-3">
-                        <div className="text-[11px] font-medium text-violet-700 dark:text-violet-300">Outstanding Balance</div>
-                        <div className="mt-0.5 text-base sm:text-lg font-bold text-violet-700 dark:text-violet-300 tabular-nums font-mono">
-                          {formatCurrency(acc.outstandingBalance ?? 0, acc.currency)}
-                        </div>
-                        <div className="mt-0.5 text-[10px] text-violet-600/80 dark:text-violet-400/80">
-                          Admin only
-                        </div>
-                      </div>
-                    )}
-
-                    <div className="col-span-full">
-                      <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 mb-1.5">
-                        <span>Budget utilization</span>
-                        <span className="tabular-nums font-mono font-semibold text-slate-700 dark:text-slate-300">
-                          {pct}% used · {formatCurrency(Math.max(0, acc.remainingLimit), acc.currency)} left
-                        </span>
-                      </div>
-                      <div className="h-2 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
-                        <div
-                          className={`h-full rounded-full transition-all ${
-                            pct >= 90
-                              ? 'bg-gradient-to-r from-amber-500 to-orange-500'
-                              : 'bg-gradient-to-r from-[#1877F2] to-indigo-500'
-                          }`}
-                          style={{ width: `${pct}%` }}
-                        />
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Right: Actions */}
-                  <div className="flex flex-wrap items-center gap-2 xl:w-[360px] xl:justify-end shrink-0">
+                  {/* Actions */}
+                  <div className="flex flex-wrap items-center gap-2 lg:justify-end shrink-0">
                     {canManageAccounts && (
                       <>
                         <button
@@ -1044,6 +975,81 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
                         </button>
                       </>
                     )}
+                  </div>
+                </div>
+
+                {/* Middle Row: Spacious Full-Width Financial Metrics */}
+                <div className={`grid grid-cols-2 sm:grid-cols-3 ${isAdmin ? 'lg:grid-cols-5' : 'lg:grid-cols-4'} gap-3 items-stretch`}>
+                  <div className="rounded-xl bg-slate-50/90 dark:bg-slate-800/50 p-3.5">
+                    <div className="text-xs font-medium text-slate-500 dark:text-slate-400 whitespace-nowrap">Total Spending Limit</div>
+                    <div className="mt-1 text-lg sm:text-xl font-bold text-slate-900 dark:text-white tabular-nums font-mono">
+                      {formatCurrency(acc.spendingLimit, acc.currency)}
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-slate-400 dark:text-slate-500">
+                      {acc.metaActualSpendCap && acc.metaActualSpendCap > 0 ? 'Meta Spend Cap' : 'Account Cap'}
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl bg-slate-50/90 dark:bg-slate-800/50 p-3.5">
+                    <div className="text-xs font-medium text-slate-500 dark:text-slate-400 whitespace-nowrap">Total Spent</div>
+                    <div className="mt-1 text-lg sm:text-xl font-bold text-slate-800 dark:text-slate-100 tabular-nums font-mono">
+                      {formatCurrency(acc.amountSpent, acc.currency)}
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-slate-400 dark:text-slate-500 tabular-nums">
+                      Month: {formatCurrency(acc.spentThisMonth || 0, acc.currency)} · Today: {formatCurrency(acc.spentToday || 0, acc.currency)}
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl bg-blue-50/80 dark:bg-blue-950/40 p-3.5">
+                    <div className="text-xs font-medium text-blue-700/90 dark:text-blue-300 whitespace-nowrap">Remaining Spending</div>
+                    <div className="mt-1 text-lg sm:text-xl font-bold text-blue-700 dark:text-blue-400 tabular-nums font-mono">
+                      {formatCurrency(acc.remainingLimit, acc.currency)}
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-blue-600/80 dark:text-blue-300/80 tabular-nums">
+                      {Math.max(0, 100 - pct)}% remaining
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 p-3.5">
+                    <div className="text-xs font-medium text-emerald-700/90 dark:text-emerald-300 whitespace-nowrap">Active Campaigns</div>
+                    <div className="mt-1 text-lg sm:text-xl font-bold text-emerald-700 dark:text-emerald-400 tabular-nums font-mono">
+                      {formatNumber(acc.activeCampaignCount ?? 0)}
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-emerald-700/75 dark:text-emerald-300/75">
+                      Running now
+                    </div>
+                  </div>
+
+                  {isAdmin && (
+                    <div className="col-span-2 sm:col-span-1 rounded-xl border border-violet-200/70 dark:border-violet-900/50 bg-violet-50/70 dark:bg-violet-950/30 p-3.5">
+                      <div className="text-xs font-medium text-violet-700 dark:text-violet-300 whitespace-nowrap">Outstanding Balance</div>
+                      <div className="mt-1 text-lg sm:text-xl font-bold text-violet-700 dark:text-violet-300 tabular-nums font-mono">
+                        {formatCurrency(acc.outstandingBalance ?? 0, acc.currency)}
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-violet-600/80 dark:text-violet-400/80">
+                        Admin only
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Bottom Row: Full-Width Budget Utilization */}
+                <div>
+                  <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 mb-1.5">
+                    <span>Budget utilization</span>
+                    <span className="tabular-nums font-mono font-semibold text-slate-700 dark:text-slate-300">
+                      {pct}% used · {formatCurrency(Math.max(0, acc.remainingLimit), acc.currency)} left
+                    </span>
+                  </div>
+                  <div className="h-2 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                    <div
+                      className={`h-full rounded-full transition-all ${
+                        pct >= 90
+                          ? 'bg-gradient-to-r from-amber-500 to-orange-500'
+                          : 'bg-gradient-to-r from-[#1877F2] to-indigo-500'
+                      }`}
+                      style={{ width: `${pct}%` }}
+                    />
                   </div>
                 </div>
               </article>

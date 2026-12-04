@@ -448,7 +448,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
 
     return (
       <div className="space-y-4">
-        <section className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3">
+        <section className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-7 gap-3">
           {kpiCards.map((card) => (
             <div
               key={card.label}
@@ -480,7 +480,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
               {emptyMessage}
             </div>
           ) : (
-            <div className="space-y-2.5">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5">
               {filteredList.map((cmp) => {
                 const metric = resolveCampaignResultMetric(cmp);
                 const monthSpend = getCampaignMonthlySpend(cmp, currentMonthKey);
@@ -698,7 +698,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
     return (
       <div className="min-h-screen bg-[#F4F7FB] dark:bg-slate-950 pb-12 transition-colors">
         <header className="sticky top-0 z-30 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md">
-          <div className="mx-auto flex max-w-4xl items-center justify-between gap-3 px-4 py-3">
+          <div className="flex w-full items-center justify-between gap-3 px-4 sm:px-6 lg:px-8 py-3">
             <div className="min-w-0">
               <div className="flex items-center gap-2 text-[11px] font-medium text-slate-500 dark:text-slate-400">
                 <Lock className="h-3 w-3 text-blue-600 dark:text-blue-400 shrink-0" />
@@ -724,7 +724,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
           </div>
         </header>
 
-        <main className="mx-auto max-w-4xl px-4 pt-4 space-y-4">
+        <main className="w-full px-4 sm:px-6 lg:px-8 pt-5 space-y-5">
           {/* Account Hero Summary */}
           <section className="relative overflow-hidden rounded-3xl bg-gradient-to-br from-[#0F172A] via-[#153A75] to-[#1877F2] p-5 sm:p-6 text-white shadow-lg">
             <div className="pointer-events-none absolute -right-12 -top-12 h-44 w-44 rounded-full bg-white/10 blur-2xl" />
@@ -822,7 +822,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
                 : 'No campaigns found for this Ad Account in the selected filter.'
             )
           ) : (
-            <>
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
               {/* Spending Overview Graph */}
               <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-xs">
                 <div className="flex items-center justify-between mb-4">
@@ -879,7 +879,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
                   </div>
                 )}
               </section>
-            </>
+            </div>
           )}
         </main>
 
@@ -898,7 +898,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
   return (
     <div className="min-h-screen bg-[#F4F7FB] dark:bg-slate-950 pb-12 transition-colors">
       <header className="sticky top-0 z-30 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md">
-        <div className="mx-auto flex max-w-4xl items-center justify-between gap-3 px-4 py-3">
+        <div className="flex w-full items-center justify-between gap-3 px-4 sm:px-6 lg:px-8 py-3">
           <div className="flex items-center gap-3 min-w-0">
             <PageAvatar
               pageName={effectiveCampaignPayload.pageName}
@@ -930,7 +930,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
         </div>
       </header>
 
-      <main className="mx-auto max-w-4xl px-4 pt-4 space-y-5">
+      <main className="w-full px-4 sm:px-6 lg:px-8 pt-5 space-y-5">
         {isMergedReport ? (
           <div className="space-y-6">
             {renderCampaignFilterToolbar()}

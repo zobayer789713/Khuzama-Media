@@ -286,7 +286,7 @@ const AdminWorkspace: React.FC = () => {
     <div className="min-h-screen bg-[#F4F7FB] dark:bg-slate-950 flex flex-col transition-colors">
       {/* Clean Top Header — No Permanent Left Sidebar */}
       <header className="sticky top-0 z-30 border-b border-slate-200/80 dark:border-slate-800 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md">
-        <div className="mx-auto flex max-w-7xl items-center justify-between gap-4 px-4 sm:px-6 h-16">
+        <div className="flex w-full items-center justify-between gap-4 px-4 sm:px-6 lg:px-8 h-16">
           {/* Brand + Nav Links */}
           <div className="flex items-center gap-6 min-w-0">
             <button
@@ -398,7 +398,7 @@ const AdminWorkspace: React.FC = () => {
         )}
       </header>
 
-      <main className="mx-auto w-full max-w-7xl flex-1 px-4 sm:px-6 py-7">
+      <main className="w-full flex-1 px-4 sm:px-6 lg:px-8 py-7">
         {!hasAnySection ? (
           <div className="mx-auto max-w-lg rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-8 text-center shadow-xs">
             <ShieldAlert className="mx-auto h-8 w-8 text-amber-500" />
