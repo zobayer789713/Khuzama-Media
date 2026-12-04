@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
-  BarChart3,
   CheckCircle2,
   ChevronRight,
   Clock,
@@ -23,6 +22,8 @@ import { SpendingBarChart, TrendAreaChart } from './Charts';
 import { OfflineIndicator, PWAInstallButton } from './PWAComponents';
 import { ThemeToggleButton } from '../lib/themeContext';
 import {
+  getCampaignMonthlySpend,
+  getCurrentMonthKey,
   resolveCampaignResultMetric,
   sortCampaignsByPriority,
   summarizeCampaignCostMetric,
@@ -94,8 +95,6 @@ function computePeriodStats(campaigns: SharedCampaignItem[], period: PeriodFilte
   let clicks = 0;
   let results = 0;
 
-  const aggregatedDailyMap = new Map<string, { spend: number; results: number }>();
-
   for (const c of campaigns) {
     const hasSeries = c.dailySeries && c.dailySeries.length > 0;
     const filtered = hasSeries ? filterSeries(c.dailySeries, period) : [];
@@ -112,25 +111,11 @@ function computePeriodStats(campaigns: SharedCampaignItem[], period: PeriodFilte
       clicks += filtered.reduce((s, d) => s + d.clicks, 0);
       results += filtered.reduce((s, d) => s + d.results, 0);
     }
-
-    for (const pt of filtered) {
-      const cur = aggregatedDailyMap.get(pt.date) || { spend: 0, results: 0 };
-      cur.spend += pt.spend;
-      cur.results += pt.results;
-      aggregatedDailyMap.set(pt.date, cur);
-    }
   }
 
   const activeCampaigns = campaigns.filter((c) => c.status === 'Active').length;
   const costPerResult = results > 0 ? spent / results : 0;
   const costSummary = summarizeCampaignCostMetric(campaigns);
-  const trend = Array.from(aggregatedDailyMap.entries())
-    .sort((a, b) => a[0].localeCompare(b[0]))
-    .map(([date, vals]) => ({
-      label: date.slice(5),
-      primary: Number(vals.spend.toFixed(2)),
-      secondary: vals.results,
-    }));
 
   return {
     spent,
@@ -141,7 +126,6 @@ function computePeriodStats(campaigns: SharedCampaignItem[], period: PeriodFilte
     costPerResult,
     costSummary,
     activeCampaigns,
-    trend,
   };
 }
 
@@ -158,7 +142,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
 
   const [accountTab, setAccountTab] = useState<AdAccountTab>('campaigns');
   const [period, setPeriod] = useState<PeriodFilter>('last_30d');
-  const [statusFilter, setStatusFilter] = useState<'All' | CampaignStatus>('All');
+  const [statusFilter, setStatusFilter] = useState<'All' | CampaignStatus>('Active');
   const [campaignQuery, setCampaignQuery] = useState('');
   const [selectedCampaignId, setSelectedCampaignId] = useState<string | null>(null);
 
@@ -416,14 +400,21 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
   const renderCampaignSectionBody = (
     sourceCampaigns: SharedCampaignItem[],
     currencyCode = 'USD',
-    emptyMessage = 'No campaigns found for this account yet.'
+    emptyMessage = 'No campaigns found for this account yet.',
+    showSyncStrip = true
   ) => {
     const filteredList = filterAndSortCampaigns(sourceCampaigns);
     const stats = computePeriodStats(filteredList, period);
     const cs = stats.costSummary;
+    const currentMonthKey = getCurrentMonthKey();
+    const spentThisMonth = sourceCampaigns.reduce(
+      (sum, c) => sum + getCampaignMonthlySpend(c, currentMonthKey),
+      0
+    );
 
     const kpiCards = [
       { label: 'Amount Spent', value: formatCurrency(stats.spent, currencyCode), icon: TrendingUp },
+      { label: 'Spent This Month', value: formatCurrency(spentThisMonth, currencyCode), icon: Wallet },
       { label: 'Reach', value: formatCompact(stats.reach), icon: Users },
       { label: 'Impressions', value: formatCompact(stats.impressions), icon: Eye },
     ];
@@ -457,7 +448,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
 
     return (
       <div className="space-y-4">
-        <section className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+        <section className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3">
           {kpiCards.map((card) => (
             <div
               key={card.label}
@@ -474,21 +465,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
           ))}
         </section>
 
-        <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 shadow-xs">
-          <div className="flex items-center justify-between mb-3">
-            <div>
-              <h2 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white">Performance Trend</h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400">Daily spending and conversion results</p>
-            </div>
-            <BarChart3 className="h-4 w-4 text-blue-600 dark:text-blue-400" />
-          </div>
-          <TrendAreaChart
-            data={stats.trend}
-            primaryLabel="Daily Spend"
-            secondaryLabel="Results"
-            height={200}
-          />
-        </section>
+        {showSyncStrip && syncControlStrip}
 
         <section className="space-y-2.5">
           <div className="flex items-center justify-between px-1">
@@ -506,6 +483,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
             <div className="space-y-2.5">
               {filteredList.map((cmp) => {
                 const metric = resolveCampaignResultMetric(cmp);
+                const monthSpend = getCampaignMonthlySpend(cmp, currentMonthKey);
                 const statusDotCls =
                   cmp.status === 'Active'
                     ? 'bg-emerald-500'
@@ -555,6 +533,9 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
                         </div>
                         <div className="mt-0.5 text-xs sm:text-sm font-bold text-slate-900 dark:text-white tabular-nums">
                           {formatCurrency(cmp.amountSpent, currencyCode)}
+                        </div>
+                        <div className="text-[10px] font-medium text-blue-700 dark:text-blue-400 tabular-nums">
+                          This mo: {formatCurrency(monthSpend, currencyCode)}
                         </div>
                       </div>
                       <div>
@@ -744,8 +725,6 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
         </header>
 
         <main className="mx-auto max-w-4xl px-4 pt-4 space-y-4">
-          {syncControlStrip}
-
           {/* Account Hero Summary */}
           <section className="relative overflow-hidden rounded-3xl bg-gradient-to-br from-[#0F172A] via-[#153A75] to-[#1877F2] p-5 sm:p-6 text-white shadow-lg">
             <div className="pointer-events-none absolute -right-12 -top-12 h-44 w-44 rounded-full bg-white/10 blur-2xl" />
@@ -952,11 +931,10 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
       </header>
 
       <main className="mx-auto max-w-4xl px-4 pt-4 space-y-5">
-        {syncControlStrip}
-
         {isMergedReport ? (
           <div className="space-y-6">
             {renderCampaignFilterToolbar()}
+            {syncControlStrip}
 
             {pageGroups!.map((group, idx) => {
               const activeInGroup = group.campaigns.filter((c) => c.status === 'Active').length;
@@ -990,7 +968,8 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
                   {renderCampaignSectionBody(
                     group.campaigns,
                     'USD',
-                    `No campaigns found for ${group.pageName} in the selected filter.`
+                    `No campaigns found for ${group.pageName} in the selected filter.`,
+                    false
                   )}
                 </section>
               );

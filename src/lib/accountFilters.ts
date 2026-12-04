@@ -649,7 +649,10 @@ export function getAccountMonthlySpend(account: AdAccount, monthKey: string): nu
   return 0;
 }
 
-export function getCampaignMonthlySpend(campaign: Campaign, monthKey: string): number {
+export function getCampaignMonthlySpend(
+  campaign: Pick<Campaign, 'amountSpent' | 'startDate' | 'dailySeries'>,
+  monthKey: string
+): number {
   if (monthKey === 'ALL') {
     return Math.max(0, Number(campaign.amountSpent || 0));
   }
