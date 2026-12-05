@@ -55,25 +55,29 @@ type AdAccountTab = 'campaigns' | 'spending';
 
 const AUTO_SYNC_INTERVAL_MS = 15 * 60 * 1000;
 
+function toLocalDateStr(d: Date): string {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
 function filterSeries(series: DailyPoint[], period: PeriodFilter): DailyPoint[] {
   if (!series || series.length === 0 || period === 'all') return series || [];
   const now = new Date();
-  const todayStr = now.toISOString().slice(0, 10);
+  const todayStr = toLocalDateStr(now);
   const y = new Date(now);
   y.setDate(now.getDate() - 1);
-  const yesterdayStr = y.toISOString().slice(0, 10);
+  const yesterdayStr = toLocalDateStr(y);
 
   if (period === 'today') return series.filter((d) => d.date === todayStr);
   if (period === 'yesterday') return series.filter((d) => d.date === yesterdayStr);
   if (period === 'last_7d') {
     const cut = new Date(now);
-    cut.setDate(now.getDate() - 7);
-    return series.filter((d) => d.date >= cut.toISOString().slice(0, 10));
+    cut.setDate(now.getDate() - 6);
+    return series.filter((d) => d.date >= toLocalDateStr(cut));
   }
   if (period === 'last_30d') {
     const cut = new Date(now);
-    cut.setDate(now.getDate() - 30);
-    return series.filter((d) => d.date >= cut.toISOString().slice(0, 10));
+    cut.setDate(now.getDate() - 29);
+    return series.filter((d) => d.date >= toLocalDateStr(cut));
   }
   if (period === 'this_month') {
     return series.filter((d) => d.date.startsWith(todayStr.slice(0, 7)));
@@ -141,7 +145,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
   const [countdownText, setCountdownText] = useState<string>('15:00');
 
   const [accountTab, setAccountTab] = useState<AdAccountTab>('campaigns');
-  const [period, setPeriod] = useState<PeriodFilter>('last_30d');
+  const [period, setPeriod] = useState<PeriodFilter>('all');
   const [statusFilter, setStatusFilter] = useState<'All' | CampaignStatus>('Active');
   const [campaignQuery, setCampaignQuery] = useState('');
   const [selectedCampaignId, setSelectedCampaignId] = useState<string | null>(null);
@@ -363,7 +367,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
             aria-label="Reporting period"
             className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 focus:border-blue-500 focus:outline-none"
           >
-            <option value="all">All Time</option>
+            <option value="all">All Time (Maximum)</option>
             <option value="today">Today</option>
             <option value="yesterday">Yesterday</option>
             <option value="last_7d">Last 7 Days</option>
@@ -431,13 +435,13 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
       kpiCards.push(
         {
           label: cs.primaryResultLabel,
-          value: formatNumber(period === 'all' ? cs.primaryResultCount : stats.results || cs.primaryResultCount),
+          value: formatNumber(period === 'all' ? cs.primaryResultCount : stats.results),
           icon: CheckCircle2,
         },
         {
           label: cs.primaryCostLabel,
           value: formatCurrency(
-            period === 'all' ? cs.primaryCostValue || stats.costPerResult : stats.costPerResult || cs.primaryCostValue,
+            period === 'all' ? cs.primaryCostValue || stats.costPerResult : stats.costPerResult,
             currencyCode
           ),
           icon: MousePointerClick,

@@ -105,6 +105,10 @@ function writeCachedKhuzamaSummary(summary: MetaAccountBillingSummary) {
 const inputCls =
   'w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-blue-500 dark:focus:border-blue-400 focus:outline-none';
 
+function toLocalDateStr(d: Date): string {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
 function filterSeriesByRange(
   series: DailyPoint[],
   preset: DateFilterPreset,
@@ -115,23 +119,23 @@ function filterSeriesByRange(
   if (preset === 'all') return series;
 
   const now = new Date();
-  const todayStr = now.toISOString().slice(0, 10);
+  const todayStr = toLocalDateStr(now);
   const yesterday = new Date(now);
   yesterday.setDate(now.getDate() - 1);
-  const yesterdayStr = yesterday.toISOString().slice(0, 10);
+  const yesterdayStr = toLocalDateStr(yesterday);
 
   if (preset === 'today') return series.filter((p) => p.date === todayStr);
   if (preset === 'yesterday') return series.filter((p) => p.date === yesterdayStr);
   if (preset === 'last_7d') {
     const cut = new Date(now);
-    cut.setDate(now.getDate() - 7);
-    const cutStr = cut.toISOString().slice(0, 10);
+    cut.setDate(now.getDate() - 6);
+    const cutStr = toLocalDateStr(cut);
     return series.filter((p) => p.date >= cutStr);
   }
   if (preset === 'last_30d') {
     const cut = new Date(now);
-    cut.setDate(now.getDate() - 30);
-    const cutStr = cut.toISOString().slice(0, 10);
+    cut.setDate(now.getDate() - 29);
+    const cutStr = toLocalDateStr(cut);
     return series.filter((p) => p.date >= cutStr);
   }
   if (preset === 'this_month') {
@@ -186,7 +190,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
   const [selectedCampaign, setSelectedCampaign] = useState<Campaign | null>(null);
 
   // Campaign detail date filter
-  const [datePreset, setDatePreset] = useState<DateFilterPreset>('last_30d');
+  const [datePreset, setDatePreset] = useState<DateFilterPreset>('all');
   const [customStart, setCustomStart] = useState('');
   const [customEnd, setCustomEnd] = useState('');
   const [liveInsightsSeries, setLiveInsightsSeries] = useState<DailyPoint[] | null>(null);
@@ -275,7 +279,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
           existingPages: latestSyncInputsRef.current.rawPagesList,
           existingCampaigns: latestSyncInputsRef.current.rawCampaignsList,
           pricing: latestSyncInputsRef.current.pricing,
-          datePreset: 'last_30d',
+          datePreset: 'maximum',
         });
         if (res.accountSummary) {
           setKhuzamaSummary(res.accountSummary);
@@ -435,7 +439,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
         existingPages: rawPagesList,
         existingCampaigns: rawCampaignsList,
         pricing,
-        datePreset: 'last_30d',
+        datePreset: 'maximum',
       });
 
       if (res.accountSummary) {
@@ -1001,7 +1005,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                             }`}
                             onClick={() => {
                               setLiveInsightsSeries(null);
-                              setDatePreset('last_30d');
+                              setDatePreset('all');
                               setSelectedCampaign(cmp);
                             }}
                           >
@@ -1089,7 +1093,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                                   type="button"
                                   onClick={() => {
                                     setLiveInsightsSeries(null);
-                                    setDatePreset('last_30d');
+                                    setDatePreset('all');
                                     setSelectedCampaign(cmp);
                                   }}
                                   className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
@@ -1157,7 +1161,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                     { id: 'last_7d', label: 'Last 7 Days' },
                     { id: 'last_30d', label: 'Last 30 Days' },
                     { id: 'this_month', label: 'This Month' },
-                    { id: 'all', label: 'All Time' },
+                    { id: 'all', label: 'All Time (Maximum)' },
                     { id: 'custom', label: 'Custom' },
                   ].map((opt) => (
                     <button

@@ -2224,7 +2224,7 @@ export async function syncAccountCampaignsToFirestore(params: {
   const task = (async () => {
     const res = await syncMetaCampaignsApi({
       adAccountId: params.adAccountId,
-      datePreset: params.datePreset || 'last_30d',
+      datePreset: params.datePreset || 'maximum',
     });
 
     // Campaign dollar pricing is strictly independent from Ad Account dollar pricing.

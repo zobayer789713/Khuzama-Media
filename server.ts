@@ -321,13 +321,69 @@ async function fetchActiveCampaignCount(cleanId: string): Promise<number> {
   }
 }
 
-async function fetchMonthlySpendMap(cleanId: string): Promise<Record<string, number>> {
+const DEFAULT_META_TIMEZONE = 'Asia/Dhaka';
+
+function formatDateInTimeZone(date: Date, timeZone = DEFAULT_META_TIMEZONE): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: timeZone || DEFAULT_META_TIMEZONE,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(date);
+  } catch {
+    return date.toISOString().slice(0, 10);
+  }
+}
+
+function buildInclusiveTimeRange(daysBack: number, timeZone = DEFAULT_META_TIMEZONE): { since: string; until: string } {
+  const now = new Date();
+  const sinceDate = new Date(now.getTime() - daysBack * 86_400_000);
+  return {
+    since: formatDateInTimeZone(sinceDate, timeZone),
+    until: formatDateInTimeZone(now, timeZone),
+  };
+}
+
+function applyInclusiveDateRangeParams(
+  params: Record<string, string>,
+  options: { datePreset?: string; since?: string; until?: string; timeZone?: string }
+): void {
+  const tz = options.timeZone || DEFAULT_META_TIMEZONE;
+  const preset = options.datePreset || 'maximum';
+  if (options.since && options.until) {
+    params.time_range = JSON.stringify({ since: options.since, until: options.until });
+    return;
+  }
+  // Meta Graph API rolling presets (last_7d, last_30d, last_90d) stop at yesterday and omit today's live delivery.
+  // Convert them to explicit inclusive time_range up to today in the ad account's timezone.
+  if (preset === 'last_7d') {
+    params.time_range = JSON.stringify(buildInclusiveTimeRange(6, tz));
+    return;
+  }
+  if (preset === 'last_30d') {
+    params.time_range = JSON.stringify(buildInclusiveTimeRange(29, tz));
+    return;
+  }
+  if (preset === 'last_90d') {
+    params.time_range = JSON.stringify(buildInclusiveTimeRange(89, tz));
+    return;
+  }
+  // 'maximum', 'today', 'yesterday', 'this_month' natively resolve in the ad account's timezone and include today.
+  params.date_preset = preset;
+}
+
+async function fetchMonthlySpendMap(
+  cleanId: string,
+  timezoneName = DEFAULT_META_TIMEZONE
+): Promise<Record<string, number>> {
   const monthlySpend: Record<string, number> = {};
   try {
-    const now = new Date();
-    const start = new Date(now.getFullYear(), now.getMonth() - 11, 1);
-    const since = `${start.getFullYear()}-${String(start.getMonth() + 1).padStart(2, '0')}-01`;
-    const until = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    const tz = timezoneName || DEFAULT_META_TIMEZONE;
+    const until = formatDateInTimeZone(new Date(), tz);
+    const [untilYear, untilMonth] = until.split('-').map(Number);
+    const startUtc = new Date(Date.UTC(untilYear, (untilMonth || 1) - 12, 1));
+    const since = `${startUtc.getUTCFullYear()}-${String(startUtc.getUTCMonth() + 1).padStart(2, '0')}-01`;
     const res = await metaGraphFetch<{ data?: Array<{ date_start?: string; spend?: string }> }>(
       `/act_${cleanId}/insights`,
       {
@@ -374,6 +430,7 @@ async function fetchAccountOverviewFromMeta(cleanId: string) {
   const metaSpendCap = minorUnitsToMajor(account.spend_cap, currency);
   const outstandingBalance = minorUnitsToMajor(account.balance, currency);
 
+  const accountTz = account.timezone_name || DEFAULT_META_TIMEZONE;
   let spentToday = 0;
   let spentThisMonth = 0;
   const [insightsOutcome, activeCampaignCount, monthlySpend] = await Promise.all([
@@ -386,15 +443,15 @@ async function fetchAccountOverviewFromMeta(cleanId: string) {
       }),
     ]).catch(() => null),
     fetchActiveCampaignCount(cleanId),
-    fetchMonthlySpendMap(cleanId),
+    fetchMonthlySpendMap(cleanId, accountTz),
   ]);
 
   if (insightsOutcome) {
     spentToday = Number(insightsOutcome[0].data?.[0]?.spend || 0);
     spentThisMonth = Number(insightsOutcome[1].data?.[0]?.spend || 0);
   }
-  const nowMk = `${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}`;
-  if (spentThisMonth > 0 && monthlySpend[nowMk] === undefined) {
+  const nowMk = formatDateInTimeZone(new Date(), accountTz).slice(0, 7);
+  if (spentThisMonth > 0 && (monthlySpend[nowMk] === undefined || spentThisMonth > monthlySpend[nowMk])) {
     monthlySpend[nowMk] = Number(spentThisMonth.toFixed(2));
   }
 
@@ -425,9 +482,10 @@ async function fetchAccountBillingSnapshot(cleanId: string) {
     spend_cap?: string;
     amount_spent?: string;
     balance?: string;
+    timezone_name?: string;
   }>(`/act_${cleanId}`, {
     params: {
-      fields: 'id,account_id,name,account_status,currency,spend_cap,amount_spent,balance',
+      fields: 'id,account_id,name,account_status,currency,spend_cap,amount_spent,balance,timezone_name',
     },
   });
 
@@ -444,6 +502,7 @@ async function fetchAccountBillingSnapshot(cleanId: string) {
     spendingLimit: metaSpendCap > 0 ? metaSpendCap : amountSpent,
     amountSpent,
     outstandingBalance,
+    timezoneName: account.timezone_name || DEFAULT_META_TIMEZONE,
   };
 }
 
@@ -523,12 +582,13 @@ function resolveAdSetRouting(c: RawMetaCampaign): { destinationType: string; opt
 
 async function fetchAccountCampaignsFromMeta(
   cleanId: string,
-  options: { datePreset?: string; since?: string; until?: string; currency?: string } = {}
+  options: { datePreset?: string; since?: string; until?: string; currency?: string; timezoneName?: string } = {}
 ) {
-  const datePreset = options.datePreset || 'last_30d';
+  const datePreset = options.datePreset || 'maximum';
   const since = options.since || '';
   const until = options.until || '';
   const currency = options.currency || 'USD';
+  const timezoneName = options.timezoneName || DEFAULT_META_TIMEZONE;
 
   const rawCampaigns: RawMetaCampaign[] = [];
   let afterCursor: string | undefined;
@@ -591,21 +651,20 @@ async function fetchAccountCampaignsFromMeta(
 
   const insightParams: Record<string, string> = {
     fields: 'spend,impressions,reach,clicks,inline_link_clicks,actions,action_values,cpm,cpc,ctr',
+    use_unified_attribution_setting: 'true',
   };
-  if (since && until) {
-    insightParams.time_range = JSON.stringify({ since, until });
-  } else {
-    insightParams.date_preset = datePreset;
-  }
+  applyInclusiveDateRangeParams(insightParams, { datePreset, since, until, timeZone: timezoneName });
 
   const dailyParams: Record<string, string> = {
     fields: 'spend,impressions,reach,clicks,inline_link_clicks,actions,action_values,cpm,cpc,ctr',
     time_increment: '1',
+    use_unified_attribution_setting: 'true',
+    limit: '100',
   };
   if (since && until) {
     dailyParams.time_range = JSON.stringify({ since, until });
   } else {
-    dailyParams.date_preset = 'last_90d';
+    dailyParams.time_range = JSON.stringify(buildInclusiveTimeRange(89, timezoneName));
   }
 
   const syncedCampaigns = await Promise.all(
@@ -959,6 +1018,7 @@ async function startServer() {
           const metaSpendCap = minorUnitsToMajor(account.spend_cap, currency);
           const outstandingBalance = minorUnitsToMajor(account.balance, currency);
 
+          const accountTz = account.timezone_name || DEFAULT_META_TIMEZONE;
           let spentToday = 0;
           let spentThisMonth = 0;
           const [insightsOutcome, activeCampaignCount, monthlySpend] = await Promise.all([
@@ -971,15 +1031,15 @@ async function startServer() {
               }),
             ]).catch(() => null),
             fetchActiveCampaignCount(cleanId),
-            fetchMonthlySpendMap(cleanId),
+            fetchMonthlySpendMap(cleanId, accountTz),
           ]);
 
           if (insightsOutcome) {
             spentToday = Number(insightsOutcome[0].data?.[0]?.spend || 0);
             spentThisMonth = Number(insightsOutcome[1].data?.[0]?.spend || 0);
           }
-          const nowMk = `${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}`;
-          if (spentThisMonth > 0 && monthlySpend[nowMk] === undefined) {
+          const nowMk = formatDateInTimeZone(new Date(), accountTz).slice(0, 7);
+          if (spentThisMonth > 0 && (monthlySpend[nowMk] === undefined || spentThisMonth > monthlySpend[nowMk])) {
             monthlySpend[nowMk] = Number(spentThisMonth.toFixed(2));
           }
 
@@ -1102,15 +1162,19 @@ async function startServer() {
       return;
     }
 
-    const datePreset = typeof req.body?.datePreset === 'string' ? req.body.datePreset : 'last_30d';
+    const datePreset = typeof req.body?.datePreset === 'string' ? req.body.datePreset : 'maximum';
     const since = typeof req.body?.since === 'string' ? req.body.since : '';
     const until = typeof req.body?.until === 'string' ? req.body.until : '';
 
     try {
-      const [result, accountSummary] = await Promise.all([
-        fetchAccountCampaignsFromMeta(cleanId, { datePreset, since, until }),
-        fetchAccountBillingSnapshot(cleanId).catch(() => null),
-      ]);
+      const accountSummary = await fetchAccountBillingSnapshot(cleanId).catch(() => null);
+      const result = await fetchAccountCampaignsFromMeta(cleanId, {
+        datePreset,
+        since,
+        until,
+        currency: accountSummary?.currency,
+        timezoneName: accountSummary?.timezoneName,
+      });
       res.json({
         ok: true,
         ...result,
@@ -1140,8 +1204,9 @@ async function startServer() {
       try {
         const account = await fetchAccountOverviewFromMeta(cleanId);
         const cmpRes = await fetchAccountCampaignsFromMeta(cleanId, {
-          datePreset: 'last_30d',
+          datePreset: 'maximum',
           currency: account.currency,
+          timezoneName: account.timezoneName,
         });
         res.json({
           ok: true,
@@ -1223,8 +1288,9 @@ async function startServer() {
         const snapshotLimit = readFsNumber(payloadFields.spendingLimit);
         const account = await fetchAccountOverviewFromMeta(cleanId);
         const cmpRes = await fetchAccountCampaignsFromMeta(cleanId, {
-          datePreset: 'last_30d',
+          datePreset: 'maximum',
           currency: account.currency,
+          timezoneName: account.timezoneName,
         });
 
         const effectiveLimit =
@@ -1256,7 +1322,7 @@ async function startServer() {
           },
           campaigns: cmpRes.campaigns.slice(0, 60).map((c) => ({
             ...c,
-            dailySeries: c.dailySeries.slice(-30),
+            dailySeries: c.dailySeries.slice(-60),
           })),
         };
 
@@ -1274,7 +1340,12 @@ async function startServer() {
           return;
         }
 
-        const cmpRes = await fetchAccountCampaignsFromMeta(cleanId, { datePreset: 'last_30d' });
+        const accountSnapshot = await fetchAccountBillingSnapshot(cleanId).catch(() => null);
+        const cmpRes = await fetchAccountCampaignsFromMeta(cleanId, {
+          datePreset: 'maximum',
+          currency: accountSnapshot?.currency,
+          timezoneName: accountSnapshot?.timezoneName,
+        });
         const rawGroups = payloadFields.pageGroups?.arrayValue?.values || [];
 
         if (rawGroups.length > 0) {
@@ -1298,7 +1369,7 @@ async function startServer() {
               profileImageUrl: groupProfileImg,
               campaigns: matched.slice(0, 60).map((c) => ({
                 ...c,
-                dailySeries: c.dailySeries.slice(-30),
+                dailySeries: c.dailySeries.slice(-60),
               })),
             };
           });
@@ -1329,7 +1400,7 @@ async function startServer() {
           syncedAt,
           campaigns: pageCampaigns.slice(0, 60).map((c) => ({
             ...c,
-            dailySeries: c.dailySeries.slice(-30),
+            dailySeries: c.dailySeries.slice(-60),
           })),
         };
 
@@ -1352,19 +1423,17 @@ async function startServer() {
       return;
     }
 
-    const datePreset = typeof req.body?.datePreset === 'string' ? req.body.datePreset : 'last_30d';
+    const datePreset = typeof req.body?.datePreset === 'string' ? req.body.datePreset : 'maximum';
     const since = typeof req.body?.since === 'string' ? req.body.since : '';
     const until = typeof req.body?.until === 'string' ? req.body.until : '';
 
     const params: Record<string, string> = {
       fields: 'spend,impressions,reach,clicks,inline_link_clicks,actions,action_values,cpm,cpc,ctr',
       time_increment: '1',
+      use_unified_attribution_setting: 'true',
+      limit: '100',
     };
-    if (since && until) {
-      params.time_range = JSON.stringify({ since, until });
-    } else {
-      params.date_preset = datePreset;
-    }
+    applyInclusiveDateRangeParams(params, { datePreset, since, until });
 
     try {
       const dailyRes = await metaGraphFetch<{ data?: any[] }>(`/${campaignId}/insights`, { params });
