@@ -20,7 +20,9 @@ import {
   adjustAdAccountLimit,
   createAdAccount,
   deleteAdAccount,
+  formatFirestoreActionError,
   importMetaAccountApi,
+  isFirestoreQuotaError,
   pruneNonTargetAdAccounts,
   recordActivityLog,
   recordNotification,
@@ -28,6 +30,7 @@ import {
   updateAdAccountDetails,
   updateAdAccountStatus,
   updateMetaSpendCapApi,
+  withFirestoreWriteTimeout,
 } from '../services/firestoreService';
 import { ShareLinkModal } from './ShareLinkModal';
 import { useAuth } from '../lib/authContext';
@@ -119,30 +122,38 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
     setBannerError(null);
     try {
       const res = await importMetaAccountApi(account.metaAccountId);
-      await updateAdAccountDetails(account, {
-        accountName: res.account.accountName,
-        status: res.account.status,
-        amountSpent: res.account.amountSpent,
-        outstandingBalance: res.account.outstandingBalance,
-        activeCampaignCount: res.account.activeCampaignCount,
-        spentToday: res.account.spentToday,
-        spentThisMonth: res.account.spentThisMonth,
-        monthlySpend: res.account.monthlySpend,
-        metaActualSpendCap: res.account.metaActualSpendCap,
-        ...(res.account.metaActualSpendCap > 0 ? { spendingLimit: res.account.metaActualSpendCap } : {}),
-        sourceType: 'meta_api',
-        syncTimestamp: true,
-      });
+      await withFirestoreWriteTimeout(
+        updateAdAccountDetails(account, {
+          accountName: res.account.accountName,
+          status: res.account.status,
+          amountSpent: res.account.amountSpent,
+          outstandingBalance: res.account.outstandingBalance,
+          activeCampaignCount: res.account.activeCampaignCount,
+          spentToday: res.account.spentToday,
+          spentThisMonth: res.account.spentThisMonth,
+          monthlySpend: res.account.monthlySpend,
+          metaActualSpendCap: res.account.metaActualSpendCap,
+          ...(res.account.metaActualSpendCap > 0 ? { spendingLimit: res.account.metaActualSpendCap } : {}),
+          sourceType: 'meta_api',
+          syncTimestamp: true,
+        })
+      );
       setBannerSuccess(`Synced ${res.account.accountName} from Meta Marketing API.`);
     } catch (err: any) {
-      setBannerError(err?.message || 'Meta sync failed.');
-      await recordNotification({
-        type: 'sync_failed',
-        title: 'API Synchronization Failed',
-        message: `Failed to sync ${account.accountName}: ${err?.message || 'Unknown error'}`,
-        targetType: 'ad_account',
-        targetId: account.id,
-      });
+      const msg = formatFirestoreActionError(err, 'Meta sync failed.');
+      setBannerError(msg);
+      if (!isFirestoreQuotaError(err)) {
+        await withFirestoreWriteTimeout(
+          recordNotification({
+            type: 'sync_failed',
+            title: 'API Synchronization Failed',
+            message: `Failed to sync ${account.accountName}: ${msg}`,
+            targetType: 'ad_account',
+            targetId: account.id,
+          }),
+          5_000
+        ).catch(() => {});
+      }
     } finally {
       setSyncingId(null);
     }
@@ -159,23 +170,25 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
     for (const acc of metaAccounts) {
       try {
         const res = await importMetaAccountApi(acc.metaAccountId);
-        await updateAdAccountDetails(acc, {
-          accountName: res.account.accountName,
-          status: res.account.status,
-          amountSpent: res.account.amountSpent,
-          outstandingBalance: res.account.outstandingBalance,
-          activeCampaignCount: res.account.activeCampaignCount,
-          spentToday: res.account.spentToday,
-          spentThisMonth: res.account.spentThisMonth,
-          monthlySpend: res.account.monthlySpend,
-          metaActualSpendCap: res.account.metaActualSpendCap,
-          ...(res.account.metaActualSpendCap > 0 ? { spendingLimit: res.account.metaActualSpendCap } : {}),
-          sourceType: 'meta_api',
-          syncTimestamp: true,
-        });
+        await withFirestoreWriteTimeout(
+          updateAdAccountDetails(acc, {
+            accountName: res.account.accountName,
+            status: res.account.status,
+            amountSpent: res.account.amountSpent,
+            outstandingBalance: res.account.outstandingBalance,
+            activeCampaignCount: res.account.activeCampaignCount,
+            spentToday: res.account.spentToday,
+            spentThisMonth: res.account.spentThisMonth,
+            monthlySpend: res.account.monthlySpend,
+            metaActualSpendCap: res.account.metaActualSpendCap,
+            ...(res.account.metaActualSpendCap > 0 ? { spendingLimit: res.account.metaActualSpendCap } : {}),
+            sourceType: 'meta_api',
+            syncTimestamp: true,
+          })
+        );
         synced++;
       } catch (err: any) {
-        setBannerError(err?.message || `Sync failed on ${acc.accountName}`);
+        setBannerError(formatFirestoreActionError(err, `Sync failed on ${acc.accountName}`));
         break;
       }
     }
@@ -199,7 +212,7 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
         );
       }
     } catch (err: any) {
-      setBannerError(err?.message || 'Failed to discover Meta Ad Accounts.');
+      setBannerError(formatFirestoreActionError(err, 'Failed to discover Meta Ad Accounts.'));
     } finally {
       setSyncingId(null);
     }
@@ -210,10 +223,10 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
     setBannerError(null);
     setBannerSuccess(null);
     try {
-      const removed = await pruneNonTargetAdAccounts(allAccounts);
+      const removed = await withFirestoreWriteTimeout(pruneNonTargetAdAccounts(allAccounts));
       setBannerSuccess(`Removed ${removed} unselected Ad Account(s). Only your 5 selected Ad Accounts remain.`);
     } catch (err: any) {
-      setBannerError(err?.message || 'Failed to remove extra Ad Accounts.');
+      setBannerError(formatFirestoreActionError(err, 'Failed to remove extra Ad Accounts.'));
     } finally {
       setSyncingId(null);
     }

@@ -17,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { SpendingBarChart, TrendAreaChart } from './Charts';
+import { CampaignThumbnail } from './CampaignThumbnail';
 import { useAuth } from '../lib/authContext';
 import {
   computeMonthlyLedger,
@@ -29,6 +30,7 @@ import {
 } from '../lib/accountFilters';
 import { formatBdt, formatCompact, formatCurrency, formatDateShort, formatNumber } from '../lib/format';
 import {
+  formatFirestoreActionError,
   syncAccountCampaignsToFirestore,
   syncAllMetaAccountsFromToken,
 } from '../services/firestoreService';
@@ -113,21 +115,28 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           syncedCampaigns += cmpRes.campaignsCount;
           syncedPages += cmpRes.pagesCount;
         } catch (cmpErr: any) {
-          syncWarnings.push(`${KHUZAMA_CAMPAIGN_ACCOUNT_NAME}: ${cmpErr?.message || 'skipped'}`);
+          syncWarnings.push(
+            `${KHUZAMA_CAMPAIGN_ACCOUNT_NAME}: ${formatFirestoreActionError(cmpErr, 'skipped')}`
+          );
         }
       }
 
-      setPullSuccess(
-        `Synced ${totalAccounts} selected Meta Ad Account(s) (${importedAccounts} new, ${updatedAccounts} updated${
-          removedAccounts > 0 ? `, ${removedAccounts} removed` : ''
-        })` +
-          (canManageCampaigns
-            ? ` and ${syncedCampaigns} ${KHUZAMA_CAMPAIGN_ACCOUNT_NAME} (${KHUZAMA_CAMPAIGN_ACCOUNT_ID}) campaign(s) across ${syncedPages} Facebook Page(s)`
-            : '') +
-          (syncWarnings.length > 0 ? ` (${syncWarnings.length} warning).` : '.')
-      );
+      if (syncWarnings.length > 0) {
+        setPullError(syncWarnings.join(' | '));
+      }
+
+      if (totalAccounts > 0 || syncedCampaigns > 0 || syncWarnings.length === 0) {
+        setPullSuccess(
+          `Synced ${totalAccounts} selected Meta Ad Account(s) (${importedAccounts} new, ${updatedAccounts} updated${
+            removedAccounts > 0 ? `, ${removedAccounts} removed` : ''
+          })` +
+            (canManageCampaigns && syncWarnings.length === 0
+              ? ` and ${syncedCampaigns} ${KHUZAMA_CAMPAIGN_ACCOUNT_NAME} (${KHUZAMA_CAMPAIGN_ACCOUNT_ID}) campaign(s) across ${syncedPages} Facebook Page(s).`
+              : '.')
+        );
+      }
     } catch (err: any) {
-      setPullError(err?.message || 'Failed to pull data from Meta Marketing API.');
+      setPullError(formatFirestoreActionError(err, 'Failed to pull data from Meta Marketing API.'));
     } finally {
       setPullingMeta(false);
     }
@@ -778,10 +787,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   onClick={() => canOpenCampaigns && onNavigate('campaigns', { pageId: cmp.pageId })}
                   className="w-full py-3 flex items-center justify-between gap-3 text-left hover:bg-slate-50/80 dark:hover:bg-slate-800/60 rounded-lg px-1.5 transition-colors disabled:hover:bg-transparent disabled:cursor-default"
                 >
-                  <div className="min-w-0">
-                    <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">{cmp.campaignName}</div>
-                    <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                      {cmp.pageName} · {cmp.status}
+                  <div className="flex items-center gap-3 min-w-0">
+                    <CampaignThumbnail src={cmp.thumbnailUrl} alt={cmp.campaignName} size="sm" />
+                    <div className="min-w-0">
+                      <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">{cmp.campaignName}</div>
+                      <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                        {cmp.pageName} · {cmp.status}
+                      </div>
                     </div>
                   </div>
                   <div className="text-right shrink-0">

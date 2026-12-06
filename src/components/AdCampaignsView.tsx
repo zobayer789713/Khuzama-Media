@@ -19,6 +19,8 @@ import {
   deleteCampaign,
   fetchMetaAccountSummaryApi,
   fetchMetaCampaignInsightsApi,
+  formatFirestoreActionError,
+  isFirestoreQuotaError,
   pruneNonKhuzamaCampaignData,
   recordNotification,
   syncAccountCampaignsToFirestore,
@@ -26,6 +28,7 @@ import {
   type MetaAccountBillingSummary,
 } from '../services/firestoreService';
 import { PageAvatar } from './PageAvatar';
+import { CampaignThumbnail } from './CampaignThumbnail';
 import { TrendAreaChart } from './Charts';
 import { ShareLinkModal } from './ShareLinkModal';
 import { useAuth } from '../lib/authContext';
@@ -75,10 +78,27 @@ interface AdCampaignsViewProps {
 
 type DateFilterPreset = 'all' | 'today' | 'yesterday' | 'last_7d' | 'last_30d' | 'this_month' | 'custom';
 
-const AUTO_CAMPAIGN_SYNC_COOLDOWN_MS = 3 * 60 * 1000;
-const AUTO_CAMPAIGN_SYNC_INTERVAL_MS = 5 * 60 * 1000;
+const AUTO_CAMPAIGN_SYNC_COOLDOWN_MS = 60 * 60 * 1000;
+const AUTO_CAMPAIGN_SYNC_TS_KEY = 'khuzama_last_campaign_sync_v1';
 const KHUZAMA_SUMMARY_CACHE_KEY = 'khuzama_account_summary_v1';
-let lastAutoCampaignSyncAt = 0;
+
+function readLastAutoCampaignSyncAt(): number {
+  try {
+    const raw = window.localStorage.getItem(AUTO_CAMPAIGN_SYNC_TS_KEY);
+    const n = raw ? Number(raw) : 0;
+    return Number.isFinite(n) ? n : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function writeLastAutoCampaignSyncAt(ts: number): void {
+  try {
+    window.localStorage.setItem(AUTO_CAMPAIGN_SYNC_TS_KEY, String(ts));
+  } catch {
+    // ignore storage limits
+  }
+}
 
 function readCachedKhuzamaSummary(): MetaAccountBillingSummary | null {
   try {
@@ -264,14 +284,15 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
     void refreshKhuzamaBalance();
   }, [isAdmin]);
 
-  // Automatically pull newly launched campaigns and new Facebook Pages for Khuzama Media
+  // Run at most one lightweight silent sync per 60 minutes on view open (no aggressive setInterval Firestore polling).
+  // Admins can always click "Sync Khuzama Media" for an immediate refresh.
   useEffect(() => {
     if (!canManageCampaigns) return;
 
     const runSilentSync = async () => {
       const now = Date.now();
-      if (now - lastAutoCampaignSyncAt < AUTO_CAMPAIGN_SYNC_COOLDOWN_MS) return;
-      lastAutoCampaignSyncAt = now;
+      if (now - readLastAutoCampaignSyncAt() < AUTO_CAMPAIGN_SYNC_COOLDOWN_MS) return;
+      writeLastAutoCampaignSyncAt(now);
       setSyncing(true);
       try {
         const res = await syncAccountCampaignsToFirestore({
@@ -285,8 +306,10 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
           setKhuzamaSummary(res.accountSummary);
           writeCachedKhuzamaSummary(res.accountSummary);
         }
-      } catch {
-        // Silent background check; manual Sync button surfaces detailed diagnostics if needed
+      } catch (err) {
+        if (isFirestoreQuotaError(err)) {
+          setBannerError(formatFirestoreActionError(err, 'Firestore daily write quota exceeded.'));
+        }
       } finally {
         setSyncing(false);
       }
@@ -294,15 +317,10 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
 
     const initialTimer = window.setTimeout(() => {
       void runSilentSync();
-    }, 600);
-
-    const intervalId = window.setInterval(() => {
-      void runSilentSync();
-    }, AUTO_CAMPAIGN_SYNC_INTERVAL_MS);
+    }, 1000);
 
     return () => {
       window.clearTimeout(initialTimer);
-      window.clearInterval(intervalId);
     };
   }, [canManageCampaigns]);
 
@@ -431,7 +449,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
     setSyncing(true);
     setBannerError(null);
     setBannerSuccess(null);
-    lastAutoCampaignSyncAt = Date.now();
+    writeLastAutoCampaignSyncAt(Date.now());
 
     try {
       const res = await syncAccountCampaignsToFirestore({
@@ -453,14 +471,20 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
         `Synchronized ${res.campaignsCount} ${KHUZAMA_CAMPAIGN_ACCOUNT_NAME} (${KHUZAMA_CAMPAIGN_ACCOUNT_ID}) campaign(s) across ${res.pagesCount} Facebook Page(s).`
       );
     } catch (err: any) {
-      setBannerError(err?.message || 'Failed to sync Khuzama Media campaigns from Meta Marketing API.');
-      await recordNotification({
-        type: 'sync_failed',
-        title: 'Campaign Sync Failed',
-        message: err?.message || 'Failed to sync Khuzama Media campaigns from Meta Marketing API.',
-        targetType: 'ad_account',
-        targetId: KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID,
-      });
+      const friendly = formatFirestoreActionError(
+        err,
+        'Failed to sync Khuzama Media campaigns from Meta Marketing API.'
+      );
+      setBannerError(friendly);
+      if (!isFirestoreQuotaError(err)) {
+        await recordNotification({
+          type: 'sync_failed',
+          title: 'Campaign Sync Failed',
+          message: friendly,
+          targetType: 'ad_account',
+          targetId: KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID,
+        }).catch(() => null);
+      }
     } finally {
       setSyncing(false);
     }
@@ -1010,9 +1034,16 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                             }}
                           >
                             <td className="py-3.5 px-4">
-                              <div className="font-semibold text-slate-900 dark:text-white">{cmp.campaignName}</div>
-                              <div className="text-xs font-mono text-slate-400 dark:text-slate-500">
-                                {cmp.pageName} · {cmp.metaCampaignId || cmp.id}
+                              <div className="flex items-center gap-3 min-w-0">
+                                <CampaignThumbnail src={cmp.thumbnailUrl} alt={cmp.campaignName} size="sm" />
+                                <div className="min-w-0">
+                                  <div className="font-semibold text-slate-900 dark:text-white leading-snug">
+                                    {cmp.campaignName}
+                                  </div>
+                                  <div className="text-xs font-mono text-slate-400 dark:text-slate-500 truncate">
+                                    {cmp.pageName} · {cmp.metaCampaignId || cmp.id}
+                                  </div>
+                                </div>
                               </div>
                             </td>
                             <td className="py-3.5 px-4" onClick={(e) => e.stopPropagation()}>
@@ -1134,13 +1165,22 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-4">
           <div className="w-full max-w-4xl rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden max-h-[90vh] flex flex-col">
             <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 px-6 py-4">
-              <div>
-                <h3 className="text-lg font-bold text-slate-900 dark:text-white">{selectedCampaign.campaignName}</h3>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  {selectedCampaign.pageName} · {selectedCampaign.objective} · Start:{' '}
-                  {formatScheduleDateTime(selectedCampaign.startDate, 'N/A')} · End:{' '}
-                  {selectedCampaign.endDate ? formatScheduleDateTime(selectedCampaign.endDate) : 'Ongoing'}
-                </p>
+              <div className="flex items-center gap-3.5 min-w-0">
+                <CampaignThumbnail
+                  src={selectedCampaign.thumbnailUrl}
+                  alt={selectedCampaign.campaignName}
+                  size="lg"
+                />
+                <div className="min-w-0">
+                  <h3 className="text-lg font-bold text-slate-900 dark:text-white truncate">
+                    {selectedCampaign.campaignName}
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    {selectedCampaign.pageName} · {selectedCampaign.objective} · Start:{' '}
+                    {formatScheduleDateTime(selectedCampaign.startDate, 'N/A')} · End:{' '}
+                    {selectedCampaign.endDate ? formatScheduleDateTime(selectedCampaign.endDate) : 'Ongoing'}
+                  </p>
+                </div>
               </div>
               <button
                 type="button"

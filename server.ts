@@ -161,6 +161,7 @@ async function metaGraphFetch<T = any>(
     headers: {
       Accept: 'application/json',
     },
+    signal: AbortSignal.timeout(25_000),
   };
 
   if (method === 'POST') {
@@ -528,14 +529,100 @@ type RawMetaCampaign = {
   };
   ads?: {
     data?: Array<{
+      status?: string;
+      effective_status?: string;
       creative?: {
+        id?: string;
         actor_id?: string;
-        object_story_spec?: { page_id?: string };
+        image_url?: string;
+        thumbnail_url?: string;
+        object_story_spec?: {
+          page_id?: string;
+          photo_data?: { url?: string };
+          link_data?: {
+            picture?: string;
+            image_url?: string;
+            child_attachments?: Array<{ picture?: string; image_url?: string }>;
+          };
+          video_data?: { image_url?: string };
+          template_data?: {
+            child_attachments?: Array<{ picture?: string; image_url?: string }>;
+          };
+        };
         effective_object_story_id?: string;
       };
     }>;
   };
 };
+
+function sanitizeHttpsImageUrl(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 2000) return '';
+  if (!/^https:\/\//i.test(trimmed)) return '';
+  return trimmed;
+}
+
+function extractCampaignCreativeMedia(c: RawMetaCampaign): {
+  highResUrl: string;
+  fallbackThumbUrl: string;
+  creativeId: string;
+  storyId: string;
+} {
+  const ads = c.ads?.data || [];
+  if (ads.length === 0) {
+    return { highResUrl: '', fallbackThumbUrl: '', creativeId: '', storyId: '' };
+  }
+
+  // Prefer active/delivering ads first so the thumbnail reflects the live post
+  const prioritized = [...ads].sort((a, b) => {
+    const aActive = (a.effective_status || a.status || '').toUpperCase() === 'ACTIVE' ? 0 : 1;
+    const bActive = (b.effective_status || b.status || '').toUpperCase() === 'ACTIVE' ? 0 : 1;
+    return aActive - bActive;
+  });
+
+  let highResUrl = '';
+  let fallbackThumbUrl = '';
+  let creativeId = '';
+  let storyId = '';
+
+  for (const ad of prioritized) {
+    const cr = ad.creative;
+    if (!cr) continue;
+    if (!creativeId && cr.id && /^\d+$/.test(cr.id)) creativeId = cr.id;
+    if (!storyId && cr.effective_object_story_id) storyId = cr.effective_object_story_id;
+
+    if (!highResUrl) {
+      const candidates = [
+        cr.image_url,
+        cr.object_story_spec?.photo_data?.url,
+        cr.object_story_spec?.video_data?.image_url,
+        cr.object_story_spec?.link_data?.image_url,
+        cr.object_story_spec?.link_data?.picture,
+        cr.object_story_spec?.link_data?.child_attachments?.[0]?.image_url,
+        cr.object_story_spec?.link_data?.child_attachments?.[0]?.picture,
+        cr.object_story_spec?.template_data?.child_attachments?.[0]?.image_url,
+        cr.object_story_spec?.template_data?.child_attachments?.[0]?.picture,
+      ];
+      for (const cand of candidates) {
+        const clean = sanitizeHttpsImageUrl(cand);
+        if (clean) {
+          highResUrl = clean;
+          break;
+        }
+      }
+    }
+
+    if (!fallbackThumbUrl) {
+      const thumb = sanitizeHttpsImageUrl(cr.thumbnail_url);
+      if (thumb) fallbackThumbUrl = thumb;
+    }
+
+    if (highResUrl) break;
+  }
+
+  return { highResUrl, fallbackThumbUrl, creativeId, storyId };
+}
 
 function resolvePageIdFromCampaign(c: RawMetaCampaign): string {
   if (c.promoted_object?.page_id) return c.promoted_object.page_id;
@@ -580,6 +667,100 @@ function resolveAdSetRouting(c: RawMetaCampaign): { destinationType: string; opt
   };
 }
 
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const workerCount = Math.max(1, Math.min(concurrency, items.length));
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const idx = cursor++;
+        if (idx >= items.length) break;
+        results[idx] = await worker(items[idx], idx);
+      }
+    })
+  );
+  return results;
+}
+
+function isFatalMetaError(err: any): boolean {
+  const code = Number(err?.metaCode);
+  return code === 190 || code === 200 || code === 10 || code === 294;
+}
+
+function isRateLimitMetaError(err: any): boolean {
+  const code = Number(err?.metaCode);
+  return code === 17 || code === 4 || code === 80004 || code === 613;
+}
+
+async function fetchPaginatedMetaInsights(
+  endpointPath: string,
+  params: Record<string, string>,
+  maxPages = 6
+): Promise<any[]> {
+  const rows: any[] = [];
+  let afterCursor: string | undefined;
+  for (let pageIdx = 0; pageIdx < maxPages; pageIdx++) {
+    const res = await metaGraphFetch<{
+      data?: any[];
+      paging?: { cursors?: { after?: string }; next?: string };
+    }>(endpointPath, {
+      params: {
+        ...params,
+        ...(afterCursor ? { after: afterCursor } : {}),
+      },
+    });
+    if (Array.isArray(res.data)) {
+      rows.push(...res.data);
+    }
+    const nextAfter = res.paging?.next ? res.paging?.cursors?.after : undefined;
+    if (!nextAfter) break;
+    afterCursor = nextAfter;
+  }
+  return rows;
+}
+
+async function fetchMetaInsightsWithFallback(
+  endpointPath: string,
+  variants: Array<Record<string, string>>,
+  maxPages = 6
+): Promise<{ rows: any[]; failedError: any | null }> {
+  let lastError: any = null;
+  for (const params of variants) {
+    try {
+      const rows = await fetchPaginatedMetaInsights(endpointPath, params, maxPages);
+      return { rows, failedError: null };
+    } catch (err: any) {
+      if (isFatalMetaError(err) || isRateLimitMetaError(err)) {
+        throw err;
+      }
+      lastError = err;
+      console.warn(`[Meta Insights Fallback] ${endpointPath} failed (${err?.metaCode || err?.status}): ${err?.message}`);
+    }
+  }
+  return { rows: [], failedError: lastError };
+}
+
+function mapRawDailyRow(row: any) {
+  const rowMsgs = pickActionCount(row.actions, MESSAGE_ACTION_TYPES);
+  const rowLeads = pickActionCount(row.actions, LEAD_ACTION_TYPES);
+  const rowPurch = pickActionCount(row.actions, PURCHASE_ACTION_TYPES);
+  const rowResults = rowMsgs + rowLeads + rowPurch || Number(row.inline_link_clicks || row.clicks || 0);
+  return {
+    date: String(row.date_start || ''),
+    spend: Number(row.spend || 0),
+    impressions: Number(row.impressions || 0),
+    reach: Number(row.reach || 0),
+    clicks: Number(row.clicks || 0),
+    results: rowResults,
+  };
+}
+
 async function fetchAccountCampaignsFromMeta(
   cleanId: string,
   options: { datePreset?: string; since?: string; until?: string; currency?: string; timezoneName?: string } = {}
@@ -590,27 +771,64 @@ async function fetchAccountCampaignsFromMeta(
   const currency = options.currency || 'USD';
   const timezoneName = options.timezoneName || DEFAULT_META_TIMEZONE;
 
-  const rawCampaigns: RawMetaCampaign[] = [];
-  let afterCursor: string | undefined;
+  // Try full creative payload first; automatically downgrade nested fields if Meta hits payload-size error (code 1)
+  const campaignFieldTiers = [
+    {
+      limit: '40',
+      fields:
+        'id,name,status,effective_status,objective,daily_budget,lifetime_budget,start_time,stop_time,promoted_object,adsets.limit(5){promoted_object,start_time,end_time,optimization_goal,destination_type},ads.limit(2){status,effective_status,creative{id,actor_id,image_url,thumbnail_url,object_story_spec,effective_object_story_id}}',
+    },
+    {
+      limit: '40',
+      fields:
+        'id,name,status,effective_status,objective,daily_budget,lifetime_budget,start_time,stop_time,promoted_object,adsets.limit(5){promoted_object,start_time,end_time,optimization_goal,destination_type},ads.limit(2){status,effective_status,creative{id,actor_id,image_url,thumbnail_url,effective_object_story_id}}',
+    },
+    {
+      limit: '50',
+      fields:
+        'id,name,status,effective_status,objective,daily_budget,lifetime_budget,start_time,stop_time,promoted_object,adsets.limit(5){promoted_object,start_time,end_time,optimization_goal,destination_type}',
+    },
+  ];
 
-  for (let pageIdx = 0; pageIdx < 5; pageIdx++) {
-    const campaignsRes = await metaGraphFetch<{
-      data?: RawMetaCampaign[];
-      paging?: { cursors?: { after?: string }; next?: string };
-    }>(`/act_${cleanId}/campaigns`, {
-      params: {
-        fields:
-          'id,name,status,effective_status,objective,daily_budget,lifetime_budget,start_time,stop_time,promoted_object,adsets.limit(10){promoted_object,start_time,end_time,optimization_goal,destination_type},ads.limit(5){creative{actor_id,object_story_spec,effective_object_story_id}}',
-        limit: '100',
-        ...(afterCursor ? { after: afterCursor } : {}),
-      },
-    });
-    if (Array.isArray(campaignsRes.data)) {
-      rawCampaigns.push(...campaignsRes.data);
+  const rawCampaigns: RawMetaCampaign[] = [];
+  let campaignsLoaded = false;
+  let lastCampaignErr: any = null;
+
+  for (const tier of campaignFieldTiers) {
+    rawCampaigns.length = 0;
+    let afterCursor: string | undefined;
+    try {
+      for (let pageIdx = 0; pageIdx < 8; pageIdx++) {
+        const campaignsRes = await metaGraphFetch<{
+          data?: RawMetaCampaign[];
+          paging?: { cursors?: { after?: string }; next?: string };
+        }>(`/act_${cleanId}/campaigns`, {
+          params: {
+            fields: tier.fields,
+            limit: tier.limit,
+            ...(afterCursor ? { after: afterCursor } : {}),
+          },
+        });
+        if (Array.isArray(campaignsRes.data)) {
+          rawCampaigns.push(...campaignsRes.data);
+        }
+        const nextAfter = campaignsRes.paging?.next ? campaignsRes.paging?.cursors?.after : undefined;
+        if (!nextAfter) break;
+        afterCursor = nextAfter;
+      }
+      campaignsLoaded = true;
+      break;
+    } catch (err: any) {
+      if (isFatalMetaError(err) || isRateLimitMetaError(err)) {
+        throw err;
+      }
+      lastCampaignErr = err;
+      console.warn(`[Meta Campaigns Fallback] Retrying with lighter fields: ${err?.message}`);
     }
-    const nextAfter = campaignsRes.paging?.next ? campaignsRes.paging?.cursors?.after : undefined;
-    if (!nextAfter) break;
-    afterCursor = nextAfter;
+  }
+
+  if (!campaignsLoaded && lastCampaignErr) {
+    throw lastCampaignErr;
   }
 
   const pageIdSet = new Set<string>();
@@ -622,9 +840,108 @@ async function fetchAccountCampaignsFromMeta(
     if (pId !== 'unassigned') pageIdSet.add(pId);
   }
 
+  const insightFields =
+    'campaign_id,spend,impressions,reach,clicks,inline_link_clicks,actions,action_values,cpm,cpc,ctr';
+
+  const primaryAggParams: Record<string, string> = {
+    level: 'campaign',
+    fields: insightFields,
+    use_unified_attribution_setting: 'true',
+    limit: '500',
+  };
+  applyInclusiveDateRangeParams(primaryAggParams, { datePreset, since, until, timeZone: timezoneName });
+
+  const noUnifiedAggParams: Record<string, string> = {
+    level: 'campaign',
+    fields: insightFields,
+    limit: '500',
+  };
+  applyInclusiveDateRangeParams(noUnifiedAggParams, { datePreset, since, until, timeZone: timezoneName });
+
+  const aggVariants: Array<Record<string, string>> = [primaryAggParams, noUnifiedAggParams];
+  if (!since && !until) {
+    aggVariants.push(
+      {
+        level: 'campaign',
+        fields: insightFields,
+        use_unified_attribution_setting: 'true',
+        time_range: JSON.stringify(buildInclusiveTimeRange(179, timezoneName)),
+        limit: '500',
+      },
+      {
+        level: 'campaign',
+        fields: insightFields,
+        time_range: JSON.stringify(buildInclusiveTimeRange(179, timezoneName)),
+        limit: '500',
+      },
+      {
+        level: 'campaign',
+        fields: insightFields,
+        time_range: JSON.stringify(buildInclusiveTimeRange(29, timezoneName)),
+        limit: '500',
+      }
+    );
+  }
+
+  const dailyRange60 = JSON.stringify(buildInclusiveTimeRange(59, timezoneName));
+  const dailyRange35 = JSON.stringify(buildInclusiveTimeRange(34, timezoneName));
+  const customRange = since && until ? JSON.stringify({ since, until }) : '';
+
+  const dailyVariants: Array<Record<string, string>> = customRange
+    ? [
+        {
+          level: 'campaign',
+          fields: insightFields,
+          time_increment: '1',
+          use_unified_attribution_setting: 'true',
+          time_range: customRange,
+          limit: '500',
+        },
+        {
+          level: 'campaign',
+          fields: insightFields,
+          time_increment: '1',
+          time_range: customRange,
+          limit: '500',
+        },
+      ]
+    : [
+        {
+          level: 'campaign',
+          fields: insightFields,
+          time_increment: '1',
+          use_unified_attribution_setting: 'true',
+          time_range: dailyRange60,
+          limit: '500',
+        },
+        {
+          level: 'campaign',
+          fields: insightFields,
+          time_increment: '1',
+          time_range: dailyRange60,
+          limit: '500',
+        },
+        {
+          level: 'campaign',
+          fields: insightFields,
+          time_increment: '1',
+          time_range: dailyRange35,
+          limit: '500',
+        },
+        {
+          level: 'campaign',
+          fields: insightFields,
+          time_increment: '1',
+          date_preset: 'this_month',
+          limit: '500',
+        },
+      ];
+
   const pagesMap = new Map<string, { metaPageId: string; pageName: string; profileImageUrl: string }>();
-  await Promise.all(
-    Array.from(pageIdSet).map(async (pId) => {
+
+  // Fetch Facebook Pages + Bulk account-level campaign aggregates + Bulk daily breakdown in parallel (just a handful of API calls!)
+  const [, bulkAggResult, bulkDailyResult] = await Promise.all([
+    mapWithConcurrency(Array.from(pageIdSet), 6, async (pId) => {
       try {
         const p = await metaGraphFetch<{
           id: string;
@@ -646,130 +963,200 @@ async function fetchAccountCampaignsFromMeta(
           profileImageUrl: '',
         });
       }
-    })
-  );
+    }),
+    rawCampaigns.length > 0
+      ? fetchMetaInsightsWithFallback(`/act_${cleanId}/insights`, aggVariants, 6)
+      : Promise.resolve({ rows: [], failedError: null }),
+    rawCampaigns.length > 0
+      ? fetchMetaInsightsWithFallback(`/act_${cleanId}/insights`, dailyVariants, 8)
+      : Promise.resolve({ rows: [], failedError: null }),
+  ]);
 
-  const insightParams: Record<string, string> = {
-    fields: 'spend,impressions,reach,clicks,inline_link_clicks,actions,action_values,cpm,cpc,ctr',
-    use_unified_attribution_setting: 'true',
-  };
-  applyInclusiveDateRangeParams(insightParams, { datePreset, since, until, timeZone: timezoneName });
-
-  const dailyParams: Record<string, string> = {
-    fields: 'spend,impressions,reach,clicks,inline_link_clicks,actions,action_values,cpm,cpc,ctr',
-    time_increment: '1',
-    use_unified_attribution_setting: 'true',
-    limit: '100',
-  };
-  if (since && until) {
-    dailyParams.time_range = JSON.stringify({ since, until });
-  } else {
-    dailyParams.time_range = JSON.stringify(buildInclusiveTimeRange(89, timezoneName));
+  if (bulkAggResult.failedError && bulkDailyResult.failedError && rawCampaigns.length > 0) {
+    throw bulkAggResult.failedError;
   }
 
-  const syncedCampaigns = await Promise.all(
-    rawCampaigns.map(async (c) => {
-      const pId = campaignPageMap.get(c.id) || 'unassigned';
-      const pageMeta = pagesMap.get(pId) || {
-        metaPageId: pId,
-        pageName: pId === 'unassigned' ? 'General Campaigns' : `Facebook Page ${pId}`,
-        profileImageUrl: '',
-      };
+  const aggByCampaignId = new Map<string, any>();
+  for (const row of bulkAggResult.rows) {
+    if (row?.campaign_id) {
+      aggByCampaignId.set(String(row.campaign_id), row);
+    }
+  }
 
-      let agg: any = {};
-      let dailySeries: Array<{
-        date: string;
-        spend: number;
-        impressions: number;
-        reach: number;
-        clicks: number;
-        results: number;
-      }> = [];
+  const dailyMapByCampaignId = new Map<string, Map<string, ReturnType<typeof mapRawDailyRow>>>();
+  for (const row of bulkDailyResult.rows) {
+    const cid = row?.campaign_id ? String(row.campaign_id) : '';
+    const dt = row?.date_start ? String(row.date_start) : '';
+    if (!cid || !dt) continue;
+    let perDate = dailyMapByCampaignId.get(cid);
+    if (!perDate) {
+      perDate = new Map();
+      dailyMapByCampaignId.set(cid, perDate);
+    }
+    perDate.set(dt, mapRawDailyRow(row));
+  }
 
-      try {
-        const [aggRes, dailyRes] = await Promise.all([
-          metaGraphFetch<{ data?: any[] }>(`/${c.id}/insights`, { params: insightParams }),
-          metaGraphFetch<{ data?: any[] }>(`/${c.id}/insights`, {
-            params: dailyParams,
-          }),
-        ]);
-        agg = aggRes.data?.[0] || {};
-        dailySeries = (dailyRes.data || []).slice(-90).map((row) => {
-          const rowMsgs = pickActionCount(row.actions, MESSAGE_ACTION_TYPES);
-          const rowLeads = pickActionCount(row.actions, LEAD_ACTION_TYPES);
-          const rowPurch = pickActionCount(row.actions, PURCHASE_ACTION_TYPES);
-          const rowResults = rowMsgs + rowLeads + rowPurch || Number(row.inline_link_clicks || row.clicks || 0);
-          return {
-            date: row.date_start,
-            spend: Number(row.spend || 0),
-            impressions: Number(row.impressions || 0),
-            reach: Number(row.reach || 0),
-            clicks: Number(row.clicks || 0),
-            results: rowResults,
-          };
-        });
-      } catch {
-        // Campaign may have zero delivery in range
+  // Optional crisp 240x240 thumbnail upgrade ONLY for Active campaigns missing a high-res image (capped to 15 calls)
+  const creativeMediaById = new Map<string, ReturnType<typeof extractCampaignCreativeMedia>>();
+  const scheduleById = new Map<string, { startTime: string; stopTime: string; mappedStatus: 'Active' | 'Paused' | 'Completed' }>();
+  const thumbByCampaignId = new Map<string, string>();
+  const upgradeQueue: Array<{ campaignId: string; creativeId: string; storyId: string; hasThumb: boolean }> = [];
+
+  for (const c of rawCampaigns) {
+    const media = extractCampaignCreativeMedia(c);
+    creativeMediaById.set(c.id, media);
+    const { startTime, stopTime } = resolveCampaignSchedule(c);
+    const mappedStatus = mapMetaCampaignStatus(c.effective_status || c.status, stopTime);
+    scheduleById.set(c.id, { startTime, stopTime, mappedStatus });
+
+    const initialThumb = media.highResUrl || media.fallbackThumbUrl;
+    if (initialThumb) thumbByCampaignId.set(c.id, initialThumb);
+
+    if (!media.highResUrl && (media.creativeId || media.storyId) && mappedStatus === 'Active' && upgradeQueue.length < 15) {
+      upgradeQueue.push({
+        campaignId: c.id,
+        creativeId: media.creativeId,
+        storyId: media.storyId,
+        hasThumb: Boolean(initialThumb),
+      });
+    }
+  }
+
+  if (upgradeQueue.length > 0) {
+    await mapWithConcurrency(upgradeQueue, 4, async (item) => {
+      if (item.creativeId) {
+        const hiRes = await metaGraphFetch<{ thumbnail_url?: string; image_url?: string }>(`/${item.creativeId}`, {
+          params: {
+            fields: 'image_url,thumbnail_url',
+            thumbnail_width: '240',
+            thumbnail_height: '240',
+          },
+        }).catch(() => null);
+        const upgraded =
+          sanitizeHttpsImageUrl(hiRes?.image_url) || sanitizeHttpsImageUrl(hiRes?.thumbnail_url);
+        if (upgraded) {
+          thumbByCampaignId.set(item.campaignId, upgraded);
+          return;
+        }
       }
+      if (!item.hasThumb && item.storyId && /^\d+_\d+$/.test(item.storyId)) {
+        const postRes = await metaGraphFetch<{ full_picture?: string }>(`/${item.storyId}`, {
+          params: { fields: 'full_picture' },
+        }).catch(() => null);
+        const postPic = sanitizeHttpsImageUrl(postRes?.full_picture);
+        if (postPic) thumbByCampaignId.set(item.campaignId, postPic);
+      }
+    });
+  }
 
-      const spend = Number(agg.spend || 0);
-      const impressions = Number(agg.impressions || 0);
-      const reach = Number(agg.reach || 0);
-      const clicks = Number(agg.clicks || 0);
-      const linkClicks = Number(agg.inline_link_clicks || 0);
-      const messagingConversations = pickActionCount(agg.actions, MESSAGE_ACTION_TYPES);
-      const leads = pickActionCount(agg.actions, LEAD_ACTION_TYPES);
-      const purchases = pickActionCount(agg.actions, PURCHASE_ACTION_TYPES);
-      const purchaseValue = pickActionCount(agg.action_values, PURCHASE_ACTION_TYPES);
-      const results = messagingConversations + leads + purchases || linkClicks || clicks;
-      const costPerResult = results > 0 ? Number((spend / results).toFixed(2)) : 0;
-      const cpm = Number(agg.cpm || (impressions > 0 ? (spend / impressions) * 1000 : 0));
-      const cpc = Number(agg.cpc || (clicks > 0 ? spend / clicks : 0));
-      const ctr = Number(agg.ctr || (impressions > 0 ? (clicks / impressions) * 100 : 0));
-      const roas = spend > 0 && purchaseValue > 0 ? Number((purchaseValue / spend).toFixed(2)) : 0;
-
-      const hasDaily = Number(c.daily_budget || 0) > 0;
-      const budget = hasDaily
-        ? minorUnitsToMajor(c.daily_budget, currency)
-        : minorUnitsToMajor(c.lifetime_budget, currency);
-      const { startTime, stopTime } = resolveCampaignSchedule(c);
-      const { destinationType, optimizationGoal } = resolveAdSetRouting(c);
-
-      return {
-        id: c.id,
-        metaCampaignId: c.id,
-        adAccountId: `act_${cleanId}`,
-        metaPageId: pageMeta.metaPageId,
-        pageName: pageMeta.pageName,
-        pageProfileImageUrl: pageMeta.profileImageUrl,
-        campaignName: c.name,
-        status: mapMetaCampaignStatus(c.effective_status || c.status, stopTime),
-        objective: c.objective || 'OUTCOME_ENGAGEMENT',
-        destinationType,
-        optimizationGoal,
-        budget,
-        budgetType: (hasDaily ? 'daily' : 'lifetime') as 'daily' | 'lifetime',
-        amountSpent: spend,
-        impressions,
-        reach,
-        clicks,
-        linkClicks,
-        messagingConversations,
-        leads,
-        purchases,
-        purchaseValue,
-        results,
-        costPerResult,
-        cpm: Number(cpm.toFixed(2)),
-        cpc: Number(cpc.toFixed(2)),
-        ctr: Number(ctr.toFixed(2)),
-        roas,
-        startDate: startTime ? startTime.slice(0, 40) : '',
-        endDate: stopTime ? stopTime.slice(0, 40) : '',
-        dailySeries,
-      };
+  // Safety fill: if any Active campaign had spend in aggregate but missed daily pagination cap, fetch its daily rows directly (max 10)
+  const missingDailyActiveIds = rawCampaigns
+    .filter((c) => {
+      const sched = scheduleById.get(c.id);
+      const agg = aggByCampaignId.get(c.id);
+      return sched?.mappedStatus === 'Active' && Number(agg?.spend || 0) > 0 && !dailyMapByCampaignId.has(c.id);
     })
-  );
+    .slice(0, 10)
+    .map((c) => c.id);
+
+  if (missingDailyActiveIds.length > 0) {
+    await mapWithConcurrency(missingDailyActiveIds, 4, async (cid) => {
+      const res = await metaGraphFetch<{ data?: any[] }>(`/${cid}/insights`, {
+        params: {
+          fields: 'spend,impressions,reach,clicks,inline_link_clicks,actions,action_values,cpm,cpc,ctr',
+          time_increment: '1',
+          time_range: customRange || dailyRange60,
+          limit: '100',
+        },
+      }).catch(() => null);
+      if (Array.isArray(res?.data) && res.data.length > 0) {
+        const perDate = new Map<string, ReturnType<typeof mapRawDailyRow>>();
+        for (const row of res.data) {
+          if (row?.date_start) perDate.set(String(row.date_start), mapRawDailyRow(row));
+        }
+        dailyMapByCampaignId.set(cid, perDate);
+      }
+    });
+  }
+
+  const syncedCampaigns = rawCampaigns.map((c) => {
+    const pId = campaignPageMap.get(c.id) || 'unassigned';
+    const pageMeta = pagesMap.get(pId) || {
+      metaPageId: pId,
+      pageName: pId === 'unassigned' ? 'General Campaigns' : `Facebook Page ${pId}`,
+      profileImageUrl: '',
+    };
+
+    const sched = scheduleById.get(c.id) || {
+      startTime: '',
+      stopTime: '',
+      mappedStatus: 'Paused' as const,
+    };
+    const agg = aggByCampaignId.get(c.id) || {};
+    const perDate = dailyMapByCampaignId.get(c.id);
+    const dailySeries = perDate
+      ? Array.from(perDate.values())
+          .sort((a, b) => a.date.localeCompare(b.date))
+          .slice(-90)
+      : [];
+
+    const spend = Number(agg.spend || 0);
+    const impressions = Number(agg.impressions || 0);
+    const reach = Number(agg.reach || 0);
+    const clicks = Number(agg.clicks || 0);
+    const linkClicks = Number(agg.inline_link_clicks || 0);
+    const messagingConversations = pickActionCount(agg.actions, MESSAGE_ACTION_TYPES);
+    const leads = pickActionCount(agg.actions, LEAD_ACTION_TYPES);
+    const purchases = pickActionCount(agg.actions, PURCHASE_ACTION_TYPES);
+    const purchaseValue = pickActionCount(agg.action_values, PURCHASE_ACTION_TYPES);
+    const results = messagingConversations + leads + purchases || linkClicks || clicks;
+    const costPerResult = results > 0 ? Number((spend / results).toFixed(2)) : 0;
+    const cpm = Number(agg.cpm || (impressions > 0 ? (spend / impressions) * 1000 : 0));
+    const cpc = Number(agg.cpc || (clicks > 0 ? spend / clicks : 0));
+    const ctr = Number(agg.ctr || (impressions > 0 ? (clicks / impressions) * 100 : 0));
+    const roas = spend > 0 && purchaseValue > 0 ? Number((purchaseValue / spend).toFixed(2)) : 0;
+
+    const hasDaily = Number(c.daily_budget || 0) > 0;
+    const budget = hasDaily
+      ? minorUnitsToMajor(c.daily_budget, currency)
+      : minorUnitsToMajor(c.lifetime_budget, currency);
+    const { destinationType, optimizationGoal } = resolveAdSetRouting(c);
+
+    return {
+      id: c.id,
+      metaCampaignId: c.id,
+      adAccountId: `act_${cleanId}`,
+      metaPageId: pageMeta.metaPageId,
+      pageName: pageMeta.pageName,
+      pageProfileImageUrl: pageMeta.profileImageUrl,
+      campaignName: c.name,
+      thumbnailUrl: thumbByCampaignId.get(c.id) || '',
+      status: sched.mappedStatus,
+      objective: c.objective || 'OUTCOME_ENGAGEMENT',
+      destinationType,
+      optimizationGoal,
+      budget,
+      budgetType: (hasDaily ? 'daily' : 'lifetime') as 'daily' | 'lifetime',
+      amountSpent: spend,
+      impressions,
+      reach,
+      clicks,
+      linkClicks,
+      messagingConversations,
+      leads,
+      purchases,
+      purchaseValue,
+      results,
+      costPerResult,
+      cpm: Number(cpm.toFixed(2)),
+      cpc: Number(cpc.toFixed(2)),
+      ctr: Number(ctr.toFixed(2)),
+      roas,
+      startDate: sched.startTime ? sched.startTime.slice(0, 40) : '',
+      endDate: sched.stopTime ? sched.stopTime.slice(0, 40) : '',
+      dailySeries,
+    };
+  });
 
   const statusPriority: Record<'Active' | 'Paused' | 'Completed', number> = {
     Active: 0,
@@ -861,7 +1248,11 @@ async function startServer() {
   app.use(express.json({ limit: '1mb' }));
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, service: 'adpulse-meta-suite' });
+    res.json({
+      ok: true,
+      service: 'adpulse-meta-suite',
+      metaConfigured: Boolean(getMetaAccessToken()),
+    });
   });
 
   // Check Meta API connection status (never exposes token)
@@ -1010,8 +1401,10 @@ async function startServer() {
         return true;
       });
 
-      const enriched = await Promise.all(
-        rawAccounts.map(async (account) => {
+      const enriched = await mapWithConcurrency(
+        rawAccounts,
+        4,
+        async (account) => {
           const cleanId = account.account_id || account.id.replace(/^act_/, '');
           const currency = account.currency || 'USD';
           const amountSpent = minorUnitsToMajor(account.amount_spent, currency);
@@ -1058,7 +1451,7 @@ async function startServer() {
             monthlySpend,
             timezoneName: account.timezone_name || 'UTC',
           };
-        })
+        }
       );
 
       res.json({
@@ -1427,30 +1820,32 @@ async function startServer() {
     const since = typeof req.body?.since === 'string' ? req.body.since : '';
     const until = typeof req.body?.until === 'string' ? req.body.until : '';
 
-    const params: Record<string, string> = {
-      fields: 'spend,impressions,reach,clicks,inline_link_clicks,actions,action_values,cpm,cpc,ctr',
+    const baseFields = 'spend,impressions,reach,clicks,inline_link_clicks,actions,action_values,cpm,cpc,ctr';
+    const primaryParams: Record<string, string> = {
+      fields: baseFields,
       time_increment: '1',
       use_unified_attribution_setting: 'true',
       limit: '100',
     };
-    applyInclusiveDateRangeParams(params, { datePreset, since, until });
+    applyInclusiveDateRangeParams(primaryParams, { datePreset, since, until });
+
+    const fallbackParams: Record<string, string> = {
+      fields: baseFields,
+      time_increment: '1',
+      limit: '100',
+    };
+    applyInclusiveDateRangeParams(fallbackParams, { datePreset, since, until });
 
     try {
-      const dailyRes = await metaGraphFetch<{ data?: any[] }>(`/${campaignId}/insights`, { params });
-      const dailySeries = (dailyRes.data || []).map((row) => {
-        const msgs = pickActionCount(row.actions, MESSAGE_ACTION_TYPES);
-        const leads = pickActionCount(row.actions, LEAD_ACTION_TYPES);
-        const purch = pickActionCount(row.actions, PURCHASE_ACTION_TYPES);
-        const results = msgs + leads + purch || Number(row.inline_link_clicks || row.clicks || 0);
-        return {
-          date: row.date_start,
-          spend: Number(row.spend || 0),
-          impressions: Number(row.impressions || 0),
-          reach: Number(row.reach || 0),
-          clicks: Number(row.clicks || 0),
-          results,
-        };
-      });
+      const { rows, failedError } = await fetchMetaInsightsWithFallback(
+        `/${campaignId}/insights`,
+        [primaryParams, fallbackParams],
+        4
+      );
+      if (failedError && rows.length === 0) {
+        throw failedError;
+      }
+      const dailySeries = rows.map(mapRawDailyRow).sort((a, b) => a.date.localeCompare(b.date));
 
       res.json({ ok: true, dailySeries });
     } catch (err: any) {

@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { fetchPublicShareSnapshot, syncPublicShareSnapshotApi } from '../services/firestoreService';
 import { PageAvatar } from './PageAvatar';
+import { CampaignThumbnail } from './CampaignThumbnail';
 import { SpendingBarChart, TrendAreaChart } from './Charts';
 import { OfflineIndicator, PWAInstallButton } from './PWAComponents';
 import { ThemeToggleButton } from '../lib/themeContext';
@@ -511,6 +512,12 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
                     }`}
                   >
                     <div className="flex items-start justify-between gap-3">
+                      <CampaignThumbnail
+                        src={cmp.thumbnailUrl}
+                        alt={cmp.campaignName}
+                        size="md"
+                        className="mt-0.5"
+                      />
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-2 text-[11px] font-semibold">
                           <span className={`inline-block h-2 w-2 rounded-full ${statusDotCls}`} />
@@ -613,12 +620,21 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
       <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-950/60 backdrop-blur-xs sm:p-4">
         <div className="w-full max-w-lg rounded-t-3xl sm:rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-2xl space-y-4 max-h-[88vh] overflow-y-auto">
           <div className="flex items-start justify-between gap-3">
-            <div>
-              <h3 className="text-lg font-bold text-slate-900 dark:text-white">{inspectedCampaign.campaignName}</h3>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                {inspectedCampaign.pageName ? `${inspectedCampaign.pageName} · ` : ''}
-                {inspectedCampaign.objective} · {inspectedCampaign.status}
-              </p>
+            <div className="flex items-start gap-3 min-w-0">
+              <CampaignThumbnail
+                src={inspectedCampaign.thumbnailUrl}
+                alt={inspectedCampaign.campaignName}
+                size="lg"
+              />
+              <div className="min-w-0">
+                <h3 className="text-lg font-bold text-slate-900 dark:text-white leading-snug">
+                  {inspectedCampaign.campaignName}
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {inspectedCampaign.pageName ? `${inspectedCampaign.pageName} · ` : ''}
+                  {inspectedCampaign.objective} · {inspectedCampaign.status}
+                </p>
+              </div>
             </div>
             <button
               type="button"

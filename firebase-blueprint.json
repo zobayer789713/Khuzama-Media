@@ -136,6 +136,7 @@
         "adAccountId": { "type": "string", "maxLength": 128 },
         "metaCampaignId": { "type": "string", "maxLength": 80 },
         "campaignName": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "thumbnailUrl": { "type": "string", "maxLength": 2000 },
         "status": { "type": "string", "enum": ["Active", "Paused", "Completed"] },
         "objective": { "type": "string", "maxLength": 100 },
         "destinationType": { "type": "string", "maxLength": 60 },

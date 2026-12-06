@@ -271,7 +271,7 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'id', 'pageId', 'pageName', 'adAccountId', 'metaCampaignId',
-          'campaignName', 'status', 'objective', 'destinationType', 'optimizationGoal',
+          'campaignName', 'thumbnailUrl', 'status', 'objective', 'destinationType', 'optimizationGoal',
           'budget', 'budgetType',
           'amountSpent', 'impressions', 'reach', 'clicks', 'linkClicks',
           'messagingConversations', 'leads', 'purchases', 'purchaseValue',
@@ -286,6 +286,8 @@ service cloud.firestore {
         isOptionalString(data, 'adAccountId', 128) &&
         isOptionalString(data, 'metaCampaignId', 80) &&
         data.campaignName is string && data.campaignName.size() >= 1 && data.campaignName.size() <= 200 &&
+        isOptionalString(data, 'thumbnailUrl', 2000) &&
+        (!('thumbnailUrl' in data) || data.thumbnailUrl == null || data.thumbnailUrl == '' || data.thumbnailUrl.matches('^https://.*')) &&
         data.status in ['Active', 'Paused', 'Completed'] &&
         data.objective is string && data.objective.size() >= 1 && data.objective.size() <= 100 &&
         isOptionalString(data, 'destinationType', 60) &&

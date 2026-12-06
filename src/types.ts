@@ -133,6 +133,7 @@ export interface Campaign {
   adAccountId?: string;
   metaCampaignId?: string;
   campaignName: string;
+  thumbnailUrl?: string;
   status: CampaignStatus;
   objective: string;
   destinationType?: string;
@@ -207,6 +208,7 @@ export interface SharedLink {
 export interface SharedCampaignItem {
   id: string;
   campaignName: string;
+  thumbnailUrl?: string;
   pageName?: string;
   status: CampaignStatus;
   objective: string;
