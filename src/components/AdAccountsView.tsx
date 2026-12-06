@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   ArrowUpRight,
   ArrowDownRight,
+  BarChart2,
   Clock,
   Download,
   History,
@@ -14,6 +15,7 @@ import {
   Star,
   Trash2,
   UploadCloud,
+  UserCheck,
   X,
 } from 'lucide-react';
 import {
@@ -33,8 +35,9 @@ import {
   withFirestoreWriteTimeout,
 } from '../services/firestoreService';
 import { ShareLinkModal } from './ShareLinkModal';
+import { AccountCampaignsModal } from './AccountCampaignsModal';
 import { useAuth } from '../lib/authContext';
-import { findExtraNonTargetAccounts } from '../lib/accountFilters';
+import { findExtraNonTargetAccounts, normalizeMetaAccountId } from '../lib/accountFilters';
 import { formatCurrency, formatDateShort, formatDateTime, formatNumber, formatTimeExact } from '../lib/format';
 import type {
   AccountStatus,
@@ -61,6 +64,7 @@ type ModalMode =
   | { type: 'import' }
   | { type: 'adjust'; account: AdAccount; action: 'Increase' | 'Decrease' | 'Pull Back' }
   | { type: 'share'; account: AdAccount }
+  | { type: 'campaigns'; account: AdAccount }
   | null;
 
 const inputCls =
@@ -272,30 +276,58 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
     try {
       const res = await importMetaAccountApi(importMetaId);
       const clientLabel = importClientName.trim() || res.account.accountName;
-      await createAdAccount({
-        clientId: importClientId || undefined,
-        clientName: clientLabel,
-        accountName: res.account.accountName,
-        metaAccountId: res.account.metaAccountId,
-        spendingLimit: res.account.spendingLimit,
-        amountSpent: res.account.amountSpent,
-        outstandingBalance: res.account.outstandingBalance,
-        activeCampaignCount: res.account.activeCampaignCount,
-        spentToday: res.account.spentToday,
-        spentThisMonth: res.account.spentThisMonth,
-        status: res.account.status,
-        currency: res.account.currency,
-        metaActualSpendCap: res.account.metaActualSpendCap,
-        timezoneName: res.account.timezoneName,
-        sourceType: 'meta_api',
-      });
+      const incomingKey = normalizeMetaAccountId(res.account.metaAccountId);
+      const existingAcc = allAccounts.find(
+        (a) => normalizeMetaAccountId(a.metaAccountId) === incomingKey
+      );
+      if (existingAcc) {
+        await withFirestoreWriteTimeout(
+          updateAdAccountDetails(existingAcc, {
+            accountName: res.account.accountName,
+            ...(importClientName.trim() ? { clientName: importClientName.trim() } : {}),
+            status: res.account.status,
+            amountSpent: res.account.amountSpent,
+            outstandingBalance: res.account.outstandingBalance,
+            activeCampaignCount: res.account.activeCampaignCount,
+            spentToday: res.account.spentToday,
+            spentThisMonth: res.account.spentThisMonth,
+            monthlySpend: res.account.monthlySpend,
+            metaActualSpendCap: res.account.metaActualSpendCap,
+            ...(res.account.metaActualSpendCap > 0 ? { spendingLimit: res.account.metaActualSpendCap } : {}),
+            sourceType: 'meta_api',
+            syncTimestamp: true,
+          })
+        );
+        setBannerSuccess(`Updated existing Ad Account ${res.account.accountName} (${res.account.metaAccountId}) from Meta API.`);
+      } else {
+        await withFirestoreWriteTimeout(
+          createAdAccount({
+            clientId: importClientId || undefined,
+            clientName: clientLabel,
+            accountName: res.account.accountName,
+            metaAccountId: res.account.metaAccountId,
+            spendingLimit: res.account.spendingLimit,
+            amountSpent: res.account.amountSpent,
+            outstandingBalance: res.account.outstandingBalance,
+            activeCampaignCount: res.account.activeCampaignCount,
+            spentToday: res.account.spentToday,
+            spentThisMonth: res.account.spentThisMonth,
+            monthlySpend: res.account.monthlySpend,
+            status: res.account.status,
+            currency: res.account.currency,
+            metaActualSpendCap: res.account.metaActualSpendCap,
+            timezoneName: res.account.timezoneName,
+            sourceType: 'meta_api',
+          })
+        );
+        setBannerSuccess(`Imported ${res.account.accountName} (${res.account.metaAccountId}) from Meta API.`);
+      }
       setImportMetaId('');
       setImportClientName('');
       setImportClientId('');
       setModal(null);
-      setBannerSuccess(`Imported ${res.account.accountName} (${res.account.metaAccountId}) from Meta API.`);
     } catch (err: any) {
-      setBannerError(err?.message || 'Unable to import Meta Ad Account.');
+      setBannerError(formatFirestoreActionError(err, 'Unable to import Meta Ad Account.'));
     } finally {
       setFormBusy(false);
     }
@@ -394,6 +426,29 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
       });
     } catch (err: any) {
       setBannerError(err?.message || 'Failed to update designated account.');
+    }
+  };
+
+  const handleMoveToPersonal = async (account: AdAccount) => {
+    setBannerError(null);
+    setBannerSuccess(null);
+    try {
+      await withFirestoreWriteTimeout(
+        updateAdAccountDetails(account, { isPersonalClient: true }),
+        12000
+      );
+      recordActivityLog({
+        action: 'Moved Ad Account to Personal Client',
+        targetType: 'ad_account',
+        targetId: account.id,
+        targetName: account.accountName,
+        details: `${account.accountName} (${account.metaAccountId}) moved to Personal Client and excluded from Profit & Rates`,
+      }).catch(() => {});
+      setBannerSuccess(
+        `Moved "${account.accountName}" to Personal Client (excluded from agency totals & Profit & Rates).`
+      );
+    } catch (err: any) {
+      setBannerError(formatFirestoreActionError(err, 'Failed to move account to Personal Client.'));
     }
   };
 
@@ -668,7 +723,7 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
       {extraAccounts.length > 0 && canManageAccounts && (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/40 px-4 py-3 text-xs sm:text-sm text-amber-900 dark:text-amber-200">
           <span>
-            {extraAccounts.length} unselected Meta Ad Account(s) are hidden from view. Only your 5 selected Ad Accounts are active.
+            {extraAccounts.length} duplicate Ad Account record(s) found and hidden automatically.
           </span>
           <button
             type="button"
@@ -677,7 +732,7 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
             className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-50 whitespace-nowrap"
           >
             <Trash2 className="h-3.5 w-3.5" />
-            {syncingId === 'PRUNE' ? 'Removing…' : `Remove ${extraAccounts.length} Other Account(s)`}
+            {syncingId === 'PRUNE' ? 'Removing…' : `Remove ${extraAccounts.length} Duplicate(s)`}
           </button>
         </div>
       )}
@@ -702,7 +757,7 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
                 {formatCurrency(totalSpendingLimit)}
               </div>
               <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                Across {accounts.length} selected Ad Account{accounts.length === 1 ? '' : 's'}
+                Across {accounts.length} active Ad Account{accounts.length === 1 ? '' : 's'}
               </div>
             </div>
 
@@ -916,6 +971,16 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
 
                     <button
                       type="button"
+                      onClick={() => setModal({ type: 'campaigns', account: acc })}
+                      className="inline-flex items-center gap-1 rounded-xl border border-indigo-200 dark:border-indigo-800/70 bg-indigo-50 dark:bg-indigo-950/60 px-3 py-2 text-xs font-semibold text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900/70 whitespace-nowrap transition-colors"
+                      title="View live Meta campaigns, Hook Rate, Hold Rate, CTR & ROAS (0 Firestore writes)"
+                    >
+                      <BarChart2 className="h-3.5 w-3.5" />
+                      Campaigns
+                    </button>
+
+                    <button
+                      type="button"
                       onClick={() => setHistoryAccountId(acc.id)}
                       className="inline-flex items-center gap-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap transition-colors"
                     >
@@ -972,6 +1037,15 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
                           }`}
                         >
                           <Star className="h-3.5 w-3.5" />
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => handleMoveToPersonal(acc)}
+                          title="Move to Personal Client (excludes from Profit & Rates)"
+                          className="rounded-xl border border-slate-200 dark:border-slate-700 p-2 text-slate-400 dark:text-slate-500 hover:border-blue-200 dark:hover:border-blue-800 hover:text-blue-600 dark:hover:text-blue-400 transition-colors"
+                        >
+                          <UserCheck className="h-3.5 w-3.5" />
                         </button>
 
                         <button
@@ -1480,6 +1554,11 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
             </div>
           );
         })()}
+
+      {/* Modal: Live Ad Account Campaigns (0 Firestore writes) */}
+      {modal?.type === 'campaigns' && (
+        <AccountCampaignsModal account={modal.account} onClose={() => setModal(null)} />
+      )}
 
       {/* Modal: Share Link Manager */}
       <ShareLinkModal

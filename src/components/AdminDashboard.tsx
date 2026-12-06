@@ -21,6 +21,7 @@ import { CampaignThumbnail } from './CampaignThumbnail';
 import { useAuth } from '../lib/authContext';
 import {
   computeMonthlyLedger,
+  computeWebsiteSalesMetrics,
   formatMonthLabel,
   getCurrentMonthKey,
   KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID,
@@ -44,7 +45,7 @@ import type {
   WorkspacePricing,
 } from '../types';
 
-export type AdminSection = 'dashboard' | 'accounts' | 'campaigns' | 'profit' | 'clients' | 'users' | 'activity';
+export type AdminSection = 'dashboard' | 'accounts' | 'personal' | 'campaigns' | 'profit' | 'clients' | 'users' | 'activity';
 
 interface AdminDashboardProps {
   accounts: AdAccount[];
@@ -779,7 +780,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
           ) : (
             <div className="divide-y divide-slate-100 dark:divide-slate-800">
-              {recentlyActiveCampaigns.map((cmp) => (
+              {recentlyActiveCampaigns.map((cmp) => {
+                const sales = computeWebsiteSalesMetrics(cmp);
+                return (
                 <button
                   key={cmp.id}
                   type="button"
@@ -794,6 +797,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
                         {cmp.pageName} · {cmp.status}
                       </div>
+                      {sales.isWebsiteSales && (
+                        <div className="mt-0.5 text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate tabular-nums">
+                          {sales.hasVideoData ? `Hook ${sales.hookRate.toFixed(1)}% · ` : ''}
+                          {sales.hasThruPlayData ? `Hold ${sales.holdRate.toFixed(1)}% · ` : ''}
+                          CTR {sales.displayCtr.toFixed(2)}%
+                          {sales.hasRoas ? ` · ROAS ${sales.roas.toFixed(2)}x` : ''}
+                        </div>
+                      )}
                     </div>
                   </div>
                   <div className="text-right shrink-0">
@@ -801,11 +812,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       {formatCurrency(cmp.amountSpent)}
                     </div>
                     <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                      {formatCompact(cmp.results)} results
+                      {sales.isWebsiteSales && sales.hasRoas
+                        ? `${sales.roas.toFixed(2)}x ROAS`
+                        : `${formatCompact(cmp.results)} results`}
                     </div>
                   </div>
                 </button>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

@@ -184,7 +184,7 @@ service cloud.firestore {
           'currency', 'spendingLimit', 'amountSpent', 'remainingLimit',
           'spentToday', 'spentThisMonth', 'monthlySpend', 'budgetEditsCount', 'sourceType',
           'metaActualSpendCap', 'outstandingBalance', 'activeCampaignCount',
-          'isDesignatedCampaignAccount',
+          'isDesignatedCampaignAccount', 'isPersonalClient',
           'dollarBuyingRate', 'dollarSellingRate',
           'notes', 'timezoneName', 'lastSyncedAt', 'createdAt', 'updatedAt'
         ]) &&
@@ -207,6 +207,7 @@ service cloud.firestore {
         isOptionalNumber(data, 'outstandingBalance') &&
         isOptionalNonNegativeNumber(data, 'activeCampaignCount') &&
         (!('isDesignatedCampaignAccount' in data) || data.isDesignatedCampaignAccount is bool) &&
+        (!('isPersonalClient' in data) || data.isPersonalClient is bool) &&
         isOptionalNonNegativeNumber(data, 'dollarBuyingRate') &&
         isOptionalNonNegativeNumber(data, 'dollarSellingRate') &&
         isOptionalString(data, 'notes', 2000) &&
@@ -275,7 +276,8 @@ service cloud.firestore {
           'budget', 'budgetType',
           'amountSpent', 'impressions', 'reach', 'clicks', 'linkClicks',
           'messagingConversations', 'leads', 'purchases', 'purchaseValue',
-          'results', 'costPerResult', 'cpm', 'cpc', 'ctr', 'roas',
+          'results', 'costPerResult', 'cpm', 'cpc', 'ctr', 'linkCtr', 'roas',
+          'video3sViews', 'videoThruPlays', 'hookRate', 'holdRate',
           'startDate', 'endDate', 'dailySeries',
           'dollarBuyingRate', 'dollarSellingRate',
           'sourceType', 'lastSyncedAt', 'createdAt', 'updatedAt'
@@ -308,7 +310,12 @@ service cloud.firestore {
         isOptionalNumber(data, 'cpm') &&
         isOptionalNumber(data, 'cpc') &&
         isOptionalNumber(data, 'ctr') &&
+        isOptionalNonNegativeNumber(data, 'linkCtr') &&
         isOptionalNumber(data, 'roas') &&
+        isOptionalNonNegativeNumber(data, 'video3sViews') &&
+        isOptionalNonNegativeNumber(data, 'videoThruPlays') &&
+        isOptionalNonNegativeNumber(data, 'hookRate') &&
+        isOptionalNonNegativeNumber(data, 'holdRate') &&
         isOptionalString(data, 'startDate', 40) &&
         isOptionalString(data, 'endDate', 40) &&
         (!('dailySeries' in data) || (data.dailySeries is list && data.dailySeries.size() <= 90 && (data.dailySeries.size() == 0 || data.dailySeries[0] is map))) &&
@@ -520,7 +527,7 @@ service cloud.firestore {
             'currency', 'spendingLimit', 'amountSpent', 'remainingLimit',
             'spentToday', 'spentThisMonth', 'monthlySpend', 'budgetEditsCount', 'sourceType',
             'metaActualSpendCap', 'outstandingBalance', 'activeCampaignCount',
-            'isDesignatedCampaignAccount',
+            'isDesignatedCampaignAccount', 'isPersonalClient',
             'dollarBuyingRate', 'dollarSellingRate',
             'notes', 'timezoneName', 'lastSyncedAt', 'updatedAt'
           ])
@@ -582,11 +589,12 @@ service cloud.firestore {
           hasPerm('manageCampaigns') &&
           incoming().diff(existing()).affectedKeys().hasOnly([
             'pageId', 'pageName', 'adAccountId', 'metaCampaignId',
-            'campaignName', 'status', 'objective', 'destinationType', 'optimizationGoal',
+            'campaignName', 'thumbnailUrl', 'status', 'objective', 'destinationType', 'optimizationGoal',
             'budget', 'budgetType',
             'amountSpent', 'impressions', 'reach', 'clicks', 'linkClicks',
             'messagingConversations', 'leads', 'purchases', 'purchaseValue',
-            'results', 'costPerResult', 'cpm', 'cpc', 'ctr', 'roas',
+            'results', 'costPerResult', 'cpm', 'cpc', 'ctr', 'linkCtr', 'roas',
+            'video3sViews', 'videoThruPlays', 'hookRate', 'holdRate',
             'startDate', 'endDate', 'dailySeries',
             'dollarBuyingRate', 'dollarSellingRate',
             'sourceType', 'lastSyncedAt', 'updatedAt'

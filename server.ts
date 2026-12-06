@@ -286,6 +286,41 @@ function pickActionCount(actions: Array<{ action_type: string; value: string }> 
   return 0;
 }
 
+function pickFirstPositiveAction(actions: Array<{ action_type?: string; value?: string }> | undefined): number {
+  if (!Array.isArray(actions)) return 0;
+  for (const a of actions) {
+    const val = Number(a?.value || 0);
+    if (Number.isFinite(val) && val > 0) return val;
+  }
+  return 0;
+}
+
+function extractVideo3sViews(row: any): number {
+  return pickActionCount(row?.actions, ['video_view']);
+}
+
+function extractVideoThruPlays(row: any): number {
+  const fromPriority = pickActionCount(row?.video_thruplay_watched_actions, ['video_view']);
+  if (fromPriority > 0) return fromPriority;
+  return pickFirstPositiveAction(row?.video_thruplay_watched_actions);
+}
+
+function extractPurchaseRoas(row: any, spend: number, purchaseValue: number): number {
+  const fromMeta =
+    pickActionCount(row?.purchase_roas, PURCHASE_ACTION_TYPES) ||
+    pickFirstPositiveAction(row?.purchase_roas);
+  if (fromMeta > 0) return Number(fromMeta.toFixed(2));
+  if (spend > 0 && purchaseValue > 0) return Number((purchaseValue / spend).toFixed(2));
+  return 0;
+}
+
+function computeRatePct(numerator: number, denominator: number): number {
+  if (!Number.isFinite(numerator) || !Number.isFinite(denominator) || denominator <= 0 || numerator <= 0) {
+    return 0;
+  }
+  return Number(Math.min(100, (numerator / denominator) * 100).toFixed(2));
+}
+
 async function fetchActiveCampaignCount(cleanId: string): Promise<number> {
   try {
     let activeCount = 0;
@@ -750,8 +785,23 @@ function mapRawDailyRow(row: any) {
   const rowMsgs = pickActionCount(row.actions, MESSAGE_ACTION_TYPES);
   const rowLeads = pickActionCount(row.actions, LEAD_ACTION_TYPES);
   const rowPurch = pickActionCount(row.actions, PURCHASE_ACTION_TYPES);
-  const rowResults = rowMsgs + rowLeads + rowPurch || Number(row.inline_link_clicks || row.clicks || 0);
-  return {
+  const rowPurchVal = pickActionCount(row.action_values, PURCHASE_ACTION_TYPES);
+  const rowLinkClicks = Number(row.inline_link_clicks || 0);
+  const rowVideo3s = extractVideo3sViews(row);
+  const rowThruPlays = extractVideoThruPlays(row);
+  const rowResults = rowMsgs + rowLeads + rowPurch || rowLinkClicks || Number(row.clicks || 0);
+  const point: {
+    date: string;
+    spend: number;
+    impressions: number;
+    reach: number;
+    clicks: number;
+    results: number;
+    linkClicks?: number;
+    purchaseValue?: number;
+    video3sViews?: number;
+    videoThruPlays?: number;
+  } = {
     date: String(row.date_start || ''),
     spend: Number(row.spend || 0),
     impressions: Number(row.impressions || 0),
@@ -759,6 +809,11 @@ function mapRawDailyRow(row: any) {
     clicks: Number(row.clicks || 0),
     results: rowResults,
   };
+  if (rowLinkClicks > 0) point.linkClicks = rowLinkClicks;
+  if (rowPurchVal > 0) point.purchaseValue = Number(rowPurchVal.toFixed(2));
+  if (rowVideo3s > 0) point.video3sViews = rowVideo3s;
+  if (rowThruPlays > 0) point.videoThruPlays = rowThruPlays;
+  return point;
 }
 
 async function fetchAccountCampaignsFromMeta(
@@ -841,6 +896,8 @@ async function fetchAccountCampaignsFromMeta(
   }
 
   const insightFields =
+    'campaign_id,spend,impressions,reach,clicks,inline_link_clicks,inline_link_click_ctr,actions,action_values,purchase_roas,video_thruplay_watched_actions,cpm,cpc,ctr';
+  const fallbackInsightFields =
     'campaign_id,spend,impressions,reach,clicks,inline_link_clicks,actions,action_values,cpm,cpc,ctr';
 
   const primaryAggParams: Record<string, string> = {
@@ -858,7 +915,14 @@ async function fetchAccountCampaignsFromMeta(
   };
   applyInclusiveDateRangeParams(noUnifiedAggParams, { datePreset, since, until, timeZone: timezoneName });
 
-  const aggVariants: Array<Record<string, string>> = [primaryAggParams, noUnifiedAggParams];
+  const liteAggParams: Record<string, string> = {
+    level: 'campaign',
+    fields: fallbackInsightFields,
+    limit: '500',
+  };
+  applyInclusiveDateRangeParams(liteAggParams, { datePreset, since, until, timeZone: timezoneName });
+
+  const aggVariants: Array<Record<string, string>> = [primaryAggParams, noUnifiedAggParams, liteAggParams];
   if (!since && !until) {
     aggVariants.push(
       {
@@ -876,7 +940,7 @@ async function fetchAccountCampaignsFromMeta(
       },
       {
         level: 'campaign',
-        fields: insightFields,
+        fields: fallbackInsightFields,
         time_range: JSON.stringify(buildInclusiveTimeRange(29, timezoneName)),
         limit: '500',
       }
@@ -930,7 +994,7 @@ async function fetchAccountCampaignsFromMeta(
         },
         {
           level: 'campaign',
-          fields: insightFields,
+          fields: fallbackInsightFields,
           time_increment: '1',
           date_preset: 'this_month',
           limit: '500',
@@ -1063,7 +1127,7 @@ async function fetchAccountCampaignsFromMeta(
     await mapWithConcurrency(missingDailyActiveIds, 4, async (cid) => {
       const res = await metaGraphFetch<{ data?: any[] }>(`/${cid}/insights`, {
         params: {
-          fields: 'spend,impressions,reach,clicks,inline_link_clicks,actions,action_values,cpm,cpc,ctr',
+          fields: 'spend,impressions,reach,clicks,inline_link_clicks,inline_link_click_ctr,actions,action_values,purchase_roas,video_thruplay_watched_actions,cpm,cpc,ctr',
           time_increment: '1',
           time_range: customRange || dailyRange60,
           limit: '100',
@@ -1114,7 +1178,14 @@ async function fetchAccountCampaignsFromMeta(
     const cpm = Number(agg.cpm || (impressions > 0 ? (spend / impressions) * 1000 : 0));
     const cpc = Number(agg.cpc || (clicks > 0 ? spend / clicks : 0));
     const ctr = Number(agg.ctr || (impressions > 0 ? (clicks / impressions) * 100 : 0));
-    const roas = spend > 0 && purchaseValue > 0 ? Number((purchaseValue / spend).toFixed(2)) : 0;
+    const linkCtr = Number(
+      agg.inline_link_click_ctr || (impressions > 0 && linkClicks > 0 ? (linkClicks / impressions) * 100 : 0)
+    );
+    const roas = extractPurchaseRoas(agg, spend, purchaseValue);
+    const video3sViews = extractVideo3sViews(agg);
+    const videoThruPlays = extractVideoThruPlays(agg);
+    const hookRate = computeRatePct(video3sViews, impressions);
+    const holdRate = computeRatePct(videoThruPlays, video3sViews);
 
     const hasDaily = Number(c.daily_budget || 0) > 0;
     const budget = hasDaily
@@ -1151,7 +1222,12 @@ async function fetchAccountCampaignsFromMeta(
       cpm: Number(cpm.toFixed(2)),
       cpc: Number(cpc.toFixed(2)),
       ctr: Number(ctr.toFixed(2)),
+      linkCtr: Number(linkCtr.toFixed(2)),
       roas,
+      video3sViews,
+      videoThruPlays,
+      hookRate,
+      holdRate,
       startDate: sched.startTime ? sched.startTime.slice(0, 40) : '',
       endDate: sched.stopTime ? sched.stopTime.slice(0, 40) : '',
       dailySeries,
@@ -1820,7 +1896,9 @@ async function startServer() {
     const since = typeof req.body?.since === 'string' ? req.body.since : '';
     const until = typeof req.body?.until === 'string' ? req.body.until : '';
 
-    const baseFields = 'spend,impressions,reach,clicks,inline_link_clicks,actions,action_values,cpm,cpc,ctr';
+    const baseFields =
+      'spend,impressions,reach,clicks,inline_link_clicks,inline_link_click_ctr,actions,action_values,purchase_roas,video_thruplay_watched_actions,cpm,cpc,ctr';
+    const liteFields = 'spend,impressions,reach,clicks,inline_link_clicks,actions,action_values,cpm,cpc,ctr';
     const primaryParams: Record<string, string> = {
       fields: baseFields,
       time_increment: '1',
@@ -1836,10 +1914,17 @@ async function startServer() {
     };
     applyInclusiveDateRangeParams(fallbackParams, { datePreset, since, until });
 
+    const liteParams: Record<string, string> = {
+      fields: liteFields,
+      time_increment: '1',
+      limit: '100',
+    };
+    applyInclusiveDateRangeParams(liteParams, { datePreset, since, until });
+
     try {
       const { rows, failedError } = await fetchMetaInsightsWithFallback(
         `/${campaignId}/insights`,
-        [primaryParams, fallbackParams],
+        [primaryParams, fallbackParams, liteParams],
         4
       );
       if (failedError && rows.length === 0) {

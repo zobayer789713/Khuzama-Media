@@ -54,9 +54,9 @@ import {
   findNonKhuzamaCampaigns,
   findNonKhuzamaPages,
   isKhuzamaCampaignAccount,
-  isTargetAdAccount,
   normalizeMetaAccountId,
   resolveCampaignRates,
+  resolveCampaignResultMetric,
   sortCampaignsByPriority,
 } from '../lib/accountFilters';
 
@@ -147,6 +147,7 @@ export function subscribeAdAccounts(onData: (items: AdAccount[]) => void) {
             sourceType: v.sourceType === 'meta_api' ? 'meta_api' : 'manual',
             metaActualSpendCap: v.metaActualSpendCap ?? null,
             isDesignatedCampaignAccount: Boolean(v.isDesignatedCampaignAccount),
+            isPersonalClient: Boolean(v.isPersonalClient),
             dollarBuyingRate: v.dollarBuyingRate !== undefined && v.dollarBuyingRate !== null ? Number(v.dollarBuyingRate) : null,
             dollarSellingRate: v.dollarSellingRate !== undefined && v.dollarSellingRate !== null ? Number(v.dollarSellingRate) : null,
             notes: v.notes || '',
@@ -256,7 +257,12 @@ export function subscribeCampaigns(onData: (items: Campaign[]) => void) {
             cpm: Number(v.cpm || 0),
             cpc: Number(v.cpc || 0),
             ctr: Number(v.ctr || 0),
+            linkCtr: Number(v.linkCtr || 0),
             roas: Number(v.roas || 0),
+            video3sViews: Number(v.video3sViews || 0),
+            videoThruPlays: Number(v.videoThruPlays || 0),
+            hookRate: Number(v.hookRate || 0),
+            holdRate: Number(v.holdRate || 0),
             startDate: v.startDate || '',
             endDate: v.endDate || '',
             dailySeries: Array.isArray(v.dailySeries) ? v.dailySeries : [],
@@ -733,6 +739,7 @@ export async function createAdAccount(input: {
   timezoneName?: string;
   notes?: string;
   isDesignatedCampaignAccount?: boolean;
+  isPersonalClient?: boolean;
 }): Promise<string> {
   const user = auth.currentUser;
   if (!user) throw new Error('Admin authentication required');
@@ -764,6 +771,7 @@ export async function createAdAccount(input: {
       sourceType,
       metaActualSpendCap: input.metaActualSpendCap ?? null,
       isDesignatedCampaignAccount: Boolean(input.isDesignatedCampaignAccount),
+      isPersonalClient: Boolean(input.isPersonalClient),
       notes: (input.notes || '').trim().slice(0, 2000) || null,
       timezoneName: (input.timezoneName || 'UTC').slice(0, 80),
       lastSyncedAt: sourceType === 'meta_api' ? serverTimestamp() : null,
@@ -921,6 +929,7 @@ export async function updateAdAccountDetails(
     spendingLimit: number;
     metaActualSpendCap: number | null;
     isDesignatedCampaignAccount: boolean;
+    isPersonalClient: boolean;
     dollarBuyingRate: number | null;
     dollarSellingRate: number | null;
     sourceType: 'meta_api' | 'manual';
@@ -950,6 +959,7 @@ export async function updateAdAccountDetails(
   if (updates.metaActualSpendCap !== undefined) payload.metaActualSpendCap = updates.metaActualSpendCap;
   if (updates.isDesignatedCampaignAccount !== undefined)
     payload.isDesignatedCampaignAccount = updates.isDesignatedCampaignAccount;
+  if (updates.isPersonalClient !== undefined) payload.isPersonalClient = updates.isPersonalClient;
   if (updates.dollarBuyingRate !== undefined) {
     payload.dollarBuyingRate =
       updates.dollarBuyingRate === null ? null : Math.max(0, Number(Number(updates.dollarBuyingRate).toFixed(2)));
@@ -1162,6 +1172,13 @@ export async function createCampaign(input: {
   leads: number;
   purchases: number;
   purchaseValue: number;
+  ctr?: number;
+  linkCtr?: number;
+  roas?: number;
+  video3sViews?: number;
+  videoThruPlays?: number;
+  hookRate?: number;
+  holdRate?: number;
   startDate?: string;
   endDate?: string;
   dailySeries?: DailyPoint[];
@@ -1177,8 +1194,38 @@ export async function createCampaign(input: {
   const costPerResult = results > 0 ? Number((input.amountSpent / results).toFixed(2)) : 0;
   const cpm = input.impressions > 0 ? Number(((input.amountSpent / input.impressions) * 1000).toFixed(2)) : 0;
   const cpc = input.clicks > 0 ? Number((input.amountSpent / input.clicks).toFixed(2)) : 0;
-  const ctr = input.impressions > 0 ? Number(((input.clicks / input.impressions) * 100).toFixed(2)) : 0;
-  const roas = input.amountSpent > 0 && input.purchaseValue > 0 ? Number((input.purchaseValue / input.amountSpent).toFixed(2)) : 0;
+  const ctr =
+    input.ctr !== undefined && Number.isFinite(Number(input.ctr))
+      ? Number(Number(input.ctr).toFixed(2))
+      : input.impressions > 0
+        ? Number(((input.clicks / input.impressions) * 100).toFixed(2))
+        : 0;
+  const linkCtr =
+    input.linkCtr !== undefined && Number.isFinite(Number(input.linkCtr))
+      ? Math.max(0, Number(Number(input.linkCtr).toFixed(2)))
+      : input.impressions > 0 && input.linkClicks > 0
+        ? Number(((input.linkClicks / input.impressions) * 100).toFixed(2))
+        : 0;
+  const roas =
+    input.roas !== undefined && Number(input.roas) > 0
+      ? Number(Number(input.roas).toFixed(2))
+      : input.amountSpent > 0 && input.purchaseValue > 0
+        ? Number((input.purchaseValue / input.amountSpent).toFixed(2))
+        : 0;
+  const video3sViews = Math.max(0, Number(input.video3sViews || 0));
+  const videoThruPlays = Math.max(0, Number(input.videoThruPlays || 0));
+  const hookRate =
+    input.hookRate !== undefined && Number.isFinite(Number(input.hookRate))
+      ? Math.max(0, Math.min(100, Number(Number(input.hookRate).toFixed(2))))
+      : input.impressions > 0 && video3sViews > 0
+        ? Number(Math.min(100, (video3sViews / input.impressions) * 100).toFixed(2))
+        : 0;
+  const holdRate =
+    input.holdRate !== undefined && Number.isFinite(Number(input.holdRate))
+      ? Math.max(0, Math.min(100, Number(Number(input.holdRate).toFixed(2))))
+      : video3sViews > 0 && videoThruPlays > 0
+        ? Number(Math.min(100, (videoThruPlays / video3sViews) * 100).toFixed(2))
+        : 0;
 
   try {
     await setDoc(doc(db, 'campaigns', id), {
@@ -1209,7 +1256,12 @@ export async function createCampaign(input: {
       cpm,
       cpc,
       ctr,
+      linkCtr,
       roas,
+      video3sViews,
+      videoThruPlays,
+      hookRate,
+      holdRate,
       startDate: input.startDate ? input.startDate.slice(0, 40) : null,
       endDate: input.endDate ? input.endDate.slice(0, 40) : null,
       dailySeries: (input.dailySeries || []).slice(-90),
@@ -1314,7 +1366,12 @@ export async function updateCampaignMetrics(
     cpm: number;
     cpc: number;
     ctr: number;
+    linkCtr: number;
     roas: number;
+    video3sViews: number;
+    videoThruPlays: number;
+    hookRate: number;
+    holdRate: number;
     startDate: string;
     endDate: string;
     dailySeries: DailyPoint[];
@@ -1470,7 +1527,12 @@ async function buildAccountSnapshotPayload(accountId: string): Promise<AdAccount
             cpm: Number(c.cpm || 0),
             cpc: Number(c.cpc || 0),
             ctr: Number(c.ctr || 0),
+            linkCtr: Number(c.linkCtr || 0),
             roas: Number(c.roas || 0),
+            video3sViews: Number(c.video3sViews || 0),
+            videoThruPlays: Number(c.videoThruPlays || 0),
+            hookRate: Number(c.hookRate || 0),
+            holdRate: Number(c.holdRate || 0),
             startDate: c.startDate || '',
             endDate: c.endDate || '',
             dailySeries: Array.isArray(c.dailySeries) ? c.dailySeries.slice(-30) : [],
@@ -1516,7 +1578,12 @@ async function buildAccountSnapshotPayload(accountId: string): Promise<AdAccount
             cpm: Number(v.cpm || 0),
             cpc: Number(v.cpc || 0),
             ctr: Number(v.ctr || 0),
+            linkCtr: Number(v.linkCtr || 0),
             roas: Number(v.roas || 0),
+            video3sViews: Number(v.video3sViews || 0),
+            videoThruPlays: Number(v.videoThruPlays || 0),
+            hookRate: Number(v.hookRate || 0),
+            holdRate: Number(v.holdRate || 0),
             startDate: v.startDate || '',
             endDate: v.endDate || '',
             dailySeries: Array.isArray(v.dailySeries) ? v.dailySeries.slice(-30) : [],
@@ -1629,7 +1696,12 @@ async function buildCampaignReportPayload(
         cpm: Number(v.cpm || 0),
         cpc: Number(v.cpc || 0),
         ctr: Number(v.ctr || 0),
+        linkCtr: Number(v.linkCtr || 0),
         roas: Number(v.roas || 0),
+        video3sViews: Number(v.video3sViews || 0),
+        videoThruPlays: Number(v.videoThruPlays || 0),
+        hookRate: Number(v.hookRate || 0),
+        holdRate: Number(v.holdRate || 0),
         startDate: v.startDate || '',
         endDate: v.endDate || '',
         dailySeries: Array.isArray(v.dailySeries) ? v.dailySeries.slice(-30) : [],
@@ -2071,7 +2143,7 @@ export async function pruneNonTargetAdAccounts(existingAccounts: AdAccount[]): P
       action: 'Removed Unselected Ad Accounts',
       targetType: 'ad_account',
       targetName: `${removedCount} Ad Account(s)`,
-      details: `Kept only the 5 selected Ad Accounts and removed ${removedCount} unselected or duplicate record(s).`,
+      details: `Removed ${removedCount} duplicate Ad Account record(s).`,
     });
   }
   return removedCount;
@@ -2089,11 +2161,10 @@ export async function syncAllMetaAccountsFromToken(existingAccounts: AdAccount[]
   let updatedCount = 0;
   const discoveredIds: string[] = [];
 
-  const targetAccounts = existingAccounts.filter((a) => isTargetAdAccount(a));
   const byMetaId = new Map<string, AdAccount>();
-  for (const acc of targetAccounts) {
+  for (const acc of existingAccounts) {
     const key = normalizeMetaAccountId(acc.metaAccountId);
-    if (!byMetaId.has(key)) byMetaId.set(key, acc);
+    if (key && !byMetaId.has(key)) byMetaId.set(key, acc);
   }
 
   const areMonthlyMapsEqual = (
@@ -2169,10 +2240,59 @@ export async function syncAllMetaAccountsFromToken(existingAccounts: AdAccount[]
     }
   }
 
+  // Also refresh any additional Meta Ad Accounts the admin manually imported via Ad Account ID Import
+  const discoveredKeys = new Set(discoveredIds.map((id) => normalizeMetaAccountId(id)));
+  const extraImportedMeta = Array.from(byMetaId.entries()).filter(
+    ([key, acc]) =>
+      !discoveredKeys.has(key) &&
+      (acc.sourceType === 'meta_api' || /^\d+$/.test(key))
+  );
+  for (const [, existing] of extraImportedMeta) {
+    try {
+      const single = await importMetaAccountApi(existing.metaAccountId);
+      const remote = single.account;
+      discoveredIds.push(remote.metaAccountId);
+      const nextLimit = remote.metaActualSpendCap > 0 ? remote.metaActualSpendCap : existing.spendingLimit;
+      const unchanged =
+        existing.accountName === remote.accountName &&
+        existing.status === remote.status &&
+        Number(existing.amountSpent || 0) === Number(remote.amountSpent || 0) &&
+        Number(existing.outstandingBalance || 0) === Number(remote.outstandingBalance || 0) &&
+        Number(existing.activeCampaignCount || 0) === Number(remote.activeCampaignCount || 0) &&
+        Number(existing.spentToday || 0) === Number(remote.spentToday || 0) &&
+        Number(existing.spentThisMonth || 0) === Number(remote.spentThisMonth || 0) &&
+        Number(existing.metaActualSpendCap || 0) === Number(remote.metaActualSpendCap || 0) &&
+        Number(existing.spendingLimit || 0) === Number(nextLimit || 0) &&
+        areMonthlyMapsEqual(existing.monthlySpend, remote.monthlySpend);
+      if (unchanged) continue;
+
+      await withFirestoreWriteTimeout(
+        updateAdAccountDetails(existing, {
+          accountName: remote.accountName,
+          status: remote.status,
+          amountSpent: remote.amountSpent,
+          outstandingBalance: remote.outstandingBalance,
+          activeCampaignCount: remote.activeCampaignCount,
+          spentToday: remote.spentToday,
+          spentThisMonth: remote.spentThisMonth,
+          monthlySpend: remote.monthlySpend,
+          metaActualSpendCap: remote.metaActualSpendCap,
+          ...(remote.metaActualSpendCap > 0 ? { spendingLimit: remote.metaActualSpendCap } : {}),
+          sourceType: 'meta_api',
+          syncTimestamp: true,
+        })
+      );
+      updatedCount++;
+    } catch (err) {
+      if (isFirestoreQuotaError(err)) throw err;
+      // Non-fatal if a manually added account ID is temporarily inaccessible
+    }
+  }
+
   const removedCount = await withFirestoreWriteTimeout(pruneNonTargetAdAccounts(existingAccounts));
 
   return {
-    totalFound: res.accounts.length,
+    totalFound: discoveredIds.length,
     importedCount,
     updatedCount,
     removedCount,
@@ -2249,7 +2369,12 @@ export function syncMetaCampaignsApi(params: {
       cpm: number;
       cpc: number;
       ctr: number;
+      linkCtr?: number;
       roas: number;
+      video3sViews?: number;
+      videoThruPlays?: number;
+      hookRate?: number;
+      holdRate?: number;
       startDate: string;
       endDate: string;
       dailySeries: DailyPoint[];
@@ -2453,7 +2578,12 @@ export async function syncAccountCampaignsToFirestore(params: {
           cpm: Number(v.cpm || 0),
           cpc: Number(v.cpc || 0),
           ctr: Number(v.ctr || 0),
+          linkCtr: Number(v.linkCtr || 0),
           roas: Number(v.roas || 0),
+          video3sViews: Number(v.video3sViews || 0),
+          videoThruPlays: Number(v.videoThruPlays || 0),
+          hookRate: Number(v.hookRate || 0),
+          holdRate: Number(v.holdRate || 0),
           startDate: v.startDate || '',
           endDate: v.endDate || '',
           dailySeries: Array.isArray(v.dailySeries) ? v.dailySeries : [],
@@ -2487,7 +2617,7 @@ export async function syncAccountCampaignsToFirestore(params: {
 
     const dirtyPageIds = new Set<string>();
 
-    const areDailySeriesEqual = (a?: DailyPoint[], b?: DailyPoint[]): boolean => {
+    const areDailySeriesEqual = (a?: DailyPoint[], b?: DailyPoint[], includeSalesFields = false): boolean => {
       const listA = Array.isArray(a) ? a.slice(-90) : [];
       const listB = Array.isArray(b) ? b.slice(-90) : [];
       if (listA.length !== listB.length) return false;
@@ -2501,6 +2631,15 @@ export async function syncAccountCampaignsToFirestore(params: {
           Number(pa.reach || 0) !== Number(pb.reach || 0) ||
           Number(pa.clicks || 0) !== Number(pb.clicks || 0) ||
           Number(pa.results || 0) !== Number(pb.results || 0)
+        ) {
+          return false;
+        }
+        if (
+          includeSalesFields &&
+          (Number(pa.linkClicks || 0) !== Number(pb.linkClicks || 0) ||
+            Number(pa.purchaseValue || 0) !== Number(pb.purchaseValue || 0) ||
+            Number(pa.video3sViews || 0) !== Number(pb.video3sViews || 0) ||
+            Number(pa.videoThruPlays || 0) !== Number(pb.videoThruPlays || 0))
         ) {
           return false;
         }
@@ -2592,6 +2731,29 @@ export async function syncAccountCampaignsToFirestore(params: {
         const nextSeries = Array.isArray(mc.dailySeries) && mc.dailySeries.length > 0 ? mc.dailySeries : existingCmp.dailySeries;
 
         // Skip no-op Firestore writes to stay well within daily Enterprise free-tier write unit limits
+        const isSalesCampaign = resolveCampaignResultMetric(mc).mode === 'order';
+        const compactSeries = (list: DailyPoint[]): DailyPoint[] =>
+          isSalesCampaign
+            ? list
+            : list.map((d) => ({
+                date: d.date,
+                spend: d.spend,
+                impressions: d.impressions,
+                reach: d.reach,
+                clicks: d.clicks,
+                results: d.results,
+              }));
+        const normalizedNextSeries = compactSeries(nextSeries);
+        const salesFieldsMatch =
+          !isSalesCampaign ||
+          (Number(existingCmp.ctr || 0) === Number(mc.ctr || 0) &&
+            Number(existingCmp.linkCtr || 0) === Number(mc.linkCtr || 0) &&
+            Number(existingCmp.roas || 0) === Number(mc.roas || 0) &&
+            Number(existingCmp.video3sViews || 0) === Number(mc.video3sViews || 0) &&
+            Number(existingCmp.videoThruPlays || 0) === Number(mc.videoThruPlays || 0) &&
+            Number(existingCmp.hookRate || 0) === Number(mc.hookRate || 0) &&
+            Number(existingCmp.holdRate || 0) === Number(mc.holdRate || 0));
+
         const isUnchanged =
           existingCmp.campaignName === mc.campaignName &&
           prevThumb === nextThumb &&
@@ -2612,11 +2774,12 @@ export async function syncAccountCampaignsToFirestore(params: {
           Number(existingCmp.purchaseValue || 0) === Number(mc.purchaseValue || 0) &&
           Number(existingCmp.results || 0) === Number(mc.results || 0) &&
           Number(existingCmp.costPerResult || 0) === Number(mc.costPerResult || 0) &&
+          salesFieldsMatch &&
           (existingCmp.startDate || '') === nextStart &&
           (existingCmp.endDate || '') === nextEnd &&
           Number(existingCmp.dollarBuyingRate ?? -1) === Number(nextBuyRate ?? -1) &&
           Number(existingCmp.dollarSellingRate ?? -1) === Number(nextSellRate ?? -1) &&
-          areDailySeriesEqual(existingCmp.dailySeries, nextSeries);
+          areDailySeriesEqual(existingCmp.dailySeries, normalizedNextSeries, isSalesCampaign);
 
         if (isUnchanged) continue;
 
@@ -2646,10 +2809,15 @@ export async function syncAccountCampaignsToFirestore(params: {
               cpm: mc.cpm,
               cpc: mc.cpc,
               ctr: mc.ctr,
+              linkCtr: Math.max(0, Number(mc.linkCtr || 0)),
               roas: mc.roas,
+              video3sViews: Math.max(0, Number(mc.video3sViews || 0)),
+              videoThruPlays: Math.max(0, Number(mc.videoThruPlays || 0)),
+              hookRate: Math.max(0, Number(mc.hookRate || 0)),
+              holdRate: Math.max(0, Number(mc.holdRate || 0)),
               startDate: nextStart,
               endDate: nextEnd,
-              dailySeries: nextSeries,
+              dailySeries: normalizedNextSeries,
               dollarBuyingRate: nextBuyRate,
               dollarSellingRate: nextSellRate,
               sourceType: 'meta_api',
@@ -2659,6 +2827,17 @@ export async function syncAccountCampaignsToFirestore(params: {
         );
         dirtyPageIds.add(existingCmp.pageId);
       } else {
+        const isSalesNew = resolveCampaignResultMetric(mc).mode === 'order';
+        const initialSeries = isSalesNew
+          ? mc.dailySeries
+          : (mc.dailySeries || []).map((d) => ({
+              date: d.date,
+              spend: d.spend,
+              impressions: d.impressions,
+              reach: d.reach,
+              clicks: d.clicks,
+              results: d.results,
+            }));
         await withFirestoreWriteTimeout(
           createCampaign({
             pageId: localPageId,
@@ -2682,9 +2861,16 @@ export async function syncAccountCampaignsToFirestore(params: {
             leads: mc.leads,
             purchases: mc.purchases,
             purchaseValue: mc.purchaseValue,
+            ctr: mc.ctr,
+            linkCtr: Math.max(0, Number(mc.linkCtr || 0)),
+            roas: mc.roas,
+            video3sViews: Math.max(0, Number(mc.video3sViews || 0)),
+            videoThruPlays: Math.max(0, Number(mc.videoThruPlays || 0)),
+            hookRate: Math.max(0, Number(mc.hookRate || 0)),
+            holdRate: Math.max(0, Number(mc.holdRate || 0)),
             startDate: mc.startDate,
             endDate: mc.endDate,
-            dailySeries: mc.dailySeries,
+            dailySeries: initialSeries,
             dollarBuyingRate: resolvedDefaultRates.buyingRate,
             dollarSellingRate: resolvedDefaultRates.sellingRate,
             sourceType: 'meta_api',

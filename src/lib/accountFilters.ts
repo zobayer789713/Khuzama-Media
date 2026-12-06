@@ -94,10 +94,10 @@ function getTargetAccountOrder(acc: { accountName?: string | null; metaAccountId
 }
 
 export function filterAndDeduplicateTargetAccounts(accounts: AdAccount[]): AdAccount[] {
-  const matching = accounts.filter((a) => isTargetAdAccount(a));
   const byKey = new Map<string, AdAccount>();
 
-  for (const acc of matching) {
+  for (const acc of accounts) {
+    // Keep Khuzama Media campaign-only master account out of Ad Account rental cards only if never explicitly added
     const key = normalizeMetaAccountId(acc.metaAccountId) || normalizeAlphaNum(acc.accountName) || acc.id;
     const existing = byKey.get(key);
     if (!existing) {
@@ -120,7 +120,11 @@ export function filterAndDeduplicateTargetAccounts(accounts: AdAccount[]): AdAcc
     }
   }
 
-  return Array.from(byKey.values()).sort((a, b) => getTargetAccountOrder(a) - getTargetAccountOrder(b));
+  return Array.from(byKey.values()).sort((a, b) => {
+    const orderDiff = getTargetAccountOrder(a) - getTargetAccountOrder(b);
+    if (orderDiff !== 0) return orderDiff;
+    return (a.accountName || '').localeCompare(b.accountName || '');
+  });
 }
 
 export function findExtraNonTargetAccounts(accounts: AdAccount[]): AdAccount[] {
@@ -447,6 +451,154 @@ export function resolveCampaignResultMetric(
     resultShortLabel: 'Results',
     costLabel: 'Cost / Result',
     costShortLabel: 'Cost/Res',
+  };
+}
+
+export interface WebsiteSalesMetrics {
+  isWebsiteSales: boolean;
+  hasVideoData: boolean;
+  hasThruPlayData: boolean;
+  hookRate: number; // 3-Second Video Plays / Impressions * 100
+  holdRate: number; // ThruPlays / 3-Second Video Plays * 100
+  video3sViews: number;
+  videoThruPlays: number;
+  ctrAll: number;
+  ctrLink: number;
+  displayCtr: number;
+  isLinkCtr: boolean;
+  roas: number;
+  hasRoas: boolean;
+  purchaseValue: number;
+  impressions: number;
+  spend: number;
+}
+
+export function computeWebsiteSalesMetrics(
+  campaign: Pick<
+    Campaign,
+    | 'objective'
+    | 'destinationType'
+    | 'optimizationGoal'
+    | 'campaignName'
+    | 'amountSpent'
+    | 'impressions'
+    | 'clicks'
+    | 'linkClicks'
+    | 'purchases'
+    | 'purchaseValue'
+    | 'messagingConversations'
+    | 'leads'
+    | 'results'
+    | 'costPerResult'
+    | 'ctr'
+    | 'linkCtr'
+    | 'roas'
+    | 'video3sViews'
+    | 'videoThruPlays'
+    | 'hookRate'
+    | 'holdRate'
+  >,
+  filteredSeries?: Array<{
+    spend: number;
+    impressions: number;
+    clicks: number;
+    linkClicks?: number;
+    purchaseValue?: number;
+    video3sViews?: number;
+    videoThruPlays?: number;
+  }> | null
+): WebsiteSalesMetrics {
+  const mode = resolveCampaignResultMetric(campaign).mode;
+  const isWebsiteSales = mode === 'order';
+
+  const useSeries = Array.isArray(filteredSeries) && filteredSeries.length > 0;
+  const spend = useSeries
+    ? filteredSeries.reduce((s, d) => s + Number(d.spend || 0), 0)
+    : Math.max(0, Number(campaign.amountSpent || 0));
+  const impressions = useSeries
+    ? filteredSeries.reduce((s, d) => s + Number(d.impressions || 0), 0)
+    : Math.max(0, Number(campaign.impressions || 0));
+  const clicks = useSeries
+    ? filteredSeries.reduce((s, d) => s + Number(d.clicks || 0), 0)
+    : Math.max(0, Number(campaign.clicks || 0));
+  const linkClicks = useSeries
+    ? filteredSeries.reduce((s, d) => s + Number(d.linkClicks || 0), 0)
+    : Math.max(0, Number(campaign.linkClicks || 0));
+
+  const video3sViews = useSeries
+    ? filteredSeries.reduce((s, d) => s + Number(d.video3sViews || 0), 0)
+    : Math.max(0, Number(campaign.video3sViews || 0));
+  const videoThruPlays = useSeries
+    ? filteredSeries.reduce((s, d) => s + Number(d.videoThruPlays || 0), 0)
+    : Math.max(0, Number(campaign.videoThruPlays || 0));
+  const purchaseValue = useSeries
+    ? filteredSeries.reduce((s, d) => s + Number(d.purchaseValue || 0), 0)
+    : Math.max(0, Number(campaign.purchaseValue || 0));
+
+  const storedHook = Math.max(0, Number(campaign.hookRate || 0));
+  const storedHold = Math.max(0, Number(campaign.holdRate || 0));
+
+  const hookRate =
+    impressions > 0 && video3sViews > 0
+      ? Number(Math.min(100, (video3sViews / impressions) * 100).toFixed(2))
+      : !useSeries && storedHook > 0
+        ? Number(Math.min(100, storedHook).toFixed(2))
+        : 0;
+
+  const holdRate =
+    video3sViews > 0 && videoThruPlays > 0
+      ? Number(Math.min(100, (videoThruPlays / video3sViews) * 100).toFixed(2))
+      : !useSeries && storedHold > 0
+        ? Number(Math.min(100, storedHold).toFixed(2))
+        : 0;
+
+  const hasVideoData = video3sViews > 0 || (!useSeries && storedHook > 0);
+  const hasThruPlayData = (video3sViews > 0 && videoThruPlays > 0) || (!useSeries && storedHold > 0);
+
+  const ctrAll = useSeries
+    ? impressions > 0
+      ? Number(((clicks / impressions) * 100).toFixed(2))
+      : 0
+    : Number((Number(campaign.ctr || 0) || (impressions > 0 ? (clicks / impressions) * 100 : 0)).toFixed(2));
+
+  const storedLinkCtr = Math.max(0, Number(campaign.linkCtr || 0));
+  const ctrLink = useSeries
+    ? impressions > 0 && linkClicks > 0
+      ? Number(((linkClicks / impressions) * 100).toFixed(2))
+      : 0
+    : Number((storedLinkCtr || (impressions > 0 && linkClicks > 0 ? (linkClicks / impressions) * 100 : 0)).toFixed(2));
+
+  const isLinkCtr = ctrLink > 0;
+  const displayCtr = isLinkCtr ? ctrLink : ctrAll;
+
+  const storedRoas = Math.max(0, Number(campaign.roas || 0));
+  const roas = useSeries
+    ? spend > 0 && purchaseValue > 0
+      ? Number((purchaseValue / spend).toFixed(2))
+      : 0
+    : storedRoas > 0
+      ? Number(storedRoas.toFixed(2))
+      : spend > 0 && purchaseValue > 0
+        ? Number((purchaseValue / spend).toFixed(2))
+        : 0;
+
+  return {
+    isWebsiteSales,
+    hasVideoData,
+    hasThruPlayData,
+    hookRate,
+    holdRate,
+    video3sViews,
+    videoThruPlays,
+    ctrAll,
+    ctrLink,
+    displayCtr,
+    isLinkCtr,
+    roas,
+    hasRoas: roas > 0,
+    purchaseValue,
+    impressions,
+    spend,
   };
 }
 
@@ -792,7 +944,9 @@ export function computeMonthlyLedger(params: {
     }
   }
 
-  const accountRows: MonthlyAccountRow[] = accounts.map((account) => {
+  const billableAccounts = accounts.filter((a) => !a.isPersonalClient);
+
+  const accountRows: MonthlyAccountRow[] = billableAccounts.map((account) => {
     const client = resolveClientForAccount(account, clients);
     const clientRate = client?.sellingRateBdt;
     const accRate = account.dollarSellingRate;

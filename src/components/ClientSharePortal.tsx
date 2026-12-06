@@ -23,6 +23,7 @@ import { SpendingBarChart, TrendAreaChart } from './Charts';
 import { OfflineIndicator, PWAInstallButton } from './PWAComponents';
 import { ThemeToggleButton } from '../lib/themeContext';
 import {
+  computeWebsiteSalesMetrics,
   getCampaignMonthlySpend,
   getCurrentMonthKey,
   resolveCampaignResultMetric,
@@ -488,6 +489,14 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5">
               {filteredList.map((cmp) => {
                 const metric = resolveCampaignResultMetric(cmp);
+                const periodSeries =
+                  period !== 'all' && Array.isArray(cmp.dailySeries) && cmp.dailySeries.length > 0
+                    ? filterSeries(cmp.dailySeries, period)
+                    : null;
+                const salesMetrics =
+                  metric.mode === 'order'
+                    ? computeWebsiteSalesMetrics(cmp, periodSeries && periodSeries.length > 0 ? periodSeries : null)
+                    : null;
                 const monthSpend = getCampaignMonthlySpend(cmp, currentMonthKey);
                 const statusDotCls =
                   cmp.status === 'Active'
@@ -575,6 +584,69 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
                       </div>
                     </div>
 
+                    {salesMetrics && (
+                      <div className="mt-2.5 grid grid-cols-4 gap-2 rounded-xl border border-slate-100 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/40 px-2.5 py-2">
+                        <div title="3-Second Video Plays ÷ Impressions × 100">
+                          <div className="text-[9px] sm:text-[10px] uppercase tracking-wide text-slate-400 dark:text-slate-500">
+                            Hook Rate
+                          </div>
+                          <div
+                            className={`mt-0.5 text-[11px] sm:text-xs font-bold font-mono tabular-nums ${
+                              salesMetrics.hasVideoData && salesMetrics.hookRate >= 30
+                                ? 'text-emerald-700 dark:text-emerald-400'
+                                : salesMetrics.hasVideoData && salesMetrics.hookRate >= 20
+                                  ? 'text-amber-600 dark:text-amber-400'
+                                  : 'text-slate-800 dark:text-slate-100'
+                            }`}
+                          >
+                            {salesMetrics.hasVideoData ? `${salesMetrics.hookRate.toFixed(1)}%` : '—'}
+                          </div>
+                        </div>
+                        <div title="ThruPlays ÷ 3-Second Video Plays × 100">
+                          <div className="text-[9px] sm:text-[10px] uppercase tracking-wide text-slate-400 dark:text-slate-500">
+                            Hold Rate
+                          </div>
+                          <div
+                            className={`mt-0.5 text-[11px] sm:text-xs font-bold font-mono tabular-nums ${
+                              salesMetrics.hasThruPlayData && salesMetrics.holdRate >= 25
+                                ? 'text-emerald-700 dark:text-emerald-400'
+                                : salesMetrics.hasThruPlayData && salesMetrics.holdRate >= 15
+                                  ? 'text-amber-600 dark:text-amber-400'
+                                  : 'text-slate-800 dark:text-slate-100'
+                            }`}
+                          >
+                            {salesMetrics.hasThruPlayData ? `${salesMetrics.holdRate.toFixed(1)}%` : '—'}
+                          </div>
+                        </div>
+                        <div title={`Link CTR: ${salesMetrics.ctrLink.toFixed(2)}% · All CTR: ${salesMetrics.ctrAll.toFixed(2)}%`}>
+                          <div className="text-[9px] sm:text-[10px] uppercase tracking-wide text-slate-400 dark:text-slate-500">
+                            CTR
+                          </div>
+                          <div className="mt-0.5 text-[11px] sm:text-xs font-bold font-mono text-slate-800 dark:text-slate-100 tabular-nums">
+                            {salesMetrics.displayCtr.toFixed(2)}%
+                          </div>
+                        </div>
+                        <div title="Website Purchase ROAS">
+                          <div className="text-[9px] sm:text-[10px] uppercase tracking-wide text-slate-400 dark:text-slate-500">
+                            ROAS
+                          </div>
+                          <div
+                            className={`mt-0.5 text-[11px] sm:text-xs font-bold font-mono tabular-nums ${
+                              !salesMetrics.hasRoas
+                                ? 'text-slate-400 dark:text-slate-500'
+                                : salesMetrics.roas >= 2
+                                  ? 'text-emerald-700 dark:text-emerald-400'
+                                  : salesMetrics.roas >= 1
+                                    ? 'text-amber-600 dark:text-amber-400'
+                                    : 'text-red-600 dark:text-red-400'
+                            }`}
+                          >
+                            {salesMetrics.hasRoas ? `${salesMetrics.roas.toFixed(2)}x` : '—'}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
                     <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
                       <span className="tabular-nums">
                         Start: {formatScheduleDateTime(cmp.startDate, '—')}
@@ -616,6 +688,17 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
   const renderInspectedCampaignModal = (currencyCode = 'USD') => {
     if (!inspectedCampaign) return null;
     const metric = resolveCampaignResultMetric(inspectedCampaign);
+    const inspectedPeriodSeries =
+      period !== 'all' && Array.isArray(inspectedCampaign.dailySeries) && inspectedCampaign.dailySeries.length > 0
+        ? filterSeries(inspectedCampaign.dailySeries, period)
+        : null;
+    const inspectedSalesMetrics =
+      metric.mode === 'order'
+        ? computeWebsiteSalesMetrics(
+            inspectedCampaign,
+            inspectedPeriodSeries && inspectedPeriodSeries.length > 0 ? inspectedPeriodSeries : null
+          )
+        : null;
     return (
       <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-950/60 backdrop-blur-xs sm:p-4">
         <div className="w-full max-w-lg rounded-t-3xl sm:rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-2xl space-y-4 max-h-[88vh] overflow-y-auto">
@@ -689,6 +772,83 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
               </div>
             </div>
           </div>
+
+          {inspectedSalesMetrics && (
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-sm">
+              <div className="rounded-xl border border-blue-200/70 dark:border-blue-900/50 bg-blue-50/50 dark:bg-blue-950/30 p-3">
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">Hook Rate</div>
+                <div
+                  className={`mt-0.5 font-bold font-mono tabular-nums ${
+                    inspectedSalesMetrics.hasVideoData && inspectedSalesMetrics.hookRate >= 30
+                      ? 'text-emerald-700 dark:text-emerald-400'
+                      : inspectedSalesMetrics.hasVideoData && inspectedSalesMetrics.hookRate >= 20
+                        ? 'text-amber-600 dark:text-amber-400'
+                        : 'text-slate-900 dark:text-white'
+                  }`}
+                >
+                  {inspectedSalesMetrics.hasVideoData ? `${inspectedSalesMetrics.hookRate.toFixed(2)}%` : '—'}
+                </div>
+                {inspectedSalesMetrics.video3sViews > 0 && (
+                  <div className="text-[10px] text-slate-500 dark:text-slate-400 tabular-nums">
+                    {formatCompact(inspectedSalesMetrics.video3sViews)} 3s plays
+                  </div>
+                )}
+              </div>
+              <div className="rounded-xl border border-indigo-200/70 dark:border-indigo-900/50 bg-indigo-50/50 dark:bg-indigo-950/30 p-3">
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">Hold Rate</div>
+                <div
+                  className={`mt-0.5 font-bold font-mono tabular-nums ${
+                    inspectedSalesMetrics.hasThruPlayData && inspectedSalesMetrics.holdRate >= 25
+                      ? 'text-emerald-700 dark:text-emerald-400'
+                      : inspectedSalesMetrics.hasThruPlayData && inspectedSalesMetrics.holdRate >= 15
+                        ? 'text-amber-600 dark:text-amber-400'
+                        : 'text-slate-900 dark:text-white'
+                  }`}
+                >
+                  {inspectedSalesMetrics.hasThruPlayData ? `${inspectedSalesMetrics.holdRate.toFixed(2)}%` : '—'}
+                </div>
+                {inspectedSalesMetrics.videoThruPlays > 0 && (
+                  <div className="text-[10px] text-slate-500 dark:text-slate-400 tabular-nums">
+                    {formatCompact(inspectedSalesMetrics.videoThruPlays)} ThruPlays
+                  </div>
+                )}
+              </div>
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/70 p-3">
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                  CTR {inspectedSalesMetrics.isLinkCtr ? '(Link)' : '(All)'}
+                </div>
+                <div className="mt-0.5 font-bold font-mono text-slate-900 dark:text-white tabular-nums">
+                  {inspectedSalesMetrics.displayCtr.toFixed(2)}%
+                </div>
+                {inspectedSalesMetrics.isLinkCtr && (
+                  <div className="text-[10px] text-slate-500 dark:text-slate-400 tabular-nums">
+                    All: {inspectedSalesMetrics.ctrAll.toFixed(2)}%
+                  </div>
+                )}
+              </div>
+              <div className="rounded-xl border border-emerald-200/70 dark:border-emerald-900/50 bg-emerald-50/50 dark:bg-emerald-950/30 p-3">
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">ROAS</div>
+                <div
+                  className={`mt-0.5 font-bold font-mono tabular-nums ${
+                    !inspectedSalesMetrics.hasRoas
+                      ? 'text-slate-400 dark:text-slate-500'
+                      : inspectedSalesMetrics.roas >= 2
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : inspectedSalesMetrics.roas >= 1
+                          ? 'text-amber-600 dark:text-amber-400'
+                          : 'text-red-600 dark:text-red-400'
+                  }`}
+                >
+                  {inspectedSalesMetrics.hasRoas ? `${inspectedSalesMetrics.roas.toFixed(2)}x` : '—'}
+                </div>
+                {inspectedSalesMetrics.purchaseValue > 0 && (
+                  <div className="text-[10px] text-slate-500 dark:text-slate-400 tabular-nums">
+                    {formatCurrency(inspectedSalesMetrics.purchaseValue, currencyCode)}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
 
           {inspectedCampaign.dailySeries.length > 0 && (
             <div className="pt-2">

@@ -33,6 +33,7 @@ import { TrendAreaChart } from './Charts';
 import { ShareLinkModal } from './ShareLinkModal';
 import { useAuth } from '../lib/authContext';
 import {
+  computeWebsiteSalesMetrics,
   findNonKhuzamaCampaigns,
   findNonKhuzamaPages,
   getCampaignMonthlySpend,
@@ -999,7 +1000,11 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                 <div className="p-10 text-center text-sm text-slate-500 dark:text-slate-400">
                   No campaigns match the current filter{activePage ? ` for ${activePage.pageName}` : ''}.
                 </div>
-              ) : (
+              ) : (() => {
+                const hasSalesCampaigns = pageCampaigns.some(
+                  (c) => resolveCampaignResultMetric(c).mode === 'order'
+                );
+                return (
                 <div className="overflow-x-auto">
                   <table className="w-full text-left border-collapse">
                     <thead>
@@ -1013,6 +1018,34 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                         <th className="py-3 px-4 text-right">Reach &amp; Impressions</th>
                         <th className="py-3 px-4 text-right">Results</th>
                         <th className="py-3 px-4 text-right">Cost / Result</th>
+                        {hasSalesCampaigns && (
+                          <>
+                            <th
+                              className="py-3 px-3 text-right whitespace-nowrap"
+                              title="Hook Rate = 3-Second Video Plays ÷ Impressions × 100"
+                            >
+                              Hook Rate
+                            </th>
+                            <th
+                              className="py-3 px-3 text-right whitespace-nowrap"
+                              title="Hold Rate = ThruPlays ÷ 3-Second Video Plays × 100"
+                            >
+                              Hold Rate
+                            </th>
+                            <th
+                              className="py-3 px-3 text-right whitespace-nowrap"
+                              title="Link CTR (primary) and All CTR from Meta Insights"
+                            >
+                              CTR
+                            </th>
+                            <th
+                              className="py-3 px-3 text-right whitespace-nowrap"
+                              title="Website Purchase ROAS (Return on Ad Spend)"
+                            >
+                              ROAS
+                            </th>
+                          </>
+                        )}
                         <th className="py-3 px-4">Start &amp; End Schedule</th>
                         <th className="py-3 px-4 text-right">Actions</th>
                       </tr>
@@ -1021,6 +1054,8 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                       {pageCampaigns.map((cmp) => {
                         const monthSpend = getCampaignMonthlySpend(cmp, currentMonthKey);
                         const resultMetric = resolveCampaignResultMetric(cmp);
+                        const salesMetrics =
+                          resultMetric.mode === 'order' ? computeWebsiteSalesMetrics(cmp) : null;
                         return (
                           <tr
                             key={cmp.id}
@@ -1112,6 +1147,125 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                                 {resultMetric.costLabel}
                               </div>
                             </td>
+                            {hasSalesCampaigns && (
+                              salesMetrics ? (
+                                <>
+                                  <td
+                                    className="py-3.5 px-3 text-right tabular-nums whitespace-nowrap"
+                                    title={
+                                      salesMetrics.hasVideoData
+                                        ? `3s Video Plays: ${formatNumber(salesMetrics.video3sViews)} / Impressions: ${formatNumber(salesMetrics.impressions)}`
+                                        : 'No 3-second video plays (image ad or sync needed)'
+                                    }
+                                  >
+                                    {salesMetrics.hasVideoData ? (
+                                      <>
+                                        <div
+                                          className={`font-mono font-semibold ${
+                                            salesMetrics.hookRate >= 30
+                                              ? 'text-emerald-700 dark:text-emerald-400'
+                                              : salesMetrics.hookRate >= 20
+                                                ? 'text-amber-600 dark:text-amber-400'
+                                                : 'text-slate-900 dark:text-white'
+                                          }`}
+                                        >
+                                          {salesMetrics.hookRate.toFixed(2)}%
+                                        </div>
+                                        {salesMetrics.video3sViews > 0 && (
+                                          <div className="text-[11px] font-mono text-slate-400 dark:text-slate-500">
+                                            {formatCompact(salesMetrics.video3sViews)} 3s
+                                          </div>
+                                        )}
+                                      </>
+                                    ) : (
+                                      <span className="text-xs text-slate-400 dark:text-slate-600">—</span>
+                                    )}
+                                  </td>
+                                  <td
+                                    className="py-3.5 px-3 text-right tabular-nums whitespace-nowrap"
+                                    title={
+                                      salesMetrics.hasThruPlayData
+                                        ? `ThruPlays: ${formatNumber(salesMetrics.videoThruPlays)} / 3s Video Plays: ${formatNumber(salesMetrics.video3sViews)}`
+                                        : 'No ThruPlay video data (image ad or sync needed)'
+                                    }
+                                  >
+                                    {salesMetrics.hasThruPlayData ? (
+                                      <>
+                                        <div
+                                          className={`font-mono font-semibold ${
+                                            salesMetrics.holdRate >= 25
+                                              ? 'text-emerald-700 dark:text-emerald-400'
+                                              : salesMetrics.holdRate >= 15
+                                                ? 'text-amber-600 dark:text-amber-400'
+                                                : 'text-slate-900 dark:text-white'
+                                          }`}
+                                        >
+                                          {salesMetrics.holdRate.toFixed(2)}%
+                                        </div>
+                                        {salesMetrics.videoThruPlays > 0 && (
+                                          <div className="text-[11px] font-mono text-slate-400 dark:text-slate-500">
+                                            {formatCompact(salesMetrics.videoThruPlays)} thru
+                                          </div>
+                                        )}
+                                      </>
+                                    ) : (
+                                      <span className="text-xs text-slate-400 dark:text-slate-600">—</span>
+                                    )}
+                                  </td>
+                                  <td
+                                    className="py-3.5 px-3 text-right tabular-nums whitespace-nowrap"
+                                    title={`Link CTR: ${salesMetrics.ctrLink.toFixed(2)}% · All CTR: ${salesMetrics.ctrAll.toFixed(2)}%`}
+                                  >
+                                    <div className="font-mono font-semibold text-slate-900 dark:text-white">
+                                      {salesMetrics.displayCtr.toFixed(2)}%
+                                    </div>
+                                    <div className="text-[11px] font-mono text-slate-400 dark:text-slate-500">
+                                      {salesMetrics.isLinkCtr
+                                        ? `Link · All ${salesMetrics.ctrAll.toFixed(1)}%`
+                                        : 'All CTR'}
+                                    </div>
+                                  </td>
+                                  <td
+                                    className="py-3.5 px-3 text-right tabular-nums whitespace-nowrap"
+                                    title={
+                                      salesMetrics.hasRoas
+                                        ? `Purchase Value: ${formatCurrency(salesMetrics.purchaseValue)} / Spend: ${formatCurrency(salesMetrics.spend)}`
+                                        : 'No purchase revenue recorded'
+                                    }
+                                  >
+                                    {salesMetrics.hasRoas ? (
+                                      <>
+                                        <div
+                                          className={`font-mono font-bold ${
+                                            salesMetrics.roas >= 2
+                                              ? 'text-emerald-700 dark:text-emerald-400'
+                                              : salesMetrics.roas >= 1
+                                                ? 'text-amber-600 dark:text-amber-400'
+                                                : 'text-red-600 dark:text-red-400'
+                                          }`}
+                                        >
+                                          {salesMetrics.roas.toFixed(2)}x
+                                        </div>
+                                        {salesMetrics.purchaseValue > 0 && (
+                                          <div className="text-[11px] font-mono text-slate-400 dark:text-slate-500">
+                                            {formatCurrency(salesMetrics.purchaseValue)}
+                                          </div>
+                                        )}
+                                      </>
+                                    ) : (
+                                      <span className="text-xs text-slate-400 dark:text-slate-600">—</span>
+                                    )}
+                                  </td>
+                                </>
+                              ) : (
+                                <>
+                                  <td className="py-3.5 px-3 text-right text-xs text-slate-300 dark:text-slate-700">—</td>
+                                  <td className="py-3.5 px-3 text-right text-xs text-slate-300 dark:text-slate-700">—</td>
+                                  <td className="py-3.5 px-3 text-right text-xs text-slate-300 dark:text-slate-700">—</td>
+                                  <td className="py-3.5 px-3 text-right text-xs text-slate-300 dark:text-slate-700">—</td>
+                                </>
+                              )
+                            )}
                             <td className="py-3.5 px-4 text-xs text-slate-600 dark:text-slate-300 whitespace-nowrap">
                               <div>Start: {formatScheduleDateTime(cmp.startDate, '—')}</div>
                               <div className="text-[11px] text-slate-500 dark:text-slate-400">
@@ -1154,7 +1308,8 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                     </tbody>
                   </table>
                 </div>
-              )}
+                );
+              })()}
             </div>
           </div>
         </>
@@ -1249,59 +1404,171 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
               {/* Campaign KPI Strip */}
               {(() => {
                 const selMetric = resolveCampaignResultMetric(selectedCampaign);
+                const useFilteredSeries = datePreset !== 'all' || Boolean(liveInsightsSeries);
                 const seriesSpent =
-                  detailSeries.length > 0
+                  useFilteredSeries && detailSeries.length > 0
                     ? detailSeries.reduce((s, d) => s + d.spend, 0)
-                    : selectedCampaign.amountSpent;
+                    : useFilteredSeries
+                      ? 0
+                      : selectedCampaign.amountSpent;
                 const seriesResults =
-                  detailSeries.length > 0
+                  useFilteredSeries && detailSeries.length > 0
                     ? detailSeries.reduce((s, d) => s + d.results, 0)
-                    : selMetric.resultCount;
+                    : useFilteredSeries
+                      ? 0
+                      : selMetric.resultCount;
                 const seriesCost =
-                  detailSeries.length > 0 && seriesResults > 0
+                  seriesResults > 0 && seriesSpent > 0
                     ? seriesSpent / seriesResults
-                    : selMetric.costValue;
+                    : useFilteredSeries
+                      ? 0
+                      : selMetric.costValue;
+                const seriesImpressions =
+                  useFilteredSeries && detailSeries.length > 0
+                    ? detailSeries.reduce((s, d) => s + d.impressions, 0)
+                    : useFilteredSeries
+                      ? 0
+                      : selectedCampaign.impressions;
+                const seriesReach =
+                  useFilteredSeries && detailSeries.length > 0
+                    ? detailSeries.reduce((s, d) => s + d.reach, 0)
+                    : useFilteredSeries
+                      ? 0
+                      : selectedCampaign.reach;
+                const salesMetrics =
+                  selMetric.mode === 'order'
+                    ? computeWebsiteSalesMetrics(
+                        selectedCampaign,
+                        useFilteredSeries ? detailSeries : null
+                      )
+                    : null;
                 return (
-                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
-                    <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/50 p-3.5">
-                      <div className="text-xs text-slate-500 dark:text-slate-400">Spent</div>
-                      <div className="mt-1 text-base font-bold text-slate-900 dark:text-white tabular-nums">
-                        {formatCurrency(seriesSpent)}
+                  <div className="space-y-3">
+                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+                      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/50 p-3.5">
+                        <div className="text-xs text-slate-500 dark:text-slate-400">Spent</div>
+                        <div className="mt-1 text-base font-bold text-slate-900 dark:text-white tabular-nums">
+                          {formatCurrency(seriesSpent)}
+                        </div>
+                      </div>
+                      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/50 p-3.5">
+                        <div className="text-xs text-slate-500 dark:text-slate-400">{selMetric.resultLabel}</div>
+                        <div className="mt-1 text-base font-bold text-blue-700 dark:text-blue-400 tabular-nums">
+                          {formatNumber(seriesResults)}
+                        </div>
+                      </div>
+                      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/50 p-3.5">
+                        <div className="text-xs text-slate-500 dark:text-slate-400">{selMetric.costLabel}</div>
+                        <div className="mt-1 text-base font-bold text-slate-900 dark:text-white tabular-nums">
+                          {formatCurrency(seriesCost)}
+                        </div>
+                      </div>
+                      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/50 p-3.5">
+                        <div className="text-xs text-slate-500 dark:text-slate-400">Impressions</div>
+                        <div className="mt-1 text-base font-bold text-slate-900 dark:text-white tabular-nums">
+                          {formatNumber(seriesImpressions)}
+                        </div>
+                      </div>
+                      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/50 p-3.5">
+                        <div className="text-xs text-slate-500 dark:text-slate-400">Reach</div>
+                        <div className="mt-1 text-base font-bold text-slate-900 dark:text-white tabular-nums">
+                          {formatNumber(seriesReach)}
+                        </div>
                       </div>
                     </div>
-                    <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/50 p-3.5">
-                      <div className="text-xs text-slate-500 dark:text-slate-400">{selMetric.resultLabel}</div>
-                      <div className="mt-1 text-base font-bold text-blue-700 dark:text-blue-400 tabular-nums">
-                        {formatNumber(seriesResults)}
+
+                    {salesMetrics && (
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                        <div
+                          className="rounded-xl border border-blue-200/70 dark:border-blue-900/50 bg-blue-50/50 dark:bg-blue-950/30 p-3.5"
+                          title="3-Second Video Plays ÷ Impressions × 100"
+                        >
+                          <div className="text-xs font-medium text-slate-600 dark:text-slate-400">Hook Rate</div>
+                          <div
+                            className={`mt-1 text-base font-bold tabular-nums font-mono ${
+                              salesMetrics.hasVideoData && salesMetrics.hookRate >= 30
+                                ? 'text-emerald-700 dark:text-emerald-400'
+                                : salesMetrics.hasVideoData && salesMetrics.hookRate >= 20
+                                  ? 'text-amber-600 dark:text-amber-400'
+                                  : 'text-slate-900 dark:text-white'
+                            }`}
+                          >
+                            {salesMetrics.hasVideoData ? `${salesMetrics.hookRate.toFixed(2)}%` : '—'}
+                          </div>
+                          <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                            {salesMetrics.video3sViews > 0
+                              ? `${formatCompact(salesMetrics.video3sViews)} 3s / ${formatCompact(salesMetrics.impressions)} impr`
+                              : '3s video plays ÷ impr'}
+                          </div>
+                        </div>
+
+                        <div
+                          className="rounded-xl border border-indigo-200/70 dark:border-indigo-900/50 bg-indigo-50/50 dark:bg-indigo-950/30 p-3.5"
+                          title="ThruPlays ÷ 3-Second Video Plays × 100"
+                        >
+                          <div className="text-xs font-medium text-slate-600 dark:text-slate-400">Hold Rate</div>
+                          <div
+                            className={`mt-1 text-base font-bold tabular-nums font-mono ${
+                              salesMetrics.hasThruPlayData && salesMetrics.holdRate >= 25
+                                ? 'text-emerald-700 dark:text-emerald-400'
+                                : salesMetrics.hasThruPlayData && salesMetrics.holdRate >= 15
+                                  ? 'text-amber-600 dark:text-amber-400'
+                                  : 'text-slate-900 dark:text-white'
+                            }`}
+                          >
+                            {salesMetrics.hasThruPlayData ? `${salesMetrics.holdRate.toFixed(2)}%` : '—'}
+                          </div>
+                          <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                            {salesMetrics.videoThruPlays > 0
+                              ? `${formatCompact(salesMetrics.videoThruPlays)} thru / ${formatCompact(salesMetrics.video3sViews)} 3s`
+                              : 'ThruPlays ÷ 3s plays'}
+                          </div>
+                        </div>
+
+                        <div
+                          className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/50 p-3.5"
+                          title="Meta Ads Link Click-Through Rate & All Click-Through Rate"
+                        >
+                          <div className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                            CTR {salesMetrics.isLinkCtr ? '(Link)' : '(All)'}
+                          </div>
+                          <div className="mt-1 text-base font-bold text-slate-900 dark:text-white tabular-nums font-mono">
+                            {salesMetrics.displayCtr.toFixed(2)}%
+                          </div>
+                          <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                            {salesMetrics.isLinkCtr
+                              ? `All CTR: ${salesMetrics.ctrAll.toFixed(2)}%`
+                              : `${formatCompact(selectedCampaign.clicks)} clicks`}
+                          </div>
+                        </div>
+
+                        <div
+                          className="rounded-xl border border-emerald-200/70 dark:border-emerald-900/50 bg-emerald-50/50 dark:bg-emerald-950/30 p-3.5"
+                          title="Purchase Return on Ad Spend"
+                        >
+                          <div className="text-xs font-medium text-slate-600 dark:text-slate-400">ROAS</div>
+                          <div
+                            className={`mt-1 text-base font-bold tabular-nums font-mono ${
+                              !salesMetrics.hasRoas
+                                ? 'text-slate-500 dark:text-slate-400'
+                                : salesMetrics.roas >= 2
+                                  ? 'text-emerald-700 dark:text-emerald-400'
+                                  : salesMetrics.roas >= 1
+                                    ? 'text-amber-600 dark:text-amber-400'
+                                    : 'text-red-600 dark:text-red-400'
+                            }`}
+                          >
+                            {salesMetrics.hasRoas ? `${salesMetrics.roas.toFixed(2)}x` : '—'}
+                          </div>
+                          <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                            {salesMetrics.purchaseValue > 0
+                              ? `Value: ${formatCurrency(salesMetrics.purchaseValue)}`
+                              : 'Purchase value ÷ spend'}
+                          </div>
+                        </div>
                       </div>
-                    </div>
-                    <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/50 p-3.5">
-                      <div className="text-xs text-slate-500 dark:text-slate-400">{selMetric.costLabel}</div>
-                      <div className="mt-1 text-base font-bold text-slate-900 dark:text-white tabular-nums">
-                        {formatCurrency(seriesCost)}
-                      </div>
-                    </div>
-                <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/50 p-3.5">
-                  <div className="text-xs text-slate-500 dark:text-slate-400">Impressions</div>
-                  <div className="mt-1 text-base font-bold text-slate-900 dark:text-white tabular-nums">
-                    {formatNumber(
-                      detailSeries.length > 0
-                        ? detailSeries.reduce((s, d) => s + d.impressions, 0)
-                        : selectedCampaign.impressions
                     )}
                   </div>
-                </div>
-                <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/50 p-3.5">
-                  <div className="text-xs text-slate-500 dark:text-slate-400">Reach</div>
-                  <div className="mt-1 text-base font-bold text-slate-900 dark:text-white tabular-nums">
-                    {formatNumber(
-                      detailSeries.length > 0
-                        ? detailSeries.reduce((s, d) => s + d.reach, 0)
-                        : selectedCampaign.reach
-                    )}
-                  </div>
-                </div>
-              </div>
                 );
               })()}
 

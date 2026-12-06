@@ -50,6 +50,10 @@ export interface DailyPoint {
   reach: number;
   clicks: number;
   results: number;
+  linkClicks?: number;
+  purchaseValue?: number;
+  video3sViews?: number;
+  videoThruPlays?: number;
 }
 
 export type ClientType = 'ad_account' | 'campaign_page';
@@ -87,6 +91,7 @@ export interface AdAccount {
   outstandingBalance?: number;
   activeCampaignCount?: number;
   isDesignatedCampaignAccount?: boolean;
+  isPersonalClient?: boolean;
   dollarBuyingRate?: number | null;
   dollarSellingRate?: number | null;
   notes?: string;
@@ -154,7 +159,12 @@ export interface Campaign {
   cpm: number;
   cpc: number;
   ctr: number;
+  linkCtr?: number;
   roas: number;
+  video3sViews?: number;
+  videoThruPlays?: number;
+  hookRate?: number;
+  holdRate?: number;
   startDate?: string;
   endDate?: string;
   dailySeries: DailyPoint[];
@@ -230,7 +240,12 @@ export interface SharedCampaignItem {
   cpm: number;
   cpc: number;
   ctr: number;
+  linkCtr?: number;
   roas: number;
+  video3sViews?: number;
+  videoThruPlays?: number;
+  hookRate?: number;
+  holdRate?: number;
   startDate: string;
   endDate: string;
   dailySeries: DailyPoint[];

@@ -5,6 +5,7 @@ import { ThemeProvider, ThemeToggleButton } from './lib/themeContext';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { AdminDashboard, AdminSection } from './components/AdminDashboard';
 import { AdAccountsView } from './components/AdAccountsView';
+import { PersonalClientsView } from './components/PersonalClientsView';
 import { AdCampaignsView } from './components/AdCampaignsView';
 import { ClientsView } from './components/ClientsView';
 import { ProfitRatesView } from './components/ProfitRatesView';
@@ -171,6 +172,14 @@ const AdminWorkspace: React.FC = () => {
   ]);
 
   const visibleAccounts = useMemo(() => filterAndDeduplicateTargetAccounts(accounts), [accounts]);
+  const agencyAccounts = useMemo(
+    () => visibleAccounts.filter((a) => !a.isPersonalClient),
+    [visibleAccounts]
+  );
+  const personalAccounts = useMemo(
+    () => visibleAccounts.filter((a) => Boolean(a.isPersonalClient)),
+    [visibleAccounts]
+  );
   const visibleCampaigns = useMemo(
     () => sortCampaignsByPriority(filterCampaignsForKhuzama(campaigns, pages)),
     [campaigns, pages]
@@ -183,7 +192,10 @@ const AdminWorkspace: React.FC = () => {
   const navItems = useMemo(() => {
     const items: Array<{ id: AdminSection; label: string }> = [];
     if (can('viewDashboard')) items.push({ id: 'dashboard', label: 'Dashboard' });
-    if (can('viewAdAccounts') || can('manageAdAccounts')) items.push({ id: 'accounts', label: 'Ad Accounts' });
+    if (can('viewAdAccounts') || can('manageAdAccounts')) {
+      items.push({ id: 'accounts', label: 'Ad Accounts' });
+      items.push({ id: 'personal', label: 'Personal Client' });
+    }
     if (can('viewCampaigns') || can('manageCampaigns')) items.push({ id: 'campaigns', label: 'Campaigns' });
     if (canProfit) items.push({ id: 'profit', label: 'Profit & Rates' });
     if (can('manageClients')) items.push({ id: 'clients', label: 'Clients' });
@@ -194,7 +206,7 @@ const AdminWorkspace: React.FC = () => {
   const canAccessSection = (target: AdminSection): boolean => {
     if (!hasAccess) return false;
     if (target === 'dashboard') return can('viewDashboard');
-    if (target === 'accounts') return can('viewAdAccounts') || can('manageAdAccounts');
+    if (target === 'accounts' || target === 'personal') return can('viewAdAccounts') || can('manageAdAccounts');
     if (target === 'campaigns') return can('viewCampaigns') || can('manageCampaigns');
     if (target === 'profit') return canProfit;
     if (target === 'clients') return can('manageClients');
@@ -304,13 +316,13 @@ const AdminWorkspace: React.FC = () => {
               <span className="text-lg font-bold tracking-tight text-slate-900 dark:text-white">Khuzama Media</span>
             </button>
 
-            <nav className="hidden md:flex items-center gap-5">
+            <nav className="hidden md:flex items-center gap-3.5 xl:gap-5 overflow-x-auto no-scrollbar">
               {navItems.map((item) => (
                 <button
                   key={item.id}
                   type="button"
                   onClick={() => handleNavigate(item.id)}
-                  className={`text-sm font-medium transition-colors whitespace-nowrap shrink-0 py-1.5 border-b-2 ${
+                  className={`text-[13px] xl:text-sm font-medium transition-colors whitespace-nowrap shrink-0 py-1.5 border-b-2 ${
                     section === item.id
                       ? 'border-blue-600 dark:border-blue-400 text-slate-900 dark:text-white font-semibold'
                       : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
@@ -324,7 +336,7 @@ const AdminWorkspace: React.FC = () => {
 
           {/* Search + Controls */}
           <div className="flex items-center gap-2 shrink-0">
-            <div className="relative hidden sm:block w-52 lg:w-68">
+            <div className="relative hidden sm:block w-40 lg:w-48 xl:w-64">
               <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-400 dark:text-slate-500" />
               <input
                 type="search"
@@ -411,7 +423,7 @@ const AdminWorkspace: React.FC = () => {
           <>
             {section === 'dashboard' && canAccessSection('dashboard') && (
               <AdminDashboard
-                accounts={visibleAccounts}
+                accounts={agencyAccounts}
                 allAccounts={accounts}
                 campaigns={visibleCampaigns}
                 clients={clients}
@@ -426,7 +438,7 @@ const AdminWorkspace: React.FC = () => {
 
             {section === 'accounts' && canAccessSection('accounts') && (
               <AdAccountsView
-                accounts={visibleAccounts}
+                accounts={agencyAccounts}
                 allAccounts={accounts}
                 clients={clients}
                 history={history}
@@ -437,9 +449,18 @@ const AdminWorkspace: React.FC = () => {
               />
             )}
 
+            {section === 'personal' && canAccessSection('personal') && (
+              <PersonalClientsView
+                accounts={personalAccounts}
+                allAccounts={accounts}
+                sharedLinks={sharedLinks}
+                searchQuery={searchQuery}
+              />
+            )}
+
             {section === 'campaigns' && canAccessSection('campaigns') && (
               <AdCampaignsView
-                accounts={visibleAccounts}
+                accounts={agencyAccounts}
                 pages={visiblePages}
                 allPages={pages}
                 campaigns={visibleCampaigns}
@@ -454,7 +475,7 @@ const AdminWorkspace: React.FC = () => {
 
             {section === 'profit' && canAccessSection('profit') && (
               <ProfitRatesView
-                accounts={visibleAccounts}
+                accounts={agencyAccounts}
                 campaigns={visibleCampaigns}
                 pages={visiblePages}
                 clients={clients}
@@ -466,7 +487,7 @@ const AdminWorkspace: React.FC = () => {
             {section === 'clients' && canAccessSection('clients') && (
               <ClientsView
                 clients={clients}
-                accounts={visibleAccounts}
+                accounts={agencyAccounts}
                 pages={visiblePages}
                 sharedLinks={sharedLinks}
                 searchQuery={searchQuery}
