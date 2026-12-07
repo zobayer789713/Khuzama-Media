@@ -76,7 +76,39 @@ export function formatScheduleTimeOnly(value: string | null | undefined): string
   return d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
 }
 
+export const DEFAULT_PUBLIC_ORIGIN = 'https://khuzamamedia.xyz';
+
+export function getPublicAppOrigin(): string {
+  const envOrigin = (
+    (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_PUBLIC_APP_URL ||
+    ''
+  ).trim();
+  if (envOrigin && /^https?:\/\//i.test(envOrigin)) {
+    return envOrigin.replace(/\/+$/, '');
+  }
+  if (typeof window !== 'undefined') {
+    const { origin, hostname } = window.location;
+    const isTemporaryHost =
+      hostname === 'localhost' ||
+      hostname === '127.0.0.1' ||
+      hostname.endsWith('.run.app') ||
+      hostname.endsWith('.web.app') ||
+      hostname.endsWith('.firebaseapp.com');
+    if (!isTemporaryHost && /^https?:\/\//i.test(origin)) {
+      return origin.replace(/\/+$/, '');
+    }
+  }
+  return DEFAULT_PUBLIC_ORIGIN;
+}
+
+export function buildPublicPageUrl(): string {
+  const base = getPublicAppOrigin();
+  if (typeof window === 'undefined') return base;
+  const path = window.location.pathname && window.location.pathname !== '/' ? window.location.pathname : '';
+  const search = window.location.search || '';
+  return `${base}${path}${search}`;
+}
+
 export function buildShareUrl(token: string): string {
-  if (typeof window === 'undefined') return `/?share=${token}`;
-  return `${window.location.origin}/?share=${encodeURIComponent(token)}`;
+  return `${getPublicAppOrigin()}/?share=${encodeURIComponent(token)}`;
 }

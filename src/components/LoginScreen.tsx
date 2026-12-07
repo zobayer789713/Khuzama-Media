@@ -13,6 +13,7 @@ import {
 import { useAuth } from '../lib/authContext';
 import { ThemeToggleButton } from '../lib/themeContext';
 import { PWAInstallButton } from './PWAComponents';
+import { clearInstalledShareToken } from '../lib/pwa';
 
 type AuthTab = 'signin' | 'register';
 
@@ -347,7 +348,7 @@ export const LoginScreen: React.FC = () => {
         </form>
 
         <div className="mt-4 flex justify-center">
-          <PWAInstallButton />
+          <PWAInstallButton onBeforeInstall={clearInstalledShareToken} />
         </div>
       </div>
     </div>

@@ -437,6 +437,105 @@ service cloud.firestore {
         data.createdAt is timestamp;
     }
 
+    function hasActiveShareSnapshotForRequest(token, reqType, targetId) {
+      return isValidShareToken(token) &&
+        exists(/databases/$(database)/documents/shared_snapshots/$(token)) &&
+        get(/databases/$(database)/documents/shared_snapshots/$(token)).data.isActive == true &&
+        get(/databases/$(database)/documents/shared_snapshots/$(token)).data.targetId == targetId &&
+        (
+          (reqType == 'campaign_request' && get(/databases/$(database)/documents/shared_snapshots/$(token)).data.linkType == 'campaign_report') ||
+          (reqType == 'topup_request' && get(/databases/$(database)/documents/shared_snapshots/$(token)).data.linkType == 'ad_account')
+        ) &&
+        (
+          !('expiresAt' in get(/databases/$(database)/documents/shared_snapshots/$(token)).data) ||
+          get(/databases/$(database)/documents/shared_snapshots/$(token)).data.expiresAt == null ||
+          get(/databases/$(database)/documents/shared_snapshots/$(token)).data.expiresAt > request.time
+        );
+    }
+
+    function hasActiveShareToken(token) {
+      return isValidShareToken(token) &&
+        exists(/databases/$(database)/documents/shared_snapshots/$(token)) &&
+        get(/databases/$(database)/documents/shared_snapshots/$(token)).data.isActive == true &&
+        (
+          !('expiresAt' in get(/databases/$(database)/documents/shared_snapshots/$(token)).data) ||
+          get(/databases/$(database)/documents/shared_snapshots/$(token)).data.expiresAt == null ||
+          get(/databases/$(database)/documents/shared_snapshots/$(token)).data.expiresAt > request.time
+        );
+    }
+
+    function isValidClientRequest(data) {
+      return data.keys().hasAll([
+          'id', 'requestType', 'shareToken', 'targetId', 'targetName',
+          'hasPaymentProof', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'requestType', 'shareToken', 'targetId', 'targetName',
+          'clientName', 'metaAccountId', 'selectedPageName', 'note',
+          'requestedAmount', 'amountCurrency', 'paymentMethod', 'transactionRef',
+          'hasPaymentProof', 'proofFileName', 'proofMimeType', 'proofSizeBytes',
+          'status', 'adminNote', 'reviewedByEmail', 'reviewedAt',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.requestType in ['campaign_request', 'topup_request'] &&
+        isValidShareToken(data.shareToken) &&
+        isValidId(data.targetId) &&
+        data.targetName is string && data.targetName.size() >= 1 && data.targetName.size() <= 160 &&
+        isOptionalString(data, 'clientName', 140) &&
+        isOptionalString(data, 'metaAccountId', 80) &&
+        isOptionalString(data, 'selectedPageName', 160) &&
+        isOptionalString(data, 'note', 3000) &&
+        isOptionalNonNegativeNumber(data, 'requestedAmount') &&
+        (!('amountCurrency' in data) || data.amountCurrency == null || data.amountCurrency in ['BDT', 'USD']) &&
+        isOptionalString(data, 'paymentMethod', 40) &&
+        isOptionalString(data, 'transactionRef', 100) &&
+        data.hasPaymentProof is bool &&
+        isOptionalString(data, 'proofFileName', 160) &&
+        isOptionalString(data, 'proofMimeType', 40) &&
+        (!('proofSizeBytes' in data) || data.proofSizeBytes == null || (data.proofSizeBytes is number && data.proofSizeBytes >= 0 && data.proofSizeBytes <= 240000)) &&
+        data.status in ['Pending', 'In Progress', 'Approved', 'Completed', 'Rejected'] &&
+        isOptionalString(data, 'adminNote', 1000) &&
+        isOptionalString(data, 'reviewedByEmail', 200) &&
+        isOptionalTimestamp(data, 'reviewedAt') &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidClientRequestProof(data) {
+      return data.keys().hasAll([
+          'id', 'requestId', 'shareToken', 'imageDataUrl', 'mimeType', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'requestId', 'shareToken', 'imageDataUrl', 'fileName', 'mimeType', 'createdAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.requestId) &&
+        data.id == data.requestId &&
+        isValidShareToken(data.shareToken) &&
+        data.imageDataUrl is string &&
+        data.imageDataUrl.size() >= 30 &&
+        data.imageDataUrl.size() <= 240000 &&
+        data.imageDataUrl.matches('^data:image/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$') &&
+        isOptionalString(data, 'fileName', 160) &&
+        data.mimeType in ['image/jpeg', 'image/png', 'image/webp'] &&
+        data.createdAt is timestamp;
+    }
+
+    function canReadClientRequests() {
+      return hasPerm('viewDashboard') ||
+        hasPerm('viewAdAccounts') ||
+        hasPerm('manageAdAccounts') ||
+        hasPerm('viewCampaigns') ||
+        hasPerm('manageCampaigns');
+    }
+
+    function canManageClientRequestType(reqType) {
+      return isAdmin() ||
+        (reqType == 'topup_request' && hasPerm('manageAdAccounts')) ||
+        (reqType == 'campaign_request' && hasPerm('manageCampaigns'));
+    }
+
     // --- Collection Rules ---
     match /admins/{uid} {
       allow get: if isSignedIn() && isValidId(uid) && (request.auth.uid == uid || isAdmin());
@@ -711,6 +810,59 @@ service cloud.firestore {
       allow list: if hasPerm('viewActivityLogs') || hasPerm('viewDashboard');
       allow create: if (isSuperAdmin() || isActiveTeamUser()) && isValidId(logId) && isValidActivityLog(incoming()) && incoming().createdAt == request.time;
       allow update, delete: if false;
+    }
+
+    match /client_requests/{requestId} {
+      allow get: if isValidId(requestId) && canReadClientRequests();
+      allow list: if canReadClientRequests();
+      allow create: if isValidId(requestId) &&
+        isValidClientRequest(incoming()) &&
+        incoming().id == requestId &&
+        incoming().status == 'Pending' &&
+        (!('adminNote' in incoming()) || incoming().adminNote == null) &&
+        (!('reviewedByEmail' in incoming()) || incoming().reviewedByEmail == null) &&
+        (!('reviewedAt' in incoming()) || incoming().reviewedAt == null) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          (incoming().requestType == 'campaign_request' && 'note' in incoming() && incoming().note is string && incoming().note.size() >= 2) ||
+          (incoming().requestType == 'topup_request' && incoming().hasPaymentProof == true)
+        ) &&
+        (
+          !incoming().hasPaymentProof ||
+          existsAfter(/databases/$(database)/documents/client_request_proofs/$(requestId))
+        ) &&
+        hasActiveShareSnapshotForRequest(incoming().shareToken, incoming().requestType, incoming().targetId);
+      allow update: if isValidId(requestId) &&
+        canManageClientRequestType(existing().requestType) &&
+        isValidClientRequest(incoming()) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'adminNote', 'reviewedByEmail', 'reviewedAt', 'updatedAt'
+        ]) &&
+        incoming().id == existing().id &&
+        incoming().requestType == existing().requestType &&
+        incoming().shareToken == existing().shareToken &&
+        incoming().targetId == existing().targetId &&
+        incoming().hasPaymentProof == existing().hasPaymentProof &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isValidId(requestId) && canManageClientRequestType(existing().requestType);
+    }
+
+    match /client_request_proofs/{requestId} {
+      allow get: if isValidId(requestId) && canReadClientRequests();
+      allow list: if false;
+      allow create: if isValidId(requestId) &&
+        isValidClientRequestProof(incoming()) &&
+        incoming().id == requestId &&
+        incoming().requestId == requestId &&
+        incoming().createdAt == request.time &&
+        hasActiveShareToken(incoming().shareToken) &&
+        existsAfter(/databases/$(database)/documents/client_requests/$(requestId)) &&
+        getAfter(/databases/$(database)/documents/client_requests/$(requestId)).data.shareToken == incoming().shareToken &&
+        getAfter(/databases/$(database)/documents/client_requests/$(requestId)).data.hasPaymentProof == true;
+      allow update: if false;
+      allow delete: if isValidId(requestId) && (isAdmin() || hasPerm('manageAdAccounts') || hasPerm('manageCampaigns'));
     }
   }
 }

@@ -100,15 +100,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose }) =
         {/* User Profile */}
         <div className="flex items-center justify-between rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/60 p-4">
           <div className="flex items-center gap-3 min-w-0">
-            <img
-              src="/assets/aistudio/image_7d43981a.png"
-              alt="Profile"
-              referrerPolicy="no-referrer"
-              className="h-11 w-11 rounded-full object-cover object-top border border-slate-200 dark:border-slate-700 shrink-0"
-            />
+            <span className="h-11 w-11 rounded-full overflow-hidden border border-slate-200 dark:border-slate-700 bg-slate-200 dark:bg-slate-700 shrink-0 inline-flex">
+              <img
+                src="/assets/aistudio/image_30990ba0.png"
+                alt="Al Zobayer Hridoy"
+                referrerPolicy="no-referrer"
+                className="h-full w-full object-cover object-[54%_16%] scale-125"
+              />
+            </span>
             <div className="min-w-0">
               <div className="text-sm font-bold text-slate-900 dark:text-white truncate">
-                {teamUser?.displayName || user?.displayName || 'Workspace User'}
+                {user?.email?.trim().toLowerCase() === 'hridoy.az789@gmail.com'
+                  ? 'Al Zobayer Hridoy'
+                  : teamUser?.displayName || user?.displayName || 'Workspace User'}
               </div>
               <div className="text-xs text-slate-500 dark:text-slate-400 truncate">{user?.email}</div>
               <div className="mt-0.5 text-[11px] font-semibold text-blue-600 dark:text-blue-400">

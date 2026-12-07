@@ -277,6 +277,52 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "defaultBuyingRate", "defaultSellingRate", "currencyCode", "updatedAt"]
+    },
+    "ClientRequest": {
+      "title": "ClientRequest",
+      "description": "Client-submitted campaign request (from campaign share portal) or ad account top-up request (from ad account share portal), verified against an active secret share token.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "requestType": { "type": "string", "enum": ["campaign_request", "topup_request"] },
+        "shareToken": { "type": "string", "minLength": 24, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "targetId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "targetName": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "clientName": { "type": "string", "maxLength": 140 },
+        "metaAccountId": { "type": "string", "maxLength": 80 },
+        "selectedPageName": { "type": "string", "maxLength": 160 },
+        "note": { "type": "string", "maxLength": 3000 },
+        "requestedAmount": { "type": "number" },
+        "amountCurrency": { "type": "string", "enum": ["BDT", "USD"] },
+        "paymentMethod": { "type": "string", "maxLength": 40 },
+        "transactionRef": { "type": "string", "maxLength": 100 },
+        "hasPaymentProof": { "type": "boolean" },
+        "proofFileName": { "type": "string", "maxLength": 160 },
+        "proofMimeType": { "type": "string", "maxLength": 40 },
+        "proofSizeBytes": { "type": "number" },
+        "status": { "type": "string", "enum": ["Pending", "In Progress", "Approved", "Completed", "Rejected"] },
+        "adminNote": { "type": "string", "maxLength": 1000 },
+        "reviewedByEmail": { "type": "string", "maxLength": 200 },
+        "reviewedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "requestType", "shareToken", "targetId", "targetName", "hasPaymentProof", "status", "createdAt", "updatedAt"]
+    },
+    "ClientRequestProof": {
+      "title": "ClientRequestProof",
+      "description": "Split compressed payment proof image loaded on demand by admins to keep real-time client_requests reads compact.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "requestId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "shareToken": { "type": "string", "minLength": 24, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "imageDataUrl": { "type": "string", "minLength": 30, "maxLength": 240000, "pattern": "^data:image/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$" },
+        "fileName": { "type": "string", "maxLength": 160 },
+        "mimeType": { "type": "string", "enum": ["image/jpeg", "image/png", "image/webp"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "requestId", "shareToken", "imageDataUrl", "mimeType", "createdAt"]
     }
   },
   "firestore": {
@@ -331,6 +377,14 @@
     "/workspace_settings/{settingId}": {
       "schema": { "$ref": "#/entities/WorkspacePricing" },
       "description": "Workspace configuration documents."
+    },
+    "/client_requests/{requestId}": {
+      "schema": { "$ref": "#/entities/ClientRequest" },
+      "description": "Client campaign and ad account top-up requests submitted via verified private share links."
+    },
+    "/client_request_proofs/{requestId}": {
+      "schema": { "$ref": "#/entities/ClientRequestProof" },
+      "description": "Compressed payment proof screenshots split from client_requests for quota efficiency."
     }
   }
 }

@@ -4,6 +4,7 @@ import {
   doc,
   getDoc,
   getDocs,
+  limit,
   onSnapshot,
   orderBy,
   query,
@@ -12,6 +13,7 @@ import {
   Timestamp,
   updateDoc,
   where,
+  writeBatch,
 } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
 import type {
@@ -24,12 +26,17 @@ import type {
   CampaignReportSharePayload,
   CampaignStatus,
   Client,
+  ClientRequest,
+  ClientRequestProof,
+  ClientRequestStatus,
+  ClientRequestType,
   ClientType,
   DailyPoint,
   DollarPurchase,
   FacebookPage,
   MetaApiStatus,
   NotificationType,
+  RequestCurrency,
   SharedCampaignItem,
   SharedLink,
   SharedPageGroup,
@@ -3034,4 +3041,265 @@ export async function deleteTeamUser(userRecord: TeamUser) {
     handleFirestoreError(err, OperationType.DELETE, `team_users/${userRecord.id}`);
   }
 }
+
+// --- Client Requests (Campaign Requests & Ad Account Top-Up Requests) ---
+
+const PROOF_DATA_URL_REGEX = /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/;
+
+function generateSafeRequestId(prefix: string): string {
+  const rand =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID().replace(/-/g, '').slice(0, 14)
+      : Math.random().toString(36).slice(2, 12);
+  return `${prefix}_${Date.now().toString(36)}_${rand}`;
+}
+
+export function subscribeClientRequests(
+  onData: (items: ClientRequest[]) => void,
+  onError?: (err: unknown) => void
+) {
+  const q = query(
+    collection(db, 'client_requests'),
+    orderBy('createdAt', 'desc'),
+    limit(60)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      onData(
+        snap.docs.map((d) => {
+          const v = d.data();
+          return {
+            id: v.id || d.id,
+            requestType: v.requestType as ClientRequestType,
+            shareToken: String(v.shareToken || ''),
+            targetId: String(v.targetId || ''),
+            targetName: String(v.targetName || ''),
+            clientName: v.clientName ? String(v.clientName) : undefined,
+            metaAccountId: v.metaAccountId ? String(v.metaAccountId) : undefined,
+            selectedPageName: v.selectedPageName ? String(v.selectedPageName) : undefined,
+            note: v.note ? String(v.note) : undefined,
+            requestedAmount: typeof v.requestedAmount === 'number' ? v.requestedAmount : null,
+            amountCurrency:
+              v.amountCurrency === 'USD' || v.amountCurrency === 'BDT'
+                ? (v.amountCurrency as RequestCurrency)
+                : null,
+            paymentMethod: v.paymentMethod ? String(v.paymentMethod) : undefined,
+            transactionRef: v.transactionRef ? String(v.transactionRef) : undefined,
+            hasPaymentProof: Boolean(v.hasPaymentProof),
+            proofFileName: v.proofFileName ? String(v.proofFileName) : undefined,
+            proofMimeType: v.proofMimeType ? String(v.proofMimeType) : undefined,
+            proofSizeBytes: typeof v.proofSizeBytes === 'number' ? v.proofSizeBytes : null,
+            status: (v.status as ClientRequestStatus) || 'Pending',
+            adminNote: v.adminNote ? String(v.adminNote) : undefined,
+            reviewedByEmail: v.reviewedByEmail ? String(v.reviewedByEmail) : undefined,
+            reviewedAt: v.reviewedAt ? toDate(v.reviewedAt) : null,
+            createdAt: toDate(v.createdAt),
+            updatedAt: toDate(v.updatedAt),
+          };
+        })
+      );
+    },
+    (err) => {
+      if (onError) {
+        onError(err);
+      } else {
+        console.warn('subscribeClientRequests warning:', err);
+      }
+    }
+  );
+}
+
+export interface SubmitClientShareRequestInput {
+  requestType: ClientRequestType;
+  shareToken: string;
+  targetId: string;
+  targetName: string;
+  clientName?: string;
+  metaAccountId?: string;
+  selectedPageName?: string;
+  note?: string;
+  requestedAmount?: number | null;
+  amountCurrency?: RequestCurrency | null;
+  paymentMethod?: string;
+  transactionRef?: string;
+  proof?: {
+    imageDataUrl: string;
+    mimeType: 'image/jpeg' | 'image/png' | 'image/webp';
+    fileName?: string;
+    sizeBytes?: number;
+  } | null;
+}
+
+export async function submitClientShareRequest(
+  input: SubmitClientShareRequestInput
+): Promise<{ id: string }> {
+  const token = input.shareToken.trim();
+  const targetId = input.targetId.trim();
+  const targetName = input.targetName.trim().slice(0, 160);
+  const cleanNote = (input.note || '').trim().slice(0, 3000);
+
+  if (!token || token.length < 24 || token.length > 128) {
+    throw new Error('অবৈধ শেয়ার লিংক। পেজটি রিলোড করে আবার চেষ্টা করুন।');
+  }
+  if (!targetId || !targetName) {
+    throw new Error('রিপোর্ট তথ্য পাওয়া যায়নি। পেজটি রিলোড করুন।');
+  }
+
+  if (input.requestType === 'campaign_request' && cleanNote.length < 2) {
+    throw new Error('অনুগ্রহ করে নোট বক্সে ক্যাম্পেইনের ডিটেইলস লিখুন।');
+  }
+
+  const hasProof = Boolean(input.proof?.imageDataUrl);
+  if (input.requestType === 'topup_request' && !hasProof) {
+    throw new Error('টপ-আপ রিকোয়েস্ট পাঠাতে পেমেন্ট প্রুফ স্ক্রিনশট আপলোড করুন।');
+  }
+
+  if (hasProof && input.proof) {
+    if (
+      input.proof.imageDataUrl.length < 30 ||
+      input.proof.imageDataUrl.length > 240000 ||
+      !PROOF_DATA_URL_REGEX.test(input.proof.imageDataUrl)
+    ) {
+      throw new Error('পেমেন্ট প্রুফ ইমেজটি সঠিক নয় বা অনেক বড়। অন্য একটি স্ক্রিনশট দিন।');
+    }
+  }
+
+  const requestId = generateSafeRequestId(
+    input.requestType === 'topup_request' ? 'topup' : 'campreq'
+  );
+
+  const parsedAmount =
+    typeof input.requestedAmount === 'number' &&
+    Number.isFinite(input.requestedAmount) &&
+    input.requestedAmount >= 0
+      ? Number(input.requestedAmount.toFixed(2))
+      : null;
+
+  const requestDoc: Record<string, unknown> = {
+    id: requestId,
+    requestType: input.requestType,
+    shareToken: token,
+    targetId,
+    targetName,
+    clientName: input.clientName?.trim().slice(0, 140) || null,
+    metaAccountId: input.metaAccountId?.trim().slice(0, 80) || null,
+    selectedPageName: input.selectedPageName?.trim().slice(0, 160) || null,
+    note: cleanNote || null,
+    requestedAmount: parsedAmount,
+    amountCurrency: parsedAmount !== null ? input.amountCurrency || 'BDT' : null,
+    paymentMethod: input.paymentMethod?.trim().slice(0, 40) || null,
+    transactionRef: input.transactionRef?.trim().slice(0, 100) || null,
+    hasPaymentProof: hasProof,
+    proofFileName: hasProof ? input.proof?.fileName?.trim().slice(0, 160) || 'payment-proof.jpg' : null,
+    proofMimeType: hasProof ? input.proof?.mimeType || 'image/jpeg' : null,
+    proofSizeBytes: hasProof
+      ? Math.min(240000, Math.max(0, input.proof?.sizeBytes ?? input.proof?.imageDataUrl.length ?? 0))
+      : null,
+    status: 'Pending',
+    adminNote: null,
+    reviewedByEmail: null,
+    reviewedAt: null,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'client_requests', requestId), requestDoc);
+
+    if (hasProof && input.proof) {
+      batch.set(doc(db, 'client_request_proofs', requestId), {
+        id: requestId,
+        requestId,
+        shareToken: token,
+        imageDataUrl: input.proof.imageDataUrl,
+        fileName: input.proof.fileName?.trim().slice(0, 160) || 'payment-proof.jpg',
+        mimeType: input.proof.mimeType,
+        createdAt: serverTimestamp(),
+      });
+    }
+
+    await batch.commit();
+    return { id: requestId };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `client_requests/${requestId}`);
+  }
+}
+
+export async function fetchClientRequestProof(
+  requestId: string
+): Promise<ClientRequestProof | null> {
+  try {
+    const snap = await getDoc(doc(db, 'client_request_proofs', requestId));
+    if (!snap.exists()) return null;
+    const v = snap.data();
+    return {
+      id: v.id || snap.id,
+      requestId: String(v.requestId || snap.id),
+      shareToken: String(v.shareToken || ''),
+      imageDataUrl: String(v.imageDataUrl || ''),
+      fileName: v.fileName ? String(v.fileName) : undefined,
+      mimeType: (v.mimeType as 'image/jpeg' | 'image/png' | 'image/webp') || 'image/jpeg',
+      createdAt: toDate(v.createdAt),
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, `client_request_proofs/${requestId}`);
+  }
+}
+
+export async function updateClientRequestStatus(
+  req: ClientRequest,
+  patch: { status: ClientRequestStatus; adminNote?: string }
+): Promise<void> {
+  const actorEmail = (auth.currentUser?.email || 'admin').trim().slice(0, 200);
+  const cleanAdminNote = (patch.adminNote ?? req.adminNote ?? '').trim().slice(0, 1000) || null;
+  try {
+    await updateDoc(doc(db, 'client_requests', req.id), {
+      status: patch.status,
+      adminNote: cleanAdminNote,
+      reviewedByEmail: actorEmail,
+      reviewedAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    await recordActivityLog({
+      action:
+        req.requestType === 'topup_request'
+          ? `Top-Up Request ${patch.status}`
+          : `Campaign Request ${patch.status}`,
+      targetType: 'client_request',
+      targetId: req.id,
+      targetName: req.targetName,
+      details: `${req.requestType === 'topup_request' ? 'Top-up' : 'Campaign'} request marked ${patch.status}${cleanAdminNote ? ` — ${cleanAdminNote}` : ''}`,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `client_requests/${req.id}`);
+  }
+}
+
+export async function deleteClientRequest(req: ClientRequest): Promise<void> {
+  try {
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'client_requests', req.id));
+    if (req.hasPaymentProof) {
+      batch.delete(doc(db, 'client_request_proofs', req.id));
+    }
+    await batch.commit();
+
+    await recordActivityLog({
+      action:
+        req.requestType === 'topup_request'
+          ? 'Top-Up Request Deleted'
+          : 'Campaign Request Deleted',
+      targetType: 'client_request',
+      targetId: req.id,
+      targetName: req.targetName,
+      details: `Removed ${req.requestType === 'topup_request' ? 'top-up' : 'campaign'} request (${req.status})`,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `client_requests/${req.id}`);
+  }
+}
+
 

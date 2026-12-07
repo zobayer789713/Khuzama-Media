@@ -16,10 +16,10 @@ export default defineConfig(() => {
         manifest: {
           id: '/',
           name: 'Khuzama Media',
-          short_name: 'Khuzama Media',
+          short_name: 'Khuzama',
           description: 'Meta Ads Account, Spending Limit, Campaign & Client Reporting Platform',
-          theme_color: '#1877F2',
-          background_color: '#F4F7FB',
+          theme_color: '#1668C4',
+          background_color: '#eef3f9',
           display: 'standalone',
           start_url: '/',
           scope: '/',

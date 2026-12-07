@@ -339,3 +339,51 @@ export interface MetaApiStatus {
   defaultAccountId?: string;
   message?: string;
 }
+
+export type ClientRequestType = 'campaign_request' | 'topup_request';
+
+export type ClientRequestStatus =
+  | 'Pending'
+  | 'In Progress'
+  | 'Approved'
+  | 'Completed'
+  | 'Rejected';
+
+export type RequestCurrency = 'BDT' | 'USD';
+
+export interface ClientRequest {
+  id: string;
+  requestType: ClientRequestType;
+  shareToken: string;
+  targetId: string;
+  targetName: string;
+  clientName?: string;
+  metaAccountId?: string;
+  selectedPageName?: string;
+  note?: string;
+  requestedAmount?: number | null;
+  amountCurrency?: RequestCurrency | null;
+  paymentMethod?: string;
+  transactionRef?: string;
+  hasPaymentProof: boolean;
+  proofFileName?: string;
+  proofMimeType?: string;
+  proofSizeBytes?: number | null;
+  status: ClientRequestStatus;
+  adminNote?: string;
+  reviewedByEmail?: string;
+  reviewedAt?: Date | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface ClientRequestProof {
+  id: string;
+  requestId: string;
+  shareToken: string;
+  imageDataUrl: string;
+  fileName?: string;
+  mimeType: 'image/jpeg' | 'image/png' | 'image/webp';
+  createdAt: Date;
+}
+

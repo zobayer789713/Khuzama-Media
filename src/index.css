@@ -25,6 +25,41 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* Soft atmospheric daylight canvas inspired by clean fintech dashboards */
+.app-canvas {
+  background-color: #eef3f9;
+  background-image:
+    radial-gradient(ellipse 65% 55% at 8% 0%, rgba(186, 214, 247, 0.55), transparent 70%),
+    radial-gradient(ellipse 55% 50% at 96% 10%, rgba(196, 222, 248, 0.45), transparent 70%),
+    radial-gradient(ellipse 50% 45% at 88% 95%, rgba(191, 219, 254, 0.45), transparent 70%);
+}
+
+.dark .app-canvas {
+  background-color: #090f1d;
+  background-image:
+    radial-gradient(ellipse 60% 50% at 10% 0%, rgba(30, 58, 138, 0.24), transparent 70%),
+    radial-gradient(ellipse 50% 45% at 95% 15%, rgba(15, 42, 92, 0.22), transparent 70%),
+    radial-gradient(ellipse 45% 45% at 85% 95%, rgba(30, 41, 82, 0.2), transparent 70%);
+}
+
+/* Single-elevation crisp floating card shadow */
+.surface-card {
+  box-shadow: 0 2px 12px -2px rgba(15, 39, 77, 0.05), 0 1px 2px rgba(15, 39, 77, 0.03);
+}
+
+.dark .surface-card {
+  box-shadow: 0 4px 18px -4px rgba(0, 0, 0, 0.35);
+}
+
+/* Hide scrollbars cleanly where horizontal scrolling is used */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
 /* Smooth subtle scrollbars */
 ::-webkit-scrollbar {
   width: 6px;

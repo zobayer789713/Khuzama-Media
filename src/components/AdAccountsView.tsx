@@ -1,21 +1,27 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Activity,
+  ArrowDownRight,
   ArrowLeft,
   ArrowUpRight,
-  ArrowDownRight,
   BarChart2,
+  Building2,
   Clock,
+  CreditCard,
   Download,
   History,
   Link2,
+  MoreHorizontal,
   Plus,
   RefreshCw,
   RotateCcw,
   ShieldAlert,
   Star,
   Trash2,
+  TrendingUp,
   UploadCloud,
   UserCheck,
+  Wallet,
   X,
 } from 'lucide-react';
 import {
@@ -90,8 +96,25 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
   const [modal, setModal] = useState<ModalMode>(null);
   const [autoSyncMinutes, setAutoSyncMinutes] = useState<number>(0);
   const [syncingId, setSyncingId] = useState<string | null>(null);
+  const [openMenuId, setOpenMenuId] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<AdAccount | null>(null);
+  const [deleting, setDeleting] = useState(false);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [bannerSuccess, setBannerSuccess] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!openMenuId) return;
+    const close = () => setOpenMenuId(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpenMenuId(null);
+    };
+    window.addEventListener('click', close);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [openMenuId]);
 
   // Add account form
   const [formClientName, setFormClientName] = useState('');
@@ -622,46 +645,49 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
 
   return (
     <div className="space-y-6">
-      {/* Header & Controls */}
+      {/* Header & Clean Action Controls */}
       <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
         <div>
-          <h2 className="text-2xl font-bold text-slate-900 dark:text-white tracking-tight">Ad Account Service</h2>
-          <p className="text-sm text-slate-500 dark:text-slate-400">
-            Manage client Meta Ad Accounts, spending limits, pullbacks, Meta API imports, and private client links.
+          <h1 className="text-2xl sm:text-[28px] font-bold text-slate-900 dark:text-white tracking-tight">
+            Ad accounts
+          </h1>
+          <p className="mt-0.5 text-sm text-slate-500 dark:text-slate-400">
+            Manage your client ad accounts, budgets, pullbacks, and shareable reports.
           </p>
         </div>
 
         {canManageAccounts && (
-          <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2">
             <select
               value={autoSyncMinutes}
               onChange={(e) => setAutoSyncMinutes(Number(e.target.value))}
               aria-label="Auto sync schedule"
-              className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 focus:border-blue-500 focus:outline-none"
+              className="rounded-xl border border-slate-200/90 dark:border-slate-700 bg-white dark:bg-[#111a2e] px-3 py-2 text-xs font-medium text-slate-600 dark:text-slate-300 focus:border-[#1668C4] focus:outline-none"
             >
-              <option value={0}>Auto Sync: Off</option>
-              <option value={5}>Auto Sync: Every 5m</option>
-              <option value={15}>Auto Sync: Every 15m</option>
+              <option value={0}>Auto sync: Off</option>
+              <option value={5}>Auto sync: 5m</option>
+              <option value={15}>Auto sync: 15m</option>
             </select>
-
-            <button
-              type="button"
-              onClick={handleDiscoverAndImportAll}
-              disabled={syncingId === 'DISCOVER'}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 whitespace-nowrap transition-colors"
-            >
-              <Download className={`h-3.5 w-3.5 ${syncingId === 'DISCOVER' ? 'animate-bounce' : ''}`} />
-              {syncingId === 'DISCOVER' ? 'Pulling All…' : 'Pull All Meta Accounts'}
-            </button>
 
             <button
               type="button"
               onClick={handleSyncAllMeta}
               disabled={syncingId === 'ALL'}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap transition-colors"
+              title="Refresh existing Meta Ad Accounts"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200/90 dark:border-slate-700 bg-white dark:bg-[#111a2e] px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap transition-colors"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${syncingId === 'ALL' ? 'animate-spin' : ''}`} />
-              Refresh Meta
+              Refresh
+            </button>
+
+            <button
+              type="button"
+              onClick={handleDiscoverAndImportAll}
+              disabled={syncingId === 'DISCOVER'}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50 dark:bg-emerald-950/40 px-3 py-2 text-xs font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 disabled:opacity-50 whitespace-nowrap transition-colors"
+            >
+              <Download className={`h-3.5 w-3.5 ${syncingId === 'DISCOVER' ? 'animate-bounce' : ''}`} />
+              {syncingId === 'DISCOVER' ? 'Pulling…' : 'Pull all Meta'}
             </button>
 
             <button
@@ -670,10 +696,10 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
                 setBannerError(null);
                 setModal({ type: 'import' });
               }}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 dark:border-blue-800/70 bg-blue-50 dark:bg-blue-950/60 px-3.5 py-2 text-xs font-semibold text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/70 whitespace-nowrap transition-colors"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200/90 dark:border-slate-700 bg-white dark:bg-[#111a2e] px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap transition-colors"
             >
-              <UploadCloud className="h-3.5 w-3.5" />
-              Ad Account ID Import
+              <UploadCloud className="h-3.5 w-3.5 text-[#1668C4] dark:text-blue-400" />
+              Import ID
             </button>
 
             <button
@@ -682,10 +708,10 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
                 setBannerError(null);
                 setModal({ type: 'add' });
               }}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#1877F2] to-indigo-600 px-4 py-2 text-xs font-semibold text-white shadow-sm hover:brightness-110 whitespace-nowrap transition-all"
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[#1668C4] hover:bg-[#1256a3] px-3.5 py-2 text-xs font-semibold text-white shadow-xs whitespace-nowrap transition-colors"
             >
               <Plus className="h-3.5 w-3.5" />
-              Add Ad Account
+              Add account
             </button>
           </div>
         )}
@@ -750,55 +776,90 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
           totalSpendingLimit > 0 ? Math.max(0, Math.round((totalRemainingSpending / totalSpendingLimit) * 100)) : 0;
 
         return (
-          <section className={`grid grid-cols-2 ${isAdmin ? 'lg:grid-cols-5' : 'lg:grid-cols-4'} gap-4`}>
-            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs">
-              <div className="text-xs font-medium text-slate-500 dark:text-slate-400">Total Spending Limit</div>
-              <div className="mt-1.5 text-2xl font-bold text-slate-900 dark:text-white tabular-nums font-mono">
-                {formatCurrency(totalSpendingLimit)}
+          <section className={`grid grid-cols-1 sm:grid-cols-2 ${isAdmin ? 'xl:grid-cols-4' : 'xl:grid-cols-4'} gap-4`}>
+            <div className="rounded-2xl border border-slate-200/75 dark:border-slate-800 bg-white dark:bg-[#111a2e] p-5 surface-card">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                  Lifetime spent
+                </span>
+                <span className="flex h-8 w-8 items-center justify-center rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400">
+                  <TrendingUp className="h-3.5 w-3.5" />
+                </span>
               </div>
-              <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                Across {accounts.length} active Ad Account{accounts.length === 1 ? '' : 's'}
-              </div>
-            </div>
-
-            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs">
-              <div className="text-xs font-medium text-slate-500 dark:text-slate-400">Total Lifetime Spent</div>
-              <div className="mt-1.5 text-2xl font-bold text-slate-900 dark:text-white tabular-nums font-mono">
+              <div className="mt-2.5 text-2xl font-bold text-slate-900 dark:text-white tabular-nums font-display">
                 {formatCurrency(totalAmountSpent)}
               </div>
-              <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                Month: {formatCurrency(totalSpentThisMonth)} · Today: {formatCurrency(totalSpentToday)}
+              <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                Month {formatCurrency(totalSpentThisMonth)} · Today {formatCurrency(totalSpentToday)}
               </div>
             </div>
 
-            <div className="rounded-2xl border border-blue-200/80 dark:border-blue-900/70 bg-blue-50/60 dark:bg-blue-950/30 p-4 shadow-xs">
-              <div className="text-xs font-medium text-blue-700 dark:text-blue-300">Remaining Spending (Baki)</div>
-              <div className="mt-1.5 text-2xl font-bold text-blue-700 dark:text-blue-400 tabular-nums font-mono">
+            <div className="rounded-2xl border border-slate-200/75 dark:border-slate-800 bg-white dark:bg-[#111a2e] p-5 surface-card">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                  Budget left (Baki)
+                </span>
+                <span className="flex h-8 w-8 items-center justify-center rounded-full bg-blue-50 dark:bg-blue-500/15 text-[#1668C4] dark:text-blue-400">
+                  <Wallet className="h-3.5 w-3.5" />
+                </span>
+              </div>
+              <div className="mt-2.5 text-2xl font-bold text-[#1668C4] dark:text-blue-400 tabular-nums font-display">
                 {formatCurrency(totalRemainingSpending)}
               </div>
-              <div className="mt-0.5 text-[11px] text-blue-700/80 dark:text-blue-300/80 tabular-nums">
-                {remainingPct}% of total spending limit left
+              <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                {remainingPct}% left of {formatCurrency(totalSpendingLimit)} cap
               </div>
             </div>
 
-            <div className="rounded-2xl border border-emerald-200/80 dark:border-emerald-900/60 bg-emerald-50/50 dark:bg-emerald-950/20 p-4 shadow-xs">
-              <div className="text-xs font-medium text-emerald-700 dark:text-emerald-300">Active Campaigns</div>
-              <div className="mt-1.5 text-2xl font-bold text-emerald-700 dark:text-emerald-400 tabular-nums font-mono">
+            <div className="rounded-2xl border border-slate-200/75 dark:border-slate-800 bg-white dark:bg-[#111a2e] p-5 surface-card">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                  Active campaigns
+                </span>
+                <span className="flex h-8 w-8 items-center justify-center rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400">
+                  <Activity className="h-3.5 w-3.5" />
+                </span>
+              </div>
+              <div className="mt-2.5 text-2xl font-bold text-slate-900 dark:text-white tabular-nums font-display">
                 {formatNumber(totalActiveCampaigns)}
               </div>
-              <div className="mt-0.5 text-[11px] text-emerald-700/80 dark:text-emerald-300/80 tabular-nums">
-                Currently running across accounts
+              <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                Across {accounts.length} ad account{accounts.length === 1 ? '' : 's'}
               </div>
             </div>
 
-            {isAdmin && (
-              <div className="rounded-2xl border border-violet-200/80 dark:border-violet-900/60 bg-violet-50/70 dark:bg-violet-950/30 p-4 shadow-xs">
-                <div className="text-xs font-medium text-violet-700 dark:text-violet-300">Outstanding Balance</div>
-                <div className="mt-1.5 text-2xl font-bold text-violet-700 dark:text-violet-300 tabular-nums font-mono">
+            {isAdmin ? (
+              <div className="rounded-2xl border border-slate-200/75 dark:border-slate-800 bg-white dark:bg-[#111a2e] p-5 surface-card">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                    Billing balance
+                  </span>
+                  <span className="flex h-8 w-8 items-center justify-center rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400">
+                    <CreditCard className="h-3.5 w-3.5" />
+                  </span>
+                </div>
+                <div className="mt-2.5 text-2xl font-bold text-slate-900 dark:text-white tabular-nums font-display">
                   {formatCurrency(totalOutstandingBalance)}
                 </div>
-                <div className="mt-0.5 text-[11px] text-violet-600/80 dark:text-violet-400/80 tabular-nums">
-                  Admin-only Meta billing balance
+                <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                  Admin-only Meta due
+                </div>
+              </div>
+            ) : (
+              <div className="rounded-2xl border border-slate-200/75 dark:border-slate-800 bg-white dark:bg-[#111a2e] p-5 surface-card">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                    Total spending limit
+                  </span>
+                  <span className="flex h-8 w-8 items-center justify-center rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400">
+                    <CreditCard className="h-3.5 w-3.5" />
+                  </span>
+                </div>
+                <div className="mt-2.5 text-2xl font-bold text-slate-900 dark:text-white tabular-nums font-display">
+                  {formatCurrency(totalSpendingLimit)}
+                </div>
+                <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                  {accounts.length} account{accounts.length === 1 ? '' : 's'}
                 </div>
               </div>
             )}
@@ -808,7 +869,7 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
 
       {/* Segmented Status Filters */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="inline-flex items-center gap-1 rounded-xl bg-slate-200/70 dark:bg-slate-800 p-1">
+        <div className="inline-flex items-center gap-1 rounded-xl border border-slate-200/80 dark:border-slate-800 bg-white/85 dark:bg-[#111a2e] p-1">
           {(['All', 'Active', 'In Review', 'Disabled'] as const).map((st) => (
             <button
               key={st}
@@ -816,7 +877,7 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
               onClick={() => setStatusFilter(st)}
               className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
                 statusFilter === st
-                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
+                  ? 'bg-[#E5F0FB] dark:bg-blue-500/20 text-[#0C5CA8] dark:text-blue-300'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
               }`}
             >
@@ -825,7 +886,7 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
           ))}
         </div>
         <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-          Showing {filtered.length} of {accounts.length} Ad Accounts
+          Showing {filtered.length} of {accounts.length} ad account{accounts.length === 1 ? '' : 's'}
         </span>
       </div>
 
@@ -865,27 +926,83 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
           )}
         </div>
       ) : (
-        <div className="space-y-4">
+        <div className="space-y-3.5">
           {filtered.map((acc) => {
-            const pct = acc.spendingLimit > 0 ? Math.min(100, Math.round((acc.amountSpent / acc.spendingLimit) * 100)) : 0;
+            const pct =
+              acc.spendingLimit > 0
+                ? Math.min(100, Math.round((acc.amountSpent / acc.spendingLimit) * 100))
+                : 0;
             const accountShareCount = sharedLinks.filter(
               (l) => l.linkType === 'ad_account' && l.targetId === acc.id && l.isActive
             ).length;
+            const menuOpen = openMenuId === acc.id;
+            const runningCount = Number(acc.activeCampaignCount ?? 0);
 
             return (
               <article
                 key={acc.id}
-                className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6 shadow-xs hover:border-blue-200 dark:hover:border-blue-800/80 hover:shadow-md transition-all space-y-5"
+                className="rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-[#111a2e] surface-card hover:border-blue-200 dark:hover:border-blue-800/80 transition-colors overflow-visible"
               >
-                {/* Top Row: Account Identity & Action Controls */}
-                <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4">
-                  {/* Identity & Status */}
-                  <div className="min-w-0 space-y-1.5">
-                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-                      <span className="font-semibold text-slate-700 dark:text-slate-200">{acc.clientName}</span>
-                      <span aria-hidden="true">·</span>
+                <div className="grid grid-cols-1 md:grid-cols-[204px_1fr_144px] xl:grid-cols-[224px_1fr_152px]">
+                  {/* Zone 1: Left Budget Panel */}
+                  <div className="flex flex-col justify-between bg-slate-50/85 dark:bg-slate-800/35 rounded-t-2xl md:rounded-l-2xl md:rounded-tr-none border-b md:border-b-0 md:border-r border-slate-200/75 dark:border-slate-800">
+                    <div className="p-5 space-y-2">
+                      <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                        Left to spend
+                      </p>
+                      <p
+                        className={`text-2xl font-bold tabular-nums font-display tracking-tight ${
+                          acc.remainingLimit <= 0.01
+                            ? 'text-amber-600 dark:text-amber-400'
+                            : 'text-[#1668C4] dark:text-blue-400'
+                        }`}
+                      >
+                        {formatCurrency(Math.max(0, acc.remainingLimit), acc.currency)}
+                      </p>
+                      <div className="space-y-1 pt-1">
+                        <div className="h-1.5 w-full rounded-full bg-slate-200/80 dark:bg-slate-700 overflow-hidden">
+                          <div
+                            className={`h-full rounded-full transition-all ${
+                              pct >= 90 ? 'bg-amber-500' : 'bg-[#1668C4] dark:bg-blue-500'
+                            }`}
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                          {pct}% used · Cap {formatCurrency(acc.spendingLimit, acc.currency)}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 border-t border-slate-200/70 dark:border-slate-800 px-5 py-2.5 text-xs text-slate-600 dark:text-slate-300">
+                      <Building2 className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                      <span className="truncate font-medium">{acc.clientName}</span>
+                    </div>
+                  </div>
+
+                  {/* Zone 2: Center Identity & Clean Unboxed Metrics */}
+                  <div className="p-5 flex flex-col justify-between gap-4 min-w-0">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <h3 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white truncate">
+                            {acc.accountName}
+                          </h3>
+                          {acc.isDesignatedCampaignAccount && (
+                            <Star
+                              className="h-3.5 w-3.5 text-amber-500 fill-amber-400 shrink-0"
+                              aria-label="Designated Campaign Account"
+                            />
+                          )}
+                        </div>
+                        <p className="mt-0.5 text-xs font-mono text-slate-500 dark:text-slate-400 truncate">
+                          {acc.metaAccountId} ·{' '}
+                          {acc.sourceType === 'meta_api' ? 'Meta API' : 'Internal'}
+                        </p>
+                      </div>
+
                       <span
-                        className={`font-semibold ${
+                        className={`text-xs font-semibold whitespace-nowrap shrink-0 ${
                           acc.status === 'Active'
                             ? 'text-emerald-700 dark:text-emerald-400'
                             : acc.status === 'In Review'
@@ -895,35 +1012,225 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
                       >
                         {acc.status}
                       </span>
-                      <span aria-hidden="true">·</span>
-                      <span className="font-mono text-slate-600 dark:text-slate-300">{acc.metaAccountId}</span>
-                      <span aria-hidden="true">·</span>
-                      <span>{acc.sourceType === 'meta_api' ? 'Meta API Synced' : 'Internal Allocation'}</span>
                     </div>
 
-                    <h3 className="text-lg sm:text-xl font-bold text-slate-900 dark:text-white truncate">{acc.accountName}</h3>
+                    {/* Clean Unboxed Stat Columns */}
+                    <div
+                      className={`grid grid-cols-2 ${
+                        isAdmin ? 'sm:grid-cols-4' : 'sm:grid-cols-3'
+                      } gap-4`}
+                    >
+                      <div>
+                        <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                          Lifetime spent
+                        </p>
+                        <p className="mt-0.5 text-sm font-bold text-slate-900 dark:text-white tabular-nums font-mono">
+                          {formatCurrency(acc.amountSpent, acc.currency)}
+                        </p>
+                        <p className="text-[11px] text-slate-400 dark:text-slate-500 tabular-nums">
+                          Month {formatCurrency(acc.spentThisMonth || 0, acc.currency)} · Today{' '}
+                          {formatCurrency(acc.spentToday || 0, acc.currency)}
+                        </p>
+                      </div>
 
-                    <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-500 dark:text-slate-400">
-                      <span>
-                        Edits: <strong className="text-slate-700 dark:text-slate-200 tabular-nums">{acc.budgetEditsCount}</strong>
-                      </span>
-                      <span aria-hidden="true">·</span>
-                      <span>Updated {formatDateShort(acc.updatedAt)}</span>
-                      {acc.lastSyncedAt && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span className="inline-flex items-center gap-1">
+                      <div>
+                        <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                          Campaigns
+                        </p>
+                        <p className="mt-0.5 text-sm font-bold text-slate-900 dark:text-white tabular-nums">
+                          {runningCount > 0 ? `${formatNumber(runningCount)} running` : '0 running'}
+                        </p>
+                      </div>
+
+                      <div>
+                        <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                          Budget edits
+                        </p>
+                        <p className="mt-0.5 text-sm font-bold text-slate-900 dark:text-white tabular-nums">
+                          {acc.budgetEditsCount} edit{acc.budgetEditsCount === 1 ? '' : 's'}
+                        </p>
+                      </div>
+
+                      {isAdmin && (
+                        <div>
+                          <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                            Billing due
+                          </p>
+                          <p className="mt-0.5 text-sm font-bold text-slate-900 dark:text-white tabular-nums font-mono">
+                            {formatCurrency(acc.outstandingBalance ?? 0, acc.currency)}
+                          </p>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Bottom Utility Row: Quiet Quick Links + Sync Timestamp + Overflow Menu */}
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t border-slate-100 dark:border-slate-800/80">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setModal({ type: 'campaigns', account: acc })}
+                          title="View live Meta campaigns, Hook Rate, Hold Rate, CTR & ROAS (0 Firestore writes)"
+                          className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-semibold text-[#1668C4] dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-500/15 transition-colors whitespace-nowrap"
+                        >
+                          <BarChart2 className="h-3.5 w-3.5" />
+                          Campaigns
+                        </button>
+
+                        {canShareLinks && (
+                          <button
+                            type="button"
+                            onClick={() => setModal({ type: 'share', account: acc })}
+                            className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
+                          >
+                            <Link2 className="h-3.5 w-3.5 text-slate-400" />
+                            Share{accountShareCount > 0 ? ` (${accountShareCount})` : ''}
+                          </button>
+                        )}
+
+                        {canManageAccounts && (
+                          <button
+                            type="button"
+                            onClick={() => handleSyncSingleMeta(acc)}
+                            disabled={syncingId === acc.id}
+                            title="Refresh live data from Meta API"
+                            className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors whitespace-nowrap"
+                          >
+                            <RefreshCw
+                              className={`h-3 w-3 text-slate-400 ${
+                                syncingId === acc.id ? 'animate-spin' : ''
+                              }`}
+                            />
+                            {syncingId === acc.id ? 'Syncing…' : 'Sync'}
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                        {acc.status === 'In Review' ? (
+                          <span className="text-amber-600 dark:text-amber-400 font-medium">
+                            Meta is reviewing this account
+                          </span>
+                        ) : acc.lastSyncedAt ? (
+                          <span className="inline-flex items-center gap-1 whitespace-nowrap">
                             <Clock className="h-3 w-3" />
                             Synced {formatDateTime(acc.lastSyncedAt)}
                           </span>
-                        </>
-                      )}
+                        ) : (
+                          <span>Updated {formatDateShort(acc.updatedAt)}</span>
+                        )}
+
+                        {canManageAccounts && (
+                          <div className="relative">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setOpenMenuId(menuOpen ? null : acc.id);
+                              }}
+                              aria-label="More account actions"
+                              className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white transition-colors"
+                            >
+                              <MoreHorizontal className="h-4 w-4" />
+                            </button>
+
+                            {menuOpen && (
+                              <div
+                                onClick={(e) => e.stopPropagation()}
+                                className="absolute right-0 bottom-full mb-1.5 z-40 w-56 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-1.5 shadow-xl text-xs"
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setOpenMenuId(null);
+                                    setAdjustMode('delta');
+                                    setAdjustAmount('');
+                                    setAdjustNotes('');
+                                    setModal({ type: 'adjust', account: acc, action: 'Decrease' });
+                                  }}
+                                  className="w-full flex items-center gap-2 rounded-lg px-2.5 py-2 text-left text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                                >
+                                  <ArrowDownRight className="h-3.5 w-3.5 text-slate-400" />
+                                  Decrease limit
+                                </button>
+
+                                <div className="px-2.5 py-1.5">
+                                  <label className="block text-[10px] font-medium text-slate-400 mb-1">
+                                    Status
+                                  </label>
+                                  <select
+                                    value={acc.status}
+                                    onChange={(e) => {
+                                      setOpenMenuId(null);
+                                      void updateAdAccountStatus(
+                                        acc,
+                                        e.target.value as AccountStatus
+                                      );
+                                    }}
+                                    aria-label="Account status"
+                                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2 py-1 text-xs font-medium text-slate-700 dark:text-slate-200"
+                                  >
+                                    <option value="Active">Active</option>
+                                    <option value="In Review">In Review</option>
+                                    <option value="Disabled">Disabled</option>
+                                  </select>
+                                </div>
+
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setOpenMenuId(null);
+                                    void handleToggleDesignated(acc);
+                                  }}
+                                  className="w-full flex items-center gap-2 rounded-lg px-2.5 py-2 text-left text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                                >
+                                  <Star
+                                    className={`h-3.5 w-3.5 ${
+                                      acc.isDesignatedCampaignAccount
+                                        ? 'text-amber-500 fill-amber-400'
+                                        : 'text-slate-400'
+                                    }`}
+                                  />
+                                  {acc.isDesignatedCampaignAccount
+                                    ? 'Unset campaign account'
+                                    : 'Set as campaign account'}
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setOpenMenuId(null);
+                                    void handleMoveToPersonal(acc);
+                                  }}
+                                  className="w-full flex items-center gap-2 rounded-lg px-2.5 py-2 text-left text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                                >
+                                  <UserCheck className="h-3.5 w-3.5 text-slate-400" />
+                                  Move to Personal client
+                                </button>
+
+                                <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
+
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setOpenMenuId(null);
+                                    setDeleteTarget(acc);
+                                  }}
+                                  className="w-full flex items-center gap-2 rounded-lg px-2.5 py-2 text-left text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/50"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                  Remove account
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
                     </div>
                   </div>
 
-                  {/* Actions */}
-                  <div className="flex flex-wrap items-center gap-2 lg:justify-end shrink-0">
-                    {canManageAccounts && (
+                  {/* Zone 3: Right Stacked Primary Action Column */}
+                  <div className="grid grid-cols-3 md:grid-cols-1 border-t md:border-t-0 md:border-l border-slate-200/75 dark:border-slate-800 divide-x md:divide-x-0 md:divide-y divide-slate-200/75 dark:divide-slate-800 rounded-b-2xl md:rounded-r-2xl md:rounded-bl-none overflow-hidden">
+                    {canManageAccounts ? (
                       <>
                         <button
                           type="button"
@@ -933,24 +1240,10 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
                             setAdjustNotes('');
                             setModal({ type: 'adjust', account: acc, action: 'Increase' });
                           }}
-                          className="inline-flex items-center gap-1 rounded-xl bg-blue-600 px-3 py-2 text-xs font-semibold text-white hover:bg-blue-700 whitespace-nowrap transition-colors"
+                          className="flex items-center justify-center gap-1.5 bg-[#1668C4] hover:bg-[#1256a3] px-3 py-3 text-xs font-semibold text-white transition-colors whitespace-nowrap"
                         >
                           <ArrowUpRight className="h-3.5 w-3.5" />
-                          Increase Limit
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setAdjustMode('delta');
-                            setAdjustAmount('');
-                            setAdjustNotes('');
-                            setModal({ type: 'adjust', account: acc, action: 'Decrease' });
-                          }}
-                          className="inline-flex items-center gap-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap transition-colors"
-                        >
-                          <ArrowDownRight className="h-3.5 w-3.5" />
-                          Decrease Limit
+                          Allocate
                         </button>
 
                         <button
@@ -961,187 +1254,82 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
                             setAdjustNotes('');
                             setModal({ type: 'adjust', account: acc, action: 'Pull Back' });
                           }}
-                          className="inline-flex items-center gap-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap transition-colors"
+                          className="flex items-center justify-center gap-1.5 bg-slate-50/70 dark:bg-slate-800/35 hover:bg-slate-100 dark:hover:bg-slate-800 px-3 py-3 text-xs font-medium text-slate-700 dark:text-slate-200 transition-colors whitespace-nowrap"
                         >
-                          <RotateCcw className="h-3.5 w-3.5" />
-                          Pull Back
+                          <RotateCcw className="h-3.5 w-3.5 text-slate-500 dark:text-slate-400" />
+                          Pull back
                         </button>
                       </>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setModal({ type: 'campaigns', account: acc })}
+                        className="col-span-2 md:col-span-1 flex items-center justify-center gap-1.5 bg-[#1668C4] hover:bg-[#1256a3] px-3 py-3 text-xs font-semibold text-white transition-colors whitespace-nowrap"
+                      >
+                        <BarChart2 className="h-3.5 w-3.5" />
+                        Campaigns
+                      </button>
                     )}
-
-                    <button
-                      type="button"
-                      onClick={() => setModal({ type: 'campaigns', account: acc })}
-                      className="inline-flex items-center gap-1 rounded-xl border border-indigo-200 dark:border-indigo-800/70 bg-indigo-50 dark:bg-indigo-950/60 px-3 py-2 text-xs font-semibold text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900/70 whitespace-nowrap transition-colors"
-                      title="View live Meta campaigns, Hook Rate, Hold Rate, CTR & ROAS (0 Firestore writes)"
-                    >
-                      <BarChart2 className="h-3.5 w-3.5" />
-                      Campaigns
-                    </button>
 
                     <button
                       type="button"
                       onClick={() => setHistoryAccountId(acc.id)}
-                      className="inline-flex items-center gap-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap transition-colors"
+                      className="flex items-center justify-center gap-1.5 bg-slate-50/70 dark:bg-slate-800/35 hover:bg-slate-100 dark:hover:bg-slate-800 px-3 py-3 text-xs font-medium text-slate-700 dark:text-slate-200 transition-colors whitespace-nowrap"
                     >
-                      <History className="h-3.5 w-3.5" />
+                      <History className="h-3.5 w-3.5 text-slate-500 dark:text-slate-400" />
                       History
                     </button>
-
-                    {canShareLinks && (
-                      <button
-                        type="button"
-                        onClick={() => setModal({ type: 'share', account: acc })}
-                        className="inline-flex items-center gap-1 rounded-xl border border-blue-200 dark:border-blue-800/70 bg-blue-50 dark:bg-blue-950/60 px-3 py-2 text-xs font-semibold text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/70 whitespace-nowrap transition-colors"
-                      >
-                        <Link2 className="h-3.5 w-3.5" />
-                        Share Link {accountShareCount > 0 ? `(${accountShareCount})` : ''}
-                      </button>
-                    )}
-
-                    {canManageAccounts && (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() => handleSyncSingleMeta(acc)}
-                          disabled={syncingId === acc.id}
-                          title="Refresh from Meta API"
-                          className="inline-flex items-center gap-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-2 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700"
-                        >
-                          <RefreshCw className={`h-3.5 w-3.5 ${syncingId === acc.id ? 'animate-spin' : ''}`} />
-                        </button>
-
-                        <select
-                          value={acc.status}
-                          onChange={(e) => updateAdAccountStatus(acc, e.target.value as AccountStatus)}
-                          aria-label="Account status"
-                          className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200"
-                        >
-                          <option value="Active">Active</option>
-                          <option value="In Review">In Review</option>
-                          <option value="Disabled">Disabled</option>
-                        </select>
-
-                        <button
-                          type="button"
-                          onClick={() => handleToggleDesignated(acc)}
-                          title={
-                            acc.isDesignatedCampaignAccount
-                              ? 'Designated for Ad Campaign Service'
-                              : 'Mark as Designated Campaign Account'
-                          }
-                          className={`rounded-xl border p-2 transition-colors ${
-                            acc.isDesignatedCampaignAccount
-                              ? 'border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400'
-                              : 'border-slate-200 dark:border-slate-700 text-slate-400 dark:text-slate-500 hover:text-slate-700 dark:hover:text-slate-200'
-                          }`}
-                        >
-                          <Star className="h-3.5 w-3.5" />
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => handleMoveToPersonal(acc)}
-                          title="Move to Personal Client (excludes from Profit & Rates)"
-                          className="rounded-xl border border-slate-200 dark:border-slate-700 p-2 text-slate-400 dark:text-slate-500 hover:border-blue-200 dark:hover:border-blue-800 hover:text-blue-600 dark:hover:text-blue-400 transition-colors"
-                        >
-                          <UserCheck className="h-3.5 w-3.5" />
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (window.confirm(`Remove Ad Account "${acc.accountName}"?`)) {
-                              void deleteAdAccount(acc);
-                            }
-                          }}
-                          title="Remove Ad Account"
-                          className="rounded-xl border border-slate-200 dark:border-slate-700 p-2 text-slate-400 dark:text-slate-500 hover:border-red-200 dark:hover:border-red-800 hover:text-red-600 dark:hover:text-red-400 transition-colors"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      </>
-                    )}
-                  </div>
-                </div>
-
-                {/* Middle Row: Spacious Full-Width Financial Metrics */}
-                <div className={`grid grid-cols-2 sm:grid-cols-3 ${isAdmin ? 'lg:grid-cols-5' : 'lg:grid-cols-4'} gap-3 items-stretch`}>
-                  <div className="rounded-xl bg-slate-50/90 dark:bg-slate-800/50 p-3.5">
-                    <div className="text-xs font-medium text-slate-500 dark:text-slate-400 whitespace-nowrap">Total Spending Limit</div>
-                    <div className="mt-1 text-lg sm:text-xl font-bold text-slate-900 dark:text-white tabular-nums font-mono">
-                      {formatCurrency(acc.spendingLimit, acc.currency)}
-                    </div>
-                    <div className="mt-0.5 text-[11px] text-slate-400 dark:text-slate-500">
-                      {acc.metaActualSpendCap && acc.metaActualSpendCap > 0 ? 'Meta Spend Cap' : 'Account Cap'}
-                    </div>
-                  </div>
-
-                  <div className="rounded-xl bg-slate-50/90 dark:bg-slate-800/50 p-3.5">
-                    <div className="text-xs font-medium text-slate-500 dark:text-slate-400 whitespace-nowrap">Total Spent</div>
-                    <div className="mt-1 text-lg sm:text-xl font-bold text-slate-800 dark:text-slate-100 tabular-nums font-mono">
-                      {formatCurrency(acc.amountSpent, acc.currency)}
-                    </div>
-                    <div className="mt-0.5 text-[11px] text-slate-400 dark:text-slate-500 tabular-nums">
-                      Month: {formatCurrency(acc.spentThisMonth || 0, acc.currency)} · Today: {formatCurrency(acc.spentToday || 0, acc.currency)}
-                    </div>
-                  </div>
-
-                  <div className="rounded-xl bg-blue-50/80 dark:bg-blue-950/40 p-3.5">
-                    <div className="text-xs font-medium text-blue-700/90 dark:text-blue-300 whitespace-nowrap">Remaining Spending</div>
-                    <div className="mt-1 text-lg sm:text-xl font-bold text-blue-700 dark:text-blue-400 tabular-nums font-mono">
-                      {formatCurrency(acc.remainingLimit, acc.currency)}
-                    </div>
-                    <div className="mt-0.5 text-[11px] text-blue-600/80 dark:text-blue-300/80 tabular-nums">
-                      {Math.max(0, 100 - pct)}% remaining
-                    </div>
-                  </div>
-
-                  <div className="rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 p-3.5">
-                    <div className="text-xs font-medium text-emerald-700/90 dark:text-emerald-300 whitespace-nowrap">Active Campaigns</div>
-                    <div className="mt-1 text-lg sm:text-xl font-bold text-emerald-700 dark:text-emerald-400 tabular-nums font-mono">
-                      {formatNumber(acc.activeCampaignCount ?? 0)}
-                    </div>
-                    <div className="mt-0.5 text-[11px] text-emerald-700/75 dark:text-emerald-300/75">
-                      Running now
-                    </div>
-                  </div>
-
-                  {isAdmin && (
-                    <div className="col-span-2 sm:col-span-1 rounded-xl border border-violet-200/70 dark:border-violet-900/50 bg-violet-50/70 dark:bg-violet-950/30 p-3.5">
-                      <div className="text-xs font-medium text-violet-700 dark:text-violet-300 whitespace-nowrap">Outstanding Balance</div>
-                      <div className="mt-1 text-lg sm:text-xl font-bold text-violet-700 dark:text-violet-300 tabular-nums font-mono">
-                        {formatCurrency(acc.outstandingBalance ?? 0, acc.currency)}
-                      </div>
-                      <div className="mt-0.5 text-[11px] text-violet-600/80 dark:text-violet-400/80">
-                        Admin only
-                      </div>
-                    </div>
-                  )}
-                </div>
-
-                {/* Bottom Row: Full-Width Budget Utilization */}
-                <div>
-                  <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 mb-1.5">
-                    <span>Budget utilization</span>
-                    <span className="tabular-nums font-mono font-semibold text-slate-700 dark:text-slate-300">
-                      {pct}% used · {formatCurrency(Math.max(0, acc.remainingLimit), acc.currency)} left
-                    </span>
-                  </div>
-                  <div className="h-2 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
-                    <div
-                      className={`h-full rounded-full transition-all ${
-                        pct >= 90
-                          ? 'bg-gradient-to-r from-amber-500 to-orange-500'
-                          : 'bg-gradient-to-r from-[#1877F2] to-indigo-500'
-                      }`}
-                      style={{ width: `${pct}%` }}
-                    />
                   </div>
                 </div>
               </article>
             );
           })}
+        </div>
+      )}
+
+      {/* Confirm Delete Modal (iFrame-safe) */}
+      {deleteTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-4">
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-2xl space-y-4">
+            <h3 className="text-base font-bold text-slate-900 dark:text-white">
+              Remove Ad Account?
+            </h3>
+            <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
+              Remove <strong className="text-slate-900 dark:text-white">{deleteTarget.accountName}</strong>{' '}
+              ({deleteTarget.metaAccountId}) from your portal? This does not affect anything inside Meta
+              Ads Manager.
+            </p>
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setDeleteTarget(null)}
+                disabled={deleting}
+                className="rounded-xl border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={async () => {
+                  setDeleting(true);
+                  setBannerError(null);
+                  try {
+                    await withFirestoreWriteTimeout(deleteAdAccount(deleteTarget), 12000);
+                    setBannerSuccess(`Removed "${deleteTarget.accountName}".`);
+                    setDeleteTarget(null);
+                  } catch (err: any) {
+                    setBannerError(formatFirestoreActionError(err, 'Failed to remove ad account.'));
+                  } finally {
+                    setDeleting(false);
+                  }
+                }}
+                className="rounded-xl bg-red-600 px-4 py-2 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-50"
+              >
+                {deleting ? 'Removing…' : 'Remove account'}
+              </button>
+            </div>
+          </div>
         </div>
       )}
 

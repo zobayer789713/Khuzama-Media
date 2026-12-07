@@ -1,17 +1,20 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  BarChart3,
   CheckCircle2,
   ChevronRight,
   Clock,
   Eye,
   Layers,
   Lock,
+  Megaphone,
   MousePointerClick,
   RefreshCw,
   Search,
   ShieldAlert,
   TrendingUp,
+  UploadCloud,
   Users,
   Wallet,
   X,
@@ -19,8 +22,10 @@ import {
 import { fetchPublicShareSnapshot, syncPublicShareSnapshotApi } from '../services/firestoreService';
 import { PageAvatar } from './PageAvatar';
 import { CampaignThumbnail } from './CampaignThumbnail';
+import { ClientRequestPanel } from './ClientRequestPanel';
 import { SpendingBarChart, TrendAreaChart } from './Charts';
-import { OfflineIndicator, PWAInstallButton } from './PWAComponents';
+import { OfflineIndicator, PWAInstallBanner, PWAInstallButton } from './PWAComponents';
+import { applyDynamicShareManifest, saveInstalledShareToken } from '../lib/pwa';
 import { ThemeToggleButton } from '../lib/themeContext';
 import {
   computeWebsiteSalesMetrics,
@@ -50,10 +55,13 @@ import type {
 
 interface ClientSharePortalProps {
   token: string;
+  restoredFromInstall?: boolean;
+  onSwitchToStaffLogin?: () => void;
 }
 
 type PeriodFilter = 'all' | 'today' | 'yesterday' | 'last_7d' | 'last_30d' | 'this_month';
-type AdAccountTab = 'campaigns' | 'spending';
+type AdAccountTab = 'campaigns' | 'spending' | 'topup';
+type CampaignReportTab = 'report' | 'request';
 
 const AUTO_SYNC_INTERVAL_MS = 15 * 60 * 1000;
 
@@ -135,7 +143,11 @@ function computePeriodStats(campaigns: SharedCampaignItem[], period: PeriodFilte
   };
 }
 
-export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) => {
+export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
+  token,
+  restoredFromInstall = false,
+  onSwitchToStaffLogin,
+}) => {
   const [snapshot, setSnapshot] = useState<SharedSnapshot | null>(null);
   const [loading, setLoading] = useState(true);
   const [syncingLive, setSyncingLive] = useState(false);
@@ -147,6 +159,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
   const [countdownText, setCountdownText] = useState<string>('15:00');
 
   const [accountTab, setAccountTab] = useState<AdAccountTab>('campaigns');
+  const [campaignTab, setCampaignTab] = useState<CampaignReportTab>('report');
   const [period, setPeriod] = useState<PeriodFilter>('all');
   const [statusFilter, setStatusFilter] = useState<'All' | CampaignStatus>('Active');
   const [campaignQuery, setCampaignQuery] = useState('');
@@ -256,6 +269,49 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
     };
   }, [snapshot, liveCampaigns, livePageGroups, lastLiveSyncAt]);
 
+  const reportInstallLabel = useMemo(() => {
+    if (effectiveAccount) return effectiveAccount.accountName || 'Ad Account';
+    if (effectiveCampaignPayload) {
+      const isMerged = Boolean(
+        effectiveCampaignPayload.pageGroups && effectiveCampaignPayload.pageGroups.length > 1
+      );
+      return isMerged && effectiveCampaignPayload.clientName
+        ? effectiveCampaignPayload.clientName
+        : effectiveCampaignPayload.pageName || 'Campaign Report';
+    }
+    return 'Client Report';
+  }, [effectiveAccount, effectiveCampaignPayload]);
+
+  const isAdAccountReport = snapshot?.linkType === 'ad_account';
+
+  // Scope the web app manifest to this client's private share URL so installing
+  // pins their isolated report rather than the admin login screen.
+  useEffect(() => {
+    if (!snapshot || !snapshot.isActive) return;
+    const description = isAdAccountReport
+      ? `${reportInstallLabel} — Ad Account Overview & Campaign Insights`
+      : `${reportInstallLabel} — Ad Campaign Performance Report`;
+    const cleanupManifest = applyDynamicShareManifest({
+      token,
+      targetName: reportInstallLabel,
+      description,
+    });
+
+    const handleInstalled = () => {
+      saveInstalledShareToken(token, reportInstallLabel);
+    };
+    window.addEventListener('appinstalled', handleInstalled);
+
+    return () => {
+      window.removeEventListener('appinstalled', handleInstalled);
+      cleanupManifest();
+    };
+  }, [snapshot, token, reportInstallLabel, isAdAccountReport]);
+
+  const persistShareForInstall = useCallback(() => {
+    saveInstalledShareToken(token, reportInstallLabel);
+  }, [token, reportInstallLabel]);
+
   const activeCampaignList = useMemo<SharedCampaignItem[]>(() => {
     if (effectiveAccount) return effectiveAccount.campaigns || [];
     if (effectiveCampaignPayload) return effectiveCampaignPayload.campaigns || [];
@@ -312,6 +368,15 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
           <p className="mt-2 text-sm text-slate-600 dark:text-slate-400">
             This private report link is invalid, has expired, or was disabled by your account manager.
           </p>
+          {restoredFromInstall && onSwitchToStaffLogin && (
+            <button
+              type="button"
+              onClick={onSwitchToStaffLogin}
+              className="mt-5 inline-flex items-center justify-center rounded-xl bg-[#1668C4] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1256a3] transition-colors"
+            >
+              Switch to Khuzama Login
+            </button>
+          )}
         </div>
       </div>
     );
@@ -888,7 +953,11 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
             </div>
             <div className="flex items-center gap-2 shrink-0">
               <ThemeToggleButton />
-              <PWAInstallButton />
+              <PWAInstallButton
+                appName={acc.accountName}
+                scopeNote={`ইনস্টল করলে এই অ্যাপ সরাসরি শুধু "${acc.accountName}"-এর Ad Account Overview ও রিপোর্টই দেখাবে।`}
+                onBeforeInstall={persistShareForInstall}
+              />
               <span
                 className={`text-xs font-semibold ${
                   acc.status === 'Active'
@@ -905,6 +974,15 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
         </header>
 
         <main className="w-full px-4 sm:px-6 lg:px-8 pt-5 space-y-5">
+          <PWAInstallBanner
+            scopeKey={`share-acc-${token}`}
+            appName={acc.accountName}
+            title={`${acc.accountName} অ্যাপ আপনার ফোন বা পিসিতে ইনস্টল করুন!`}
+            subtitle="সরাসরি শুধু এই Ad Account Overview ও ক্যাম্পেইন রিপোর্ট দেখতে পারবেন।"
+            scopeNote={`ইনস্টল করলে এই অ্যাপ সরাসরি শুধু "${acc.accountName}"-এর Ad Account Overview ও ক্যাম্পেইন রিপোর্টই দেখাবে।`}
+            onBeforeInstall={persistShareForInstall}
+          />
+
           {/* Account Hero Summary */}
           <section className="relative overflow-hidden rounded-3xl bg-gradient-to-br from-[#0F172A] via-[#153A75] to-[#1877F2] p-5 sm:p-6 text-white shadow-lg">
             <div className="pointer-events-none absolute -right-12 -top-12 h-44 w-44 rounded-full bg-white/10 blur-2xl" />
@@ -913,11 +991,21 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
               <span className="font-mono">{acc.metaAccountId}</span>
             </div>
 
-            <div className="relative mt-4">
-              <div className="text-xs font-medium text-blue-100">Remaining Spending Limit</div>
-              <div className="mt-1 text-3xl sm:text-4xl font-extrabold tracking-tight tabular-nums">
-                {formatCurrency(acc.remainingLimit, acc.currency)}
+            <div className="relative mt-4 flex flex-wrap items-end justify-between gap-3">
+              <div>
+                <div className="text-xs font-medium text-blue-100">Remaining Spending Limit</div>
+                <div className="mt-1 text-3xl sm:text-4xl font-extrabold tracking-tight tabular-nums">
+                  {formatCurrency(acc.remainingLimit, acc.currency)}
+                </div>
               </div>
+              <button
+                type="button"
+                onClick={() => setAccountTab('topup')}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-white/18 hover:bg-white/28 border border-white/25 px-3.5 py-2 text-xs font-bold text-white backdrop-blur-xs transition-colors cursor-pointer"
+              >
+                <UploadCloud className="h-3.5 w-3.5" />
+                Top-Up Request
+              </button>
             </div>
 
             <div className="relative mt-4">
@@ -966,35 +1054,57 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
             </div>
           </section>
 
-          {/* Mobile App Bottom-Style Segmented Tabs */}
-          <div className="grid grid-cols-2 gap-2 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-1.5 shadow-xs">
+          {/* Client Menu Tabs: Campaigns / Spending & Limits / Top-Up Request */}
+          <div className="grid grid-cols-3 gap-1.5 sm:gap-2 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-1.5 shadow-xs">
             <button
               type="button"
               onClick={() => setAccountTab('campaigns')}
-              className={`flex items-center justify-center gap-2 rounded-xl py-2.5 text-xs sm:text-sm font-bold transition-colors ${
+              className={`flex items-center justify-center gap-1.5 sm:gap-2 rounded-xl px-2 py-2.5 text-[11px] sm:text-sm font-bold transition-colors cursor-pointer ${
                 accountTab === 'campaigns'
-                  ? 'bg-blue-600 text-white shadow-xs'
+                  ? 'bg-[#1668C4] text-white shadow-xs'
                   : 'text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
               }`}
             >
-              <Layers className="h-4 w-4" />
-              Campaigns ({activeCampaignList.length})
+              <Layers className="h-3.5 w-3.5 sm:h-4 sm:w-4 shrink-0" />
+              <span className="truncate">Campaigns ({activeCampaignList.length})</span>
             </button>
             <button
               type="button"
               onClick={() => setAccountTab('spending')}
-              className={`flex items-center justify-center gap-2 rounded-xl py-2.5 text-xs sm:text-sm font-bold transition-colors ${
+              className={`flex items-center justify-center gap-1.5 sm:gap-2 rounded-xl px-2 py-2.5 text-[11px] sm:text-sm font-bold transition-colors cursor-pointer ${
                 accountTab === 'spending'
-                  ? 'bg-blue-600 text-white shadow-xs'
+                  ? 'bg-[#1668C4] text-white shadow-xs'
                   : 'text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
               }`}
             >
-              <Wallet className="h-4 w-4" />
-              Spending &amp; Limits
+              <Wallet className="h-3.5 w-3.5 sm:h-4 sm:w-4 shrink-0" />
+              <span className="truncate">Spending</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setAccountTab('topup')}
+              className={`flex items-center justify-center gap-1.5 sm:gap-2 rounded-xl px-2 py-2.5 text-[11px] sm:text-sm font-bold transition-colors cursor-pointer ${
+                accountTab === 'topup'
+                  ? 'bg-[#1668C4] text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+              }`}
+            >
+              <UploadCloud className="h-3.5 w-3.5 sm:h-4 sm:w-4 shrink-0" />
+              <span className="truncate">Top-Up</span>
             </button>
           </div>
 
-          {accountTab === 'campaigns' ? (
+          {accountTab === 'topup' ? (
+            <ClientRequestPanel
+              mode="topup_request"
+              shareToken={token}
+              targetId={snapshot.targetId}
+              targetName={acc.accountName}
+              clientName={acc.clientName}
+              metaAccountId={acc.metaAccountId}
+              onBackToReport={() => setAccountTab('campaigns')}
+            />
+          ) : accountTab === 'campaigns' ? (
             renderMetaAdsManagerCampaigns(
               acc.currency,
               syncingLive
@@ -1061,6 +1171,17 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
               </section>
             </div>
           )}
+          {restoredFromInstall && onSwitchToStaffLogin && (
+            <div className="pt-4 text-center">
+              <button
+                type="button"
+                onClick={onSwitchToStaffLogin}
+                className="text-[11px] font-medium text-slate-400 hover:text-slate-600 dark:text-slate-500 dark:hover:text-slate-300 underline underline-offset-2 transition-colors"
+              >
+                Switch account / Staff login
+              </button>
+            </div>
+          )}
         </main>
 
         {renderInspectedCampaignModal(acc.currency)}
@@ -1105,13 +1226,64 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
 
           <div className="flex items-center gap-2 shrink-0">
             <ThemeToggleButton />
-            <PWAInstallButton />
+            <PWAInstallButton
+              appName={reportInstallLabel}
+              scopeNote={`ইনস্টল করলে এই অ্যাপ সরাসরি শুধু "${reportInstallLabel}"-এর Ad Campaign Report-ই দেখাবে।`}
+              onBeforeInstall={persistShareForInstall}
+            />
           </div>
         </div>
       </header>
 
       <main className="w-full px-4 sm:px-6 lg:px-8 pt-5 space-y-5">
-        {isMergedReport ? (
+        <PWAInstallBanner
+          scopeKey={`share-cmp-${token}`}
+          appName={reportInstallLabel}
+          title={`${reportInstallLabel} রিপোর্ট আপনার ফোন বা পিসিতে ইনস্টল করুন!`}
+          subtitle="সরাসরি শুধু এই Ad Campaign Report অ্যাপ হিসেবে দেখতে পারবেন।"
+          scopeNote={`ইনস্টল করলে এই অ্যাপ সরাসরি শুধু "${reportInstallLabel}"-এর Ad Campaign Report-ই দেখাবে।`}
+          onBeforeInstall={persistShareForInstall}
+        />
+
+        {/* Client Menu Tabs: Campaign Report / Campaign Request */}
+        <div className="grid grid-cols-2 gap-2 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-1.5 shadow-xs">
+          <button
+            type="button"
+            onClick={() => setCampaignTab('report')}
+            className={`flex items-center justify-center gap-2 rounded-xl py-2.5 text-xs sm:text-sm font-bold transition-colors cursor-pointer ${
+              campaignTab === 'report'
+                ? 'bg-[#1668C4] text-white shadow-xs'
+                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+            }`}
+          >
+            <BarChart3 className="h-4 w-4 shrink-0" />
+            <span>Campaign Report</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setCampaignTab('request')}
+            className={`flex items-center justify-center gap-2 rounded-xl py-2.5 text-xs sm:text-sm font-bold transition-colors cursor-pointer ${
+              campaignTab === 'request'
+                ? 'bg-[#1668C4] text-white shadow-xs'
+                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+            }`}
+          >
+            <Megaphone className="h-4 w-4 shrink-0" />
+            <span>Campaign Request</span>
+          </button>
+        </div>
+
+        {campaignTab === 'request' ? (
+          <ClientRequestPanel
+            mode="campaign_request"
+            shareToken={token}
+            targetId={snapshot.targetId}
+            targetName={reportInstallLabel}
+            clientName={effectiveCampaignPayload.clientName}
+            pageOptions={pageGroups ? pageGroups.map((g) => g.pageName) : undefined}
+            onBackToReport={() => setCampaignTab('report')}
+          />
+        ) : isMergedReport ? (
           <div className="space-y-6">
             {renderCampaignFilterToolbar()}
             {syncControlStrip}
@@ -1157,6 +1329,17 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({ token }) =
           </div>
         ) : (
           renderMetaAdsManagerCampaigns('USD', 'No campaigns found for this Facebook Page.')
+        )}
+        {restoredFromInstall && onSwitchToStaffLogin && (
+          <div className="pt-4 text-center">
+            <button
+              type="button"
+              onClick={onSwitchToStaffLogin}
+              className="text-[11px] font-medium text-slate-400 hover:text-slate-600 dark:text-slate-500 dark:hover:text-slate-300 underline underline-offset-2 transition-colors"
+            >
+              Switch account / Staff login
+            </button>
+          </div>
         )}
       </main>
 
