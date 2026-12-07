@@ -437,8 +437,17 @@ export const AccountCampaignsModal: React.FC<AccountCampaignsModalProps> = ({ ac
                             <div className="font-semibold text-slate-900 dark:text-white text-xs">
                               {formatCompact(rowReach)} reach
                             </div>
-                            <div className="text-[10px] text-slate-500 dark:text-slate-400">
-                              {formatCompact(rowImpr)} impr · {cmp.ctr.toFixed(2)}% CTR
+                            <div
+                              className="text-[10px] text-slate-500 dark:text-slate-400"
+                              title={
+                                sales
+                                  ? `Outbound Link Clicks: ${formatNumber(sales.displayOutboundClicks)} · Link CTR: ${sales.ctrLink.toFixed(2)}%`
+                                  : undefined
+                              }
+                            >
+                              {sales
+                                ? `${formatCompact(rowImpr)} impr · ${formatCompact(sales.displayOutboundClicks)} outbound`
+                                : `${formatCompact(rowImpr)} impr · ${cmp.ctr.toFixed(2)}% CTR`}
                             </div>
                           </td>
                           <td className="py-3 px-3 text-right tabular-nums whitespace-nowrap">
@@ -508,12 +517,19 @@ export const AccountCampaignsModal: React.FC<AccountCampaignsModalProps> = ({ ac
                                     <span className="text-xs text-slate-400 dark:text-slate-600">—</span>
                                   )}
                                 </td>
-                                <td className="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap">
+                                <td
+                                  className="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap"
+                                  title={`All CTR: ${sales.ctrAll.toFixed(2)}% · Link CTR: ${sales.ctrLink.toFixed(2)}%`}
+                                >
                                   <div className="font-semibold text-slate-900 dark:text-white">
                                     {sales.displayCtr.toFixed(2)}%
                                   </div>
                                   <div className="text-[10px] text-slate-400 dark:text-slate-500">
-                                    {sales.isLinkCtr ? `Link · All ${sales.ctrAll.toFixed(1)}%` : 'All CTR'}
+                                    {!sales.isLinkCtr && sales.ctrLink > 0
+                                      ? `All · Link ${sales.ctrLink.toFixed(1)}%`
+                                      : sales.isLinkCtr
+                                        ? 'Link CTR'
+                                        : 'All CTR'}
                                   </div>
                                 </td>
                                 <td className="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap">

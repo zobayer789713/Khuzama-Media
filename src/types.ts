@@ -51,6 +51,7 @@ export interface DailyPoint {
   clicks: number;
   results: number;
   linkClicks?: number;
+  outboundClicks?: number;
   purchaseValue?: number;
   video3sViews?: number;
   videoThruPlays?: number;
@@ -150,6 +151,7 @@ export interface Campaign {
   reach: number;
   clicks: number;
   linkClicks: number;
+  outboundClicks?: number;
   messagingConversations: number;
   leads: number;
   purchases: number;
@@ -231,6 +233,7 @@ export interface SharedCampaignItem {
   reach: number;
   clicks: number;
   linkClicks: number;
+  outboundClicks?: number;
   messagingConversations: number;
   leads: number;
   purchases: number;

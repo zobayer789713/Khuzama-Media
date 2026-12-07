@@ -274,7 +274,7 @@ service cloud.firestore {
           'id', 'pageId', 'pageName', 'adAccountId', 'metaCampaignId',
           'campaignName', 'thumbnailUrl', 'status', 'objective', 'destinationType', 'optimizationGoal',
           'budget', 'budgetType',
-          'amountSpent', 'impressions', 'reach', 'clicks', 'linkClicks',
+          'amountSpent', 'impressions', 'reach', 'clicks', 'linkClicks', 'outboundClicks',
           'messagingConversations', 'leads', 'purchases', 'purchaseValue',
           'results', 'costPerResult', 'cpm', 'cpc', 'ctr', 'linkCtr', 'roas',
           'video3sViews', 'videoThruPlays', 'hookRate', 'holdRate',
@@ -301,6 +301,7 @@ service cloud.firestore {
         data.reach is number && data.reach >= 0 &&
         data.clicks is number && data.clicks >= 0 &&
         isOptionalNumber(data, 'linkClicks') &&
+        isOptionalNonNegativeNumber(data, 'outboundClicks') &&
         isOptionalNumber(data, 'messagingConversations') &&
         isOptionalNumber(data, 'leads') &&
         isOptionalNumber(data, 'purchases') &&
@@ -690,7 +691,7 @@ service cloud.firestore {
             'pageId', 'pageName', 'adAccountId', 'metaCampaignId',
             'campaignName', 'thumbnailUrl', 'status', 'objective', 'destinationType', 'optimizationGoal',
             'budget', 'budgetType',
-            'amountSpent', 'impressions', 'reach', 'clicks', 'linkClicks',
+            'amountSpent', 'impressions', 'reach', 'clicks', 'linkClicks', 'outboundClicks',
             'messagingConversations', 'leads', 'purchases', 'purchaseValue',
             'results', 'costPerResult', 'cpm', 'cpc', 'ctr', 'linkCtr', 'roas',
             'video3sViews', 'videoThruPlays', 'hookRate', 'holdRate',

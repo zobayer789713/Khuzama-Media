@@ -36,6 +36,18 @@
             document.documentElement.classList.add('dark');
           }
         } catch (e) {}
+        try {
+          window.__khuzamaInstallPrompt = null;
+          window.__khuzamaAppInstalled = false;
+          window.addEventListener('beforeinstallprompt', function (e) {
+            e.preventDefault();
+            window.__khuzamaInstallPrompt = e;
+          });
+          window.addEventListener('appinstalled', function () {
+            window.__khuzamaAppInstalled = true;
+            window.__khuzamaInstallPrompt = null;
+          });
+        } catch (e) {}
       })();
     </script>
   </head>

@@ -149,6 +149,7 @@
         "reach": { "type": "number" },
         "clicks": { "type": "number" },
         "linkClicks": { "type": "number" },
+        "outboundClicks": { "type": "number" },
         "messagingConversations": { "type": "number" },
         "leads": { "type": "number" },
         "purchases": { "type": "number" },

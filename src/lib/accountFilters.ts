@@ -466,6 +466,10 @@ export interface WebsiteSalesMetrics {
   ctrLink: number;
   displayCtr: number;
   isLinkCtr: boolean;
+  linkClicks: number;
+  outboundClicks: number;
+  displayOutboundClicks: number;
+  hasExactOutboundClicks: boolean;
   roas: number;
   hasRoas: boolean;
   purchaseValue: number;
@@ -484,6 +488,7 @@ export function computeWebsiteSalesMetrics(
     | 'impressions'
     | 'clicks'
     | 'linkClicks'
+    | 'outboundClicks'
     | 'purchases'
     | 'purchaseValue'
     | 'messagingConversations'
@@ -503,6 +508,7 @@ export function computeWebsiteSalesMetrics(
     impressions: number;
     clicks: number;
     linkClicks?: number;
+    outboundClicks?: number;
     purchaseValue?: number;
     video3sViews?: number;
     videoThruPlays?: number;
@@ -524,6 +530,11 @@ export function computeWebsiteSalesMetrics(
   const linkClicks = useSeries
     ? filteredSeries.reduce((s, d) => s + Number(d.linkClicks || 0), 0)
     : Math.max(0, Number(campaign.linkClicks || 0));
+  const outboundClicks = useSeries
+    ? filteredSeries.reduce((s, d) => s + Number(d.outboundClicks || 0), 0)
+    : Math.max(0, Number(campaign.outboundClicks || 0));
+  const hasExactOutboundClicks = outboundClicks > 0;
+  const displayOutboundClicks = hasExactOutboundClicks ? outboundClicks : linkClicks;
 
   const video3sViews = useSeries
     ? filteredSeries.reduce((s, d) => s + Number(d.video3sViews || 0), 0)
@@ -568,8 +579,9 @@ export function computeWebsiteSalesMetrics(
       : 0
     : Number((storedLinkCtr || (impressions > 0 && linkClicks > 0 ? (linkClicks / impressions) * 100 : 0)).toFixed(2));
 
-  const isLinkCtr = ctrLink > 0;
-  const displayCtr = isLinkCtr ? ctrLink : ctrAll;
+  const hasAllCtr = ctrAll > 0;
+  const isLinkCtr = !hasAllCtr && ctrLink > 0;
+  const displayCtr = hasAllCtr ? ctrAll : ctrLink;
 
   const storedRoas = Math.max(0, Number(campaign.roas || 0));
   const roas = useSeries
@@ -594,6 +606,10 @@ export function computeWebsiteSalesMetrics(
     ctrLink,
     displayCtr,
     isLinkCtr,
+    linkClicks,
+    outboundClicks,
+    displayOutboundClicks,
+    hasExactOutboundClicks,
     roas,
     hasRoas: roas > 0,
     purchaseValue,

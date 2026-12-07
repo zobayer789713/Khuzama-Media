@@ -6,6 +6,7 @@ import {
   ExternalLink,
   Monitor,
   MoreVertical,
+  RefreshCw,
   Share,
   ShieldCheck,
   Smartphone,
@@ -21,6 +22,9 @@ interface InstallGuideModalProps {
   appName: string;
   defaultPlatform: DevicePlatform;
   isInIframe: boolean;
+  isInstallable: boolean;
+  alreadyInstalledOnDevice?: boolean;
+  onTriggerInstall?: () => Promise<void>;
   scopeNote?: string;
 }
 
@@ -30,10 +34,14 @@ const InstallGuideModal: React.FC<InstallGuideModalProps> = ({
   appName,
   defaultPlatform,
   isInIframe,
+  isInstallable,
+  alreadyInstalledOnDevice = false,
+  onTriggerInstall,
   scopeNote,
 }) => {
   const [tab, setTab] = useState<DevicePlatform>(defaultPlatform);
   const [copied, setCopied] = useState(false);
+  const [installing, setInstalling] = useState(false);
 
   useEffect(() => {
     if (!open) return;
@@ -97,6 +105,36 @@ const InstallGuideModal: React.FC<InstallGuideModalProps> = ({
             <X className="h-4 w-4" />
           </button>
         </div>
+
+        {isInstallable && onTriggerInstall && !isInIframe && (
+          <div className="mt-4 rounded-xl border border-emerald-200 dark:border-emerald-500/35 bg-emerald-50 dark:bg-emerald-950/30 p-3.5 space-y-2.5">
+            <p className="text-xs font-medium text-emerald-900 dark:text-emerald-200 leading-relaxed">
+              ১-ক্লিক ইনস্টল এখন রেডি! নিচের বাটনে ট্যাপ করে Chrome পপ-আপে <strong>Install</strong> চাপুন।
+            </p>
+            <button
+              type="button"
+              disabled={installing}
+              onClick={async () => {
+                setInstalling(true);
+                try {
+                  await onTriggerInstall();
+                } finally {
+                  setInstalling(false);
+                }
+              }}
+              className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 py-2.5 text-sm font-bold text-white shadow-xs disabled:opacity-60 transition-colors cursor-pointer"
+            >
+              <Download className="h-4 w-4" />
+              {installing ? 'ইনস্টল খুলছে…' : 'এখনই ইনস্টল করুন'}
+            </button>
+          </div>
+        )}
+
+        {alreadyInstalledOnDevice && !isInstallable && !isInIframe && (
+          <div className="mt-4 rounded-xl border border-emerald-200 dark:border-emerald-500/35 bg-emerald-50 dark:bg-emerald-950/30 p-3 text-xs text-emerald-900 dark:text-emerald-200 leading-relaxed">
+            <strong>{appName}</strong> অ্যাপটি আপনার ডিভাইসে ইতিমধ্যেই ইনস্টল করা আছে — হোম স্ক্রিন বা অ্যাপ ড্রয়ার থেকে ওপেন করুন।
+          </div>
+        )}
 
         {isInIframe && (
           <div className="mt-4 rounded-xl border border-amber-200 dark:border-amber-500/30 bg-amber-50 dark:bg-amber-950/30 p-3 text-xs text-amber-900 dark:text-amber-200 space-y-2">
@@ -177,6 +215,22 @@ const InstallGuideModal: React.FC<InstallGuideModalProps> = ({
                   কনফার্ম করতে <strong>Install</strong> ট্যাপ করুন — হোম স্ক্রিনে অ্যাপ আইকন চলে আসবে।
                 </span>
               </li>
+              {!isInstallable && !alreadyInstalledOnDevice && !isInIframe && (
+                <li className="pt-1.5 border-t border-slate-200/70 dark:border-slate-800 space-y-2">
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                    ১-ক্লিক পপ-আপ না আসলে: প্রথমবার ভিজিটে ১ বার রিফ্রেশ করুন, অথবা অ্যাপটি আগে ইনস্টল/ক্যানসেল করা থাকলে উপরের{' '}
+                    <strong>⋮ → Install app</strong> ব্যবহার করুন।
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => window.location.reload()}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors cursor-pointer"
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                    পেজ রিফ্রেশ করে আবার চেষ্টা করুন
+                  </button>
+                </li>
+              )}
             </ol>
           )}
 
@@ -285,7 +339,7 @@ export const PWAInstallBanner: React.FC<PWAInstallBannerProps> = ({
   className = '',
   onBeforeInstall,
 }) => {
-  const { isInstallable, isInstalled, platform, isInIframe, install } = usePWAInstall();
+  const { isInstallable, isInstalled, alreadyInstalledOnDevice, platform, isInIframe, install } = usePWAInstall();
   const [dismissed, setDismissed] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
     try {
@@ -374,6 +428,13 @@ export const PWAInstallBanner: React.FC<PWAInstallBannerProps> = ({
         appName={appName}
         defaultPlatform={platform}
         isInIframe={isInIframe}
+        isInstallable={isInstallable}
+        alreadyInstalledOnDevice={alreadyInstalledOnDevice}
+        onTriggerInstall={async () => {
+          onBeforeInstall?.();
+          const res = await install();
+          if (res === 'accepted') setShowGuide(false);
+        }}
         scopeNote={scopeNote}
       />
     </>
@@ -393,7 +454,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
   scopeNote,
   onBeforeInstall,
 }) => {
-  const { isInstallable, isInstalled, platform, isInIframe, install } = usePWAInstall();
+  const { isInstallable, isInstalled, alreadyInstalledOnDevice, platform, isInIframe, install } = usePWAInstall();
   const [showGuide, setShowGuide] = useState(false);
 
   if (isInstalled) return null;
@@ -424,6 +485,13 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
         appName={appName}
         defaultPlatform={platform}
         isInIframe={isInIframe}
+        isInstallable={isInstallable}
+        alreadyInstalledOnDevice={alreadyInstalledOnDevice}
+        onTriggerInstall={async () => {
+          onBeforeInstall?.();
+          const res = await install();
+          if (res === 'accepted') setShowGuide(false);
+        }}
         scopeNote={scopeNote}
       />
     </>
@@ -441,7 +509,7 @@ export const SidebarPWAInstallCard: React.FC<SidebarPWAInstallCardProps> = ({
   scopeNote,
   onBeforeInstall,
 }) => {
-  const { isInstallable, isInstalled, platform, isInIframe, install } = usePWAInstall();
+  const { isInstallable, isInstalled, alreadyInstalledOnDevice, platform, isInIframe, install } = usePWAInstall();
   const [showGuide, setShowGuide] = useState(false);
 
   if (isInstalled) return null;
@@ -487,6 +555,13 @@ export const SidebarPWAInstallCard: React.FC<SidebarPWAInstallCardProps> = ({
         appName={appName}
         defaultPlatform={platform}
         isInIframe={isInIframe}
+        isInstallable={isInstallable}
+        alreadyInstalledOnDevice={alreadyInstalledOnDevice}
+        onTriggerInstall={async () => {
+          onBeforeInstall?.();
+          const res = await install();
+          if (res === 'accepted') setShowGuide(false);
+        }}
         scopeNote={scopeNote}
       />
     </>

@@ -1127,6 +1127,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             {sales.hasVideoData ? `Hook ${sales.hookRate.toFixed(1)}% · ` : ''}
                             {sales.hasThruPlayData ? `Hold ${sales.holdRate.toFixed(1)}% · ` : ''}
                             CTR {sales.displayCtr.toFixed(2)}%
+                            {sales.displayOutboundClicks > 0 ? ` · ${formatCompact(sales.displayOutboundClicks)} outbound` : ''}
                             {sales.hasRoas ? ` · ROAS ${sales.roas.toFixed(2)}x` : ''}
                           </div>
                         )}

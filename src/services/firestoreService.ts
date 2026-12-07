@@ -255,6 +255,7 @@ export function subscribeCampaigns(onData: (items: Campaign[]) => void) {
             reach: Number(v.reach || 0),
             clicks: Number(v.clicks || 0),
             linkClicks: Number(v.linkClicks || 0),
+            outboundClicks: Number(v.outboundClicks || 0),
             messagingConversations: Number(v.messagingConversations || 0),
             leads: Number(v.leads || 0),
             purchases: Number(v.purchases || 0),
@@ -1175,6 +1176,7 @@ export async function createCampaign(input: {
   reach: number;
   clicks: number;
   linkClicks: number;
+  outboundClicks?: number;
   messagingConversations: number;
   leads: number;
   purchases: number;
@@ -1254,6 +1256,7 @@ export async function createCampaign(input: {
       reach: Number(input.reach || 0),
       clicks: Number(input.clicks || 0),
       linkClicks: Number(input.linkClicks || 0),
+      outboundClicks: Math.max(0, Number(input.outboundClicks || 0)),
       messagingConversations: Number(input.messagingConversations || 0),
       leads: Number(input.leads || 0),
       purchases: Number(input.purchases || 0),
@@ -1364,6 +1367,7 @@ export async function updateCampaignMetrics(
     reach: number;
     clicks: number;
     linkClicks: number;
+    outboundClicks: number;
     messagingConversations: number;
     leads: number;
     purchases: number;
@@ -1525,6 +1529,7 @@ async function buildAccountSnapshotPayload(accountId: string): Promise<AdAccount
             reach: Number(c.reach || 0),
             clicks: Number(c.clicks || 0),
             linkClicks: Number(c.linkClicks || 0),
+            outboundClicks: Number(c.outboundClicks || 0),
             messagingConversations: Number(c.messagingConversations || 0),
             leads: Number(c.leads || 0),
             purchases: Number(c.purchases || 0),
@@ -1576,6 +1581,7 @@ async function buildAccountSnapshotPayload(accountId: string): Promise<AdAccount
             reach: Number(v.reach || 0),
             clicks: Number(v.clicks || 0),
             linkClicks: Number(v.linkClicks || 0),
+            outboundClicks: Number(v.outboundClicks || 0),
             messagingConversations: Number(v.messagingConversations || 0),
             leads: Number(v.leads || 0),
             purchases: Number(v.purchases || 0),
@@ -1694,6 +1700,7 @@ async function buildCampaignReportPayload(
         reach: Number(v.reach || 0),
         clicks: Number(v.clicks || 0),
         linkClicks: Number(v.linkClicks || 0),
+        outboundClicks: Number(v.outboundClicks || 0),
         messagingConversations: Number(v.messagingConversations || 0),
         leads: Number(v.leads || 0),
         purchases: Number(v.purchases || 0),
@@ -2367,6 +2374,7 @@ export function syncMetaCampaignsApi(params: {
       reach: number;
       clicks: number;
       linkClicks: number;
+      outboundClicks?: number;
       messagingConversations: number;
       leads: number;
       purchases: number;
@@ -2576,6 +2584,7 @@ export async function syncAccountCampaignsToFirestore(params: {
           reach: Number(v.reach || 0),
           clicks: Number(v.clicks || 0),
           linkClicks: Number(v.linkClicks || 0),
+          outboundClicks: Number(v.outboundClicks || 0),
           messagingConversations: Number(v.messagingConversations || 0),
           leads: Number(v.leads || 0),
           purchases: Number(v.purchases || 0),
@@ -2644,6 +2653,7 @@ export async function syncAccountCampaignsToFirestore(params: {
         if (
           includeSalesFields &&
           (Number(pa.linkClicks || 0) !== Number(pb.linkClicks || 0) ||
+            Number(pa.outboundClicks || 0) !== Number(pb.outboundClicks || 0) ||
             Number(pa.purchaseValue || 0) !== Number(pb.purchaseValue || 0) ||
             Number(pa.video3sViews || 0) !== Number(pb.video3sViews || 0) ||
             Number(pa.videoThruPlays || 0) !== Number(pb.videoThruPlays || 0))
@@ -2755,6 +2765,7 @@ export async function syncAccountCampaignsToFirestore(params: {
           !isSalesCampaign ||
           (Number(existingCmp.ctr || 0) === Number(mc.ctr || 0) &&
             Number(existingCmp.linkCtr || 0) === Number(mc.linkCtr || 0) &&
+            Number(existingCmp.outboundClicks || 0) === Number(mc.outboundClicks || 0) &&
             Number(existingCmp.roas || 0) === Number(mc.roas || 0) &&
             Number(existingCmp.video3sViews || 0) === Number(mc.video3sViews || 0) &&
             Number(existingCmp.videoThruPlays || 0) === Number(mc.videoThruPlays || 0) &&
@@ -2807,6 +2818,7 @@ export async function syncAccountCampaignsToFirestore(params: {
               reach: mc.reach,
               clicks: mc.clicks,
               linkClicks: mc.linkClicks,
+              outboundClicks: Math.max(0, Number(mc.outboundClicks || 0)),
               messagingConversations: mc.messagingConversations,
               leads: mc.leads,
               purchases: mc.purchases,
@@ -2864,6 +2876,7 @@ export async function syncAccountCampaignsToFirestore(params: {
             reach: mc.reach,
             clicks: mc.clicks,
             linkClicks: mc.linkClicks,
+            outboundClicks: Math.max(0, Number(mc.outboundClicks || 0)),
             messagingConversations: mc.messagingConversations,
             leads: mc.leads,
             purchases: mc.purchases,

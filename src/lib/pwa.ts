@@ -15,10 +15,18 @@ interface StoredShareInstall {
 
 const INSTALLED_SHARE_KEY = 'khuzama_installed_share_v1';
 
+declare global {
+  interface Window {
+    __khuzamaInstallPrompt?: BeforeInstallPromptEvent | null;
+    __khuzamaAppInstalled?: boolean;
+  }
+}
+
 // Module-level singleton state so early beforeinstallprompt events fired
-// before components mount (or across login -> workspace transitions) are never lost.
+// before components mount (or before JS module bundles finish parsing) are never lost.
 let deferredPromptStore: BeforeInstallPromptEvent | null = null;
 let installedStore = false;
+let alreadyInstalledOnDeviceStore = false;
 let initialized = false;
 const listeners = new Set<() => void>();
 
@@ -57,26 +65,56 @@ export function detectIsInIframe(): boolean {
 export function initPWAListeners(): void {
   if (initialized || typeof window === 'undefined') return;
   initialized = true;
-  installedStore = isStandaloneMode();
+  installedStore = isStandaloneMode() || Boolean(window.__khuzamaAppInstalled);
+  if (!installedStore && window.__khuzamaInstallPrompt) {
+    deferredPromptStore = window.__khuzamaInstallPrompt;
+  }
 
   window.addEventListener('beforeinstallprompt', (e: Event) => {
     e.preventDefault();
-    deferredPromptStore = e as BeforeInstallPromptEvent;
+    const promptEvent = e as BeforeInstallPromptEvent;
+    deferredPromptStore = promptEvent;
+    window.__khuzamaInstallPrompt = promptEvent;
+    alreadyInstalledOnDeviceStore = false;
     notifyListeners();
   });
 
   window.addEventListener('appinstalled', () => {
     installedStore = true;
+    alreadyInstalledOnDeviceStore = true;
     deferredPromptStore = null;
+    window.__khuzamaAppInstalled = true;
+    window.__khuzamaInstallPrompt = null;
     notifyListeners();
   });
+
+  // Best-effort check on Android Chrome whether the PWA/WebAPK is already installed
+  const navWithRelated = window.navigator as Navigator & {
+    getInstalledRelatedApps?: () => Promise<Array<{ id?: string; platform?: string; url?: string }>>;
+  };
+  if (typeof navWithRelated.getInstalledRelatedApps === 'function') {
+    navWithRelated
+      .getInstalledRelatedApps()
+      .then((apps) => {
+        if (Array.isArray(apps) && apps.length > 0 && !deferredPromptStore) {
+          alreadyInstalledOnDeviceStore = true;
+          notifyListeners();
+        }
+      })
+      .catch(() => {
+        // Ignore unsupported browsers / iframe restrictions
+      });
+  }
 
   const mediaQuery = window.matchMedia?.('(display-mode: standalone)');
   if (mediaQuery) {
     const onDisplayChange = (event: MediaQueryListEvent) => {
       if (event.matches) {
         installedStore = true;
+        alreadyInstalledOnDeviceStore = true;
         deferredPromptStore = null;
+        window.__khuzamaAppInstalled = true;
+        window.__khuzamaInstallPrompt = null;
         notifyListeners();
       }
     };
@@ -111,14 +149,21 @@ export function usePWAInstall() {
   }, []);
 
   const install = async (): Promise<'accepted' | 'dismissed' | 'unavailable'> => {
-    const promptEvent = deferredPromptStore;
+    const promptEvent = deferredPromptStore || (typeof window !== 'undefined' ? window.__khuzamaInstallPrompt || null : null);
     if (!promptEvent) return 'unavailable';
     try {
       await promptEvent.prompt();
       const { outcome } = await promptEvent.userChoice;
       deferredPromptStore = null;
+      if (typeof window !== 'undefined') {
+        window.__khuzamaInstallPrompt = null;
+      }
       if (outcome === 'accepted') {
         installedStore = true;
+        alreadyInstalledOnDeviceStore = true;
+        if (typeof window !== 'undefined') {
+          window.__khuzamaAppInstalled = true;
+        }
       }
       notifyListeners();
       return outcome;
@@ -127,9 +172,14 @@ export function usePWAInstall() {
     }
   };
 
+  const hasPrompt = Boolean(
+    deferredPromptStore || (typeof window !== 'undefined' && window.__khuzamaInstallPrompt)
+  );
+
   return {
-    isInstallable: Boolean(deferredPromptStore),
+    isInstallable: hasPrompt,
     isInstalled: installedStore,
+    alreadyInstalledOnDevice: alreadyInstalledOnDeviceStore,
     isIOS: platform === 'ios',
     isAndroid: platform === 'android',
     isDesktop: platform === 'desktop',

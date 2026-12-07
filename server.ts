@@ -305,6 +305,12 @@ function extractVideoThruPlays(row: any): number {
   return pickFirstPositiveAction(row?.video_thruplay_watched_actions);
 }
 
+function extractOutboundClicks(row: any): number {
+  const fromPriority = pickActionCount(row?.outbound_clicks, ['outbound_click']);
+  if (fromPriority > 0) return fromPriority;
+  return pickFirstPositiveAction(row?.outbound_clicks);
+}
+
 function extractPurchaseRoas(row: any, spend: number, purchaseValue: number): number {
   const fromMeta =
     pickActionCount(row?.purchase_roas, PURCHASE_ACTION_TYPES) ||
@@ -787,6 +793,7 @@ function mapRawDailyRow(row: any) {
   const rowPurch = pickActionCount(row.actions, PURCHASE_ACTION_TYPES);
   const rowPurchVal = pickActionCount(row.action_values, PURCHASE_ACTION_TYPES);
   const rowLinkClicks = Number(row.inline_link_clicks || 0);
+  const rowOutboundClicks = extractOutboundClicks(row);
   const rowVideo3s = extractVideo3sViews(row);
   const rowThruPlays = extractVideoThruPlays(row);
   const rowResults = rowMsgs + rowLeads + rowPurch || rowLinkClicks || Number(row.clicks || 0);
@@ -798,6 +805,7 @@ function mapRawDailyRow(row: any) {
     clicks: number;
     results: number;
     linkClicks?: number;
+    outboundClicks?: number;
     purchaseValue?: number;
     video3sViews?: number;
     videoThruPlays?: number;
@@ -810,6 +818,7 @@ function mapRawDailyRow(row: any) {
     results: rowResults,
   };
   if (rowLinkClicks > 0) point.linkClicks = rowLinkClicks;
+  if (rowOutboundClicks > 0) point.outboundClicks = rowOutboundClicks;
   if (rowPurchVal > 0) point.purchaseValue = Number(rowPurchVal.toFixed(2));
   if (rowVideo3s > 0) point.video3sViews = rowVideo3s;
   if (rowThruPlays > 0) point.videoThruPlays = rowThruPlays;
@@ -896,7 +905,7 @@ async function fetchAccountCampaignsFromMeta(
   }
 
   const insightFields =
-    'campaign_id,spend,impressions,reach,clicks,inline_link_clicks,inline_link_click_ctr,actions,action_values,purchase_roas,video_thruplay_watched_actions,cpm,cpc,ctr';
+    'campaign_id,spend,impressions,reach,clicks,inline_link_clicks,inline_link_click_ctr,outbound_clicks,actions,action_values,purchase_roas,video_thruplay_watched_actions,cpm,cpc,ctr';
   const fallbackInsightFields =
     'campaign_id,spend,impressions,reach,clicks,inline_link_clicks,actions,action_values,cpm,cpc,ctr';
 
@@ -1127,7 +1136,7 @@ async function fetchAccountCampaignsFromMeta(
     await mapWithConcurrency(missingDailyActiveIds, 4, async (cid) => {
       const res = await metaGraphFetch<{ data?: any[] }>(`/${cid}/insights`, {
         params: {
-          fields: 'spend,impressions,reach,clicks,inline_link_clicks,inline_link_click_ctr,actions,action_values,purchase_roas,video_thruplay_watched_actions,cpm,cpc,ctr',
+          fields: 'spend,impressions,reach,clicks,inline_link_clicks,inline_link_click_ctr,outbound_clicks,actions,action_values,purchase_roas,video_thruplay_watched_actions,cpm,cpc,ctr',
           time_increment: '1',
           time_range: customRange || dailyRange60,
           limit: '100',
@@ -1169,6 +1178,7 @@ async function fetchAccountCampaignsFromMeta(
     const reach = Number(agg.reach || 0);
     const clicks = Number(agg.clicks || 0);
     const linkClicks = Number(agg.inline_link_clicks || 0);
+    const outboundClicks = extractOutboundClicks(agg);
     const messagingConversations = pickActionCount(agg.actions, MESSAGE_ACTION_TYPES);
     const leads = pickActionCount(agg.actions, LEAD_ACTION_TYPES);
     const purchases = pickActionCount(agg.actions, PURCHASE_ACTION_TYPES);
@@ -1213,6 +1223,7 @@ async function fetchAccountCampaignsFromMeta(
       reach,
       clicks,
       linkClicks,
+      outboundClicks,
       messagingConversations,
       leads,
       purchases,
@@ -1897,7 +1908,7 @@ async function startServer() {
     const until = typeof req.body?.until === 'string' ? req.body.until : '';
 
     const baseFields =
-      'spend,impressions,reach,clicks,inline_link_clicks,inline_link_click_ctr,actions,action_values,purchase_roas,video_thruplay_watched_actions,cpm,cpc,ctr';
+      'spend,impressions,reach,clicks,inline_link_clicks,inline_link_click_ctr,outbound_clicks,actions,action_values,purchase_roas,video_thruplay_watched_actions,cpm,cpc,ctr';
     const liteFields = 'spend,impressions,reach,clicks,inline_link_clicks,actions,action_values,cpm,cpc,ctr';
     const primaryParams: Record<string, string> = {
       fields: baseFields,

@@ -1127,8 +1127,17 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                               <div className="font-mono font-semibold text-slate-900 dark:text-white">
                                 {formatCompact(cmp.reach)} reach
                               </div>
-                              <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-                                {formatCompact(cmp.impressions)} impr · {cmp.ctr.toFixed(2)}% CTR
+                              <div
+                                className="text-[11px] font-mono text-slate-500 dark:text-slate-400"
+                                title={
+                                  salesMetrics
+                                    ? `Outbound Link Clicks: ${formatNumber(salesMetrics.displayOutboundClicks)} · Link CTR: ${salesMetrics.ctrLink.toFixed(2)}%`
+                                    : undefined
+                                }
+                              >
+                                {salesMetrics
+                                  ? `${formatCompact(cmp.impressions)} impr · ${formatCompact(salesMetrics.displayOutboundClicks)} outbound`
+                                  : `${formatCompact(cmp.impressions)} impr · ${cmp.ctr.toFixed(2)}% CTR`}
                               </div>
                             </td>
                             <td className="py-3.5 px-4 text-right tabular-nums">
@@ -1214,15 +1223,17 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                                   </td>
                                   <td
                                     className="py-3.5 px-3 text-right tabular-nums whitespace-nowrap"
-                                    title={`Link CTR: ${salesMetrics.ctrLink.toFixed(2)}% · All CTR: ${salesMetrics.ctrAll.toFixed(2)}%`}
+                                    title={`All CTR: ${salesMetrics.ctrAll.toFixed(2)}% · Link CTR: ${salesMetrics.ctrLink.toFixed(2)}%`}
                                   >
                                     <div className="font-mono font-semibold text-slate-900 dark:text-white">
                                       {salesMetrics.displayCtr.toFixed(2)}%
                                     </div>
                                     <div className="text-[11px] font-mono text-slate-400 dark:text-slate-500">
-                                      {salesMetrics.isLinkCtr
-                                        ? `Link · All ${salesMetrics.ctrAll.toFixed(1)}%`
-                                        : 'All CTR'}
+                                      {!salesMetrics.isLinkCtr && salesMetrics.ctrLink > 0
+                                        ? `All · Link ${salesMetrics.ctrLink.toFixed(1)}%`
+                                        : salesMetrics.isLinkCtr
+                                          ? 'Link CTR'
+                                          : 'All CTR'}
                                     </div>
                                   </td>
                                   <td
@@ -1468,6 +1479,11 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                         <div className="mt-1 text-base font-bold text-slate-900 dark:text-white tabular-nums">
                           {formatNumber(seriesImpressions)}
                         </div>
+                        {salesMetrics && (
+                          <div className="mt-0.5 text-[11px] font-medium text-blue-600 dark:text-blue-400 tabular-nums">
+                            {formatNumber(salesMetrics.displayOutboundClicks)} outbound clicks
+                          </div>
+                        )}
                       </div>
                       <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/50 p-3.5">
                         <div className="text-xs text-slate-500 dark:text-slate-400">Reach</div>
@@ -1527,7 +1543,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
 
                         <div
                           className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/50 p-3.5"
-                          title="Meta Ads Link Click-Through Rate & All Click-Through Rate"
+                          title="Meta Ads All Click-Through Rate & Link Click-Through Rate"
                         >
                           <div className="text-xs font-medium text-slate-600 dark:text-slate-400">
                             CTR {salesMetrics.isLinkCtr ? '(Link)' : '(All)'}
@@ -1536,8 +1552,8 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                             {salesMetrics.displayCtr.toFixed(2)}%
                           </div>
                           <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                            {salesMetrics.isLinkCtr
-                              ? `All CTR: ${salesMetrics.ctrAll.toFixed(2)}%`
+                            {!salesMetrics.isLinkCtr && salesMetrics.ctrLink > 0
+                              ? `Link CTR: ${salesMetrics.ctrLink.toFixed(2)}%`
                               : `${formatCompact(selectedCampaign.clicks)} clicks`}
                           </div>
                         </div>

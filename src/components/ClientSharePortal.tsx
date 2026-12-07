@@ -683,7 +683,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
                             {salesMetrics.hasThruPlayData ? `${salesMetrics.holdRate.toFixed(1)}%` : '—'}
                           </div>
                         </div>
-                        <div title={`Link CTR: ${salesMetrics.ctrLink.toFixed(2)}% · All CTR: ${salesMetrics.ctrAll.toFixed(2)}%`}>
+                        <div title={`All CTR: ${salesMetrics.ctrAll.toFixed(2)}% · Link CTR: ${salesMetrics.ctrLink.toFixed(2)}%`}>
                           <div className="text-[9px] sm:text-[10px] uppercase tracking-wide text-slate-400 dark:text-slate-500">
                             CTR
                           </div>
@@ -721,13 +721,26 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
                       </span>
                     </div>
 
-                    <div className="mt-1 flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
+                    <div className="mt-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[11px] text-slate-500 dark:text-slate-400">
                       <span className="tabular-nums">
                         Budget: {formatCurrency(cmp.budget, currencyCode)}/{cmp.budgetType === 'daily' ? 'day' : 'total'}
                       </span>
-                      <span className="tabular-nums">
-                        {formatCompact(cmp.impressions)} impr · {cmp.ctr.toFixed(2)}% CTR
-                      </span>
+                      {salesMetrics ? (
+                        <span
+                          className="tabular-nums"
+                          title={
+                            salesMetrics.hasExactOutboundClicks
+                              ? `Outbound Link Clicks: ${formatNumber(salesMetrics.outboundClicks)} · Link Clicks: ${formatNumber(salesMetrics.linkClicks)} · Link CTR: ${salesMetrics.ctrLink.toFixed(2)}%`
+                              : `Outbound / Link Clicks: ${formatNumber(salesMetrics.linkClicks)} · Link CTR: ${salesMetrics.ctrLink.toFixed(2)}%`
+                          }
+                        >
+                          {formatCompact(cmp.impressions)} impr · {formatCompact(salesMetrics.displayOutboundClicks)} outbound
+                        </span>
+                      ) : (
+                        <span className="tabular-nums">
+                          {formatCompact(cmp.impressions)} impr · {cmp.ctr.toFixed(2)}% CTR
+                        </span>
+                      )}
                     </div>
                   </button>
                 );
@@ -818,6 +831,11 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
               <div className="font-bold text-slate-900 dark:text-white tabular-nums">
                 {formatCompact(inspectedCampaign.reach)} / {formatCompact(inspectedCampaign.impressions)}
               </div>
+              {inspectedSalesMetrics && (
+                <div className="mt-0.5 text-[11px] font-medium text-blue-600 dark:text-blue-400 tabular-nums">
+                  {formatNumber(inspectedSalesMetrics.displayOutboundClicks)} Outbound Link Clicks
+                </div>
+              )}
             </div>
             <div className="rounded-xl bg-slate-50 dark:bg-slate-800/70 p-3">
               <div className="text-xs text-slate-500 dark:text-slate-400">CPC / CTR / CPM</div>
@@ -885,9 +903,9 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
                 <div className="mt-0.5 font-bold font-mono text-slate-900 dark:text-white tabular-nums">
                   {inspectedSalesMetrics.displayCtr.toFixed(2)}%
                 </div>
-                {inspectedSalesMetrics.isLinkCtr && (
+                {!inspectedSalesMetrics.isLinkCtr && inspectedSalesMetrics.ctrLink > 0 && (
                   <div className="text-[10px] text-slate-500 dark:text-slate-400 tabular-nums">
-                    All: {inspectedSalesMetrics.ctrAll.toFixed(2)}%
+                    Link: {inspectedSalesMetrics.ctrLink.toFixed(2)}%
                   </div>
                 )}
               </div>
