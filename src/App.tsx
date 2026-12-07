@@ -43,8 +43,13 @@ import {
 import {
   type BrowserNotificationState,
   getNotificationPermissionState,
+  getViewedRequestIds,
+  isRequestReminderEnabled,
   isRequestSoundEnabled,
+  markRequestsViewed,
   playRequestAlertSound,
+  REQUEST_REMINDER_INTERVAL_MS,
+  setRequestReminderEnabled,
   setRequestSoundEnabled,
   showNativeRequestNotification,
   wireAudioUnlock,
@@ -121,12 +126,21 @@ const AdminWorkspace: React.FC = () => {
   const [dollarPurchases, setDollarPurchases] = useState<DollarPurchase[]>([]);
   const [clientRequests, setClientRequests] = useState<ClientRequest[]>([]);
   const [soundEnabled, setSoundEnabled] = useState<boolean>(() => isRequestSoundEnabled());
+  const [reminderEnabled, setReminderEnabled] = useState<boolean>(() => isRequestReminderEnabled());
+  const [viewedRequestIds, setViewedRequestIds] = useState<Set<string>>(() =>
+    getViewedRequestIds()
+  );
   const [notifPermission, setNotifPermission] = useState<BrowserNotificationState>(() =>
     getNotificationPermissionState()
   );
-  const [liveToastReq, setLiveToastReq] = useState<ClientRequest | null>(null);
+  const [liveToast, setLiveToast] = useState<{
+    req: ClientRequest;
+    isReminder: boolean;
+    unseenCount: number;
+  } | null>(null);
   const initialRequestsLoadedRef = useRef(false);
   const seenRequestIdsRef = useRef<Set<string>>(new Set());
+  const lastAlertAtRef = useRef<number>(Date.now());
   const toastTimerRef = useRef<number | null>(null);
 
   const canClients =
@@ -300,6 +314,40 @@ const AdminWorkspace: React.FC = () => {
     [visibleClientRequests]
   );
 
+  const unseenPendingRequests = useMemo(
+    () =>
+      visibleClientRequests.filter(
+        (r) => r.status === 'Pending' && !viewedRequestIds.has(r.id)
+      ),
+    [visibleClientRequests, viewedRequestIds]
+  );
+
+  // Mark currently pending requests as viewed ONLY when the user is actively
+  // viewing the Requests page in a visible browser tab / app window.
+  useEffect(() => {
+    if (!canRequests || section !== 'requests' || unseenPendingRequests.length === 0) return;
+
+    const markVisibleNow = () => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      const ids = unseenPendingRequests.map((r) => r.id);
+      const updated = markRequestsViewed(ids);
+      setViewedRequestIds(updated);
+      setLiveToast(null);
+    };
+
+    // Short delay so if a brand-new request drops in while already on the page,
+    // its initial chime fires cleanly before clearing the 5-minute reminder.
+    const timer = window.setTimeout(markVisibleNow, 1500);
+    window.addEventListener('focus', markVisibleNow);
+    document.addEventListener('visibilitychange', markVisibleNow);
+
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('focus', markVisibleNow);
+      document.removeEventListener('visibilitychange', markVisibleNow);
+    };
+  }, [canRequests, section, unseenPendingRequests]);
+
   // Real-time notification sound, vibration, OS alert & live toast when a NEW request arrives
   useEffect(() => {
     if (!canRequests) return;
@@ -307,9 +355,11 @@ const AdminWorkspace: React.FC = () => {
       visibleClientRequests.forEach((r) => seenRequestIdsRef.current.add(r.id));
       if (clientRequests.length > 0) {
         initialRequestsLoadedRef.current = true;
+        lastAlertAtRef.current = Date.now();
       } else {
         const timer = window.setTimeout(() => {
           initialRequestsLoadedRef.current = true;
+          lastAlertAtRef.current = Date.now();
         }, 1200);
         return () => window.clearTimeout(timer);
       }
@@ -337,6 +387,7 @@ const AdminWorkspace: React.FC = () => {
       ? `${amountPiece}${latest.hasPaymentProof ? 'পেমেন্ট প্রুফ সংযুক্ত আছে' : 'বিস্তারিত দেখুন'}`
       : `${amountPiece}${(latest.note || 'নতুন ক্যাম্পেইন রিকোয়েস্ট এসেছে').slice(0, 120)}`;
 
+    lastAlertAtRef.current = Date.now();
     void playRequestAlertSound();
     void showNativeRequestNotification({
       title,
@@ -345,12 +396,88 @@ const AdminWorkspace: React.FC = () => {
       onClick: () => setSection('requests'),
     });
 
-    setLiveToastReq(latest);
+    const unseenTotal = visibleClientRequests.filter(
+      (r) => r.status === 'Pending' && !viewedRequestIds.has(r.id)
+    ).length;
+    setLiveToast({ req: latest, isReminder: false, unseenCount: Math.max(1, unseenTotal) });
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = window.setTimeout(() => {
-      setLiveToastReq(null);
-    }, 12000);
-  }, [visibleClientRequests, clientRequests.length, canRequests]);
+      setLiveToast(null);
+    }, 15000);
+  }, [visibleClientRequests, clientRequests.length, canRequests, viewedRequestIds]);
+
+  // Repeat alert every 5 minutes if one or more Pending requests have NOT been seen yet
+  useEffect(() => {
+    if (!canRequests || !reminderEnabled || unseenPendingRequests.length === 0) return;
+
+    const triggerIfDue = () => {
+      if (
+        section === 'requests' &&
+        typeof document !== 'undefined' &&
+        document.visibilityState === 'visible'
+      ) {
+        return;
+      }
+      const now = Date.now();
+      if (now - lastAlertAtRef.current < REQUEST_REMINDER_INTERVAL_MS) return;
+
+      lastAlertAtRef.current = now;
+      const latest = unseenPendingRequests[0];
+      const count = unseenPendingRequests.length;
+      const isTopUp = latest.requestType === 'topup_request';
+      const title =
+        count > 1
+          ? `রিমাইন্ডার: ${count}টি নতুন রিকোয়েস্ট এখনো দেখা হয়নি!`
+          : isTopUp
+            ? `রিমাইন্ডার: Top-Up Request — ${latest.targetName}`
+            : `রিমাইন্ডার: Campaign Request — ${latest.targetName}`;
+      const body =
+        count > 1
+          ? `সর্বশেষ: ${latest.targetName} (${isTopUp ? 'Top-Up' : 'Campaign Request'})। দেখতে অ্যাপে ক্লিক করুন।`
+          : isTopUp
+            ? 'পেমেন্ট প্রুফ এখনো দেখা হয়নি। দেখতে ক্লিক করুন।'
+            : (latest.note || 'ক্যাম্পেইন রিকোয়েস্টটি এখনো দেখা হয়নি।').slice(0, 120);
+
+      void playRequestAlertSound();
+      void showNativeRequestNotification({
+        title,
+        body,
+        tag: 'khuzama-req-reminder',
+        onClick: () => setSection('requests'),
+      });
+
+      setLiveToast({ req: latest, isReminder: true, unseenCount: count });
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = window.setTimeout(() => {
+        setLiveToast(null);
+      }, 18000);
+    };
+
+    // Check every 25s using wall-clock timestamp so background tab throttling or
+    // brief device sleep never delays the 5-minute reminder indefinitely.
+    const intervalId = window.setInterval(triggerIfDue, 25_000);
+    const onWake = () => triggerIfDue();
+    document.addEventListener('visibilitychange', onWake);
+
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', onWake);
+    };
+  }, [canRequests, reminderEnabled, unseenPendingRequests, section]);
+
+  // Show unseen pending request count in the browser tab title so it's noticeable from other tabs
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const baseTitle = 'Khuzama Media — Meta Ads Account & Campaign Management';
+    if (unseenPendingRequests.length > 0) {
+      document.title = `(${unseenPendingRequests.length}) নতুন রিকোয়েস্ট! — Khuzama Media`;
+    } else {
+      document.title = baseTitle;
+    }
+    return () => {
+      document.title = baseTitle;
+    };
+  }, [unseenPendingRequests.length]);
 
   const handleToggleRequestSound = () => {
     setSoundEnabled((prev) => {
@@ -358,6 +485,22 @@ const AdminWorkspace: React.FC = () => {
       setRequestSoundEnabled(next);
       return next;
     });
+  };
+
+  const handleToggleRequestReminder = () => {
+    setReminderEnabled((prev) => {
+      const next = !prev;
+      setRequestReminderEnabled(next);
+      return next;
+    });
+  };
+
+  const handleMarkUnseenAsSeen = () => {
+    const ids = unseenPendingRequests.map((r) => r.id);
+    if (ids.length > 0) {
+      setViewedRequestIds(markRequestsViewed(ids));
+    }
+    setLiveToast(null);
   };
 
   const unreadNotifications = useMemo(
@@ -940,6 +1083,8 @@ const AdminWorkspace: React.FC = () => {
                     searchQuery={searchQuery}
                     soundEnabled={soundEnabled}
                     onToggleSound={handleToggleRequestSound}
+                    reminderEnabled={reminderEnabled}
+                    onToggleReminder={handleToggleRequestReminder}
                     notifPermission={notifPermission}
                     onNotifPermissionChange={setNotifPermission}
                     onNavigate={handleNavigate}
@@ -980,22 +1125,28 @@ const AdminWorkspace: React.FC = () => {
         </div>
       </div>
 
-      {/* Live Incoming Client Request Toast Popup */}
-      {liveToastReq && (
+      {/* Live Incoming / 5-Min Reminder Client Request Toast Popup */}
+      {liveToast && (
         <div
           role="status"
           aria-live="assertive"
-          className="fixed bottom-4 left-4 right-4 sm:left-auto sm:right-5 sm:top-20 sm:bottom-auto z-50 sm:w-96 rounded-2xl border border-[#1668C4]/40 dark:border-sky-400/40 bg-white dark:bg-[#0f1c33] p-4 shadow-2xl"
+          className={`fixed bottom-4 left-4 right-4 sm:left-auto sm:right-5 sm:top-20 sm:bottom-auto z-50 sm:w-96 rounded-2xl border bg-white dark:bg-[#0f1c33] p-4 shadow-2xl ${
+            liveToast.isReminder
+              ? 'border-amber-400/70 dark:border-amber-400/50'
+              : 'border-[#1668C4]/40 dark:border-sky-400/40'
+          }`}
         >
           <div className="flex items-start gap-3">
             <div
               className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ${
-                liveToastReq.requestType === 'topup_request'
-                  ? 'bg-[#E6F1FC] dark:bg-sky-500/20 text-[#1668C4] dark:text-sky-300'
-                  : 'bg-indigo-50 dark:bg-indigo-500/20 text-indigo-600 dark:text-indigo-300'
+                liveToast.isReminder
+                  ? 'bg-amber-100 dark:bg-amber-500/20 text-amber-700 dark:text-amber-300'
+                  : liveToast.req.requestType === 'topup_request'
+                    ? 'bg-[#E6F1FC] dark:bg-sky-500/20 text-[#1668C4] dark:text-sky-300'
+                    : 'bg-indigo-50 dark:bg-indigo-500/20 text-indigo-600 dark:text-indigo-300'
               }`}
             >
-              {liveToastReq.requestType === 'topup_request' ? (
+              {liveToast.req.requestType === 'topup_request' ? (
                 <Wallet className="h-5 w-5" />
               ) : (
                 <Megaphone className="h-5 w-5" />
@@ -1003,14 +1154,22 @@ const AdminWorkspace: React.FC = () => {
             </div>
             <div className="min-w-0 flex-1">
               <div className="flex items-start justify-between gap-2">
-                <p className="text-xs font-bold uppercase tracking-wider text-[#1668C4] dark:text-sky-300">
-                  {liveToastReq.requestType === 'topup_request'
-                    ? 'নতুন Top-Up Request!'
-                    : 'নতুন Campaign Request!'}
+                <p
+                  className={`text-xs font-bold uppercase tracking-wider ${
+                    liveToast.isReminder
+                      ? 'text-amber-700 dark:text-amber-300'
+                      : 'text-[#1668C4] dark:text-sky-300'
+                  }`}
+                >
+                  {liveToast.isReminder
+                    ? `রিমাইন্ডার (${liveToast.unseenCount}টি দেখা হয়নি)`
+                    : liveToast.req.requestType === 'topup_request'
+                      ? 'নতুন Top-Up Request!'
+                      : 'নতুন Campaign Request!'}
                 </p>
                 <button
                   type="button"
-                  onClick={() => setLiveToastReq(null)}
+                  onClick={() => setLiveToast(null)}
                   className="text-slate-400 hover:text-slate-700 dark:hover:text-white"
                   aria-label="Dismiss notification"
                 >
@@ -1018,22 +1177,27 @@ const AdminWorkspace: React.FC = () => {
                 </button>
               </div>
               <p className="mt-0.5 text-sm font-bold text-slate-900 dark:text-white truncate">
-                {liveToastReq.targetName}
+                {liveToast.req.targetName}
               </p>
               <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-300 line-clamp-2">
-                {typeof liveToastReq.requestedAmount === 'number'
-                  ? `${liveToastReq.amountCurrency === 'USD' ? '$' : '৳'}${liveToastReq.requestedAmount.toLocaleString()} · `
+                {typeof liveToast.req.requestedAmount === 'number'
+                  ? `${liveToast.req.amountCurrency === 'USD' ? '$' : '৳'}${liveToast.req.requestedAmount.toLocaleString()} · `
                   : ''}
-                {liveToastReq.note ||
-                  (liveToastReq.hasPaymentProof
+                {liveToast.req.note ||
+                  (liveToast.req.hasPaymentProof
                     ? 'পেমেন্ট প্রুফ স্ক্রিনশট পাঠানো হয়েছে।'
                     : 'বিস্তারিত দেখতে ক্লিক করুন।')}
               </p>
+              {reminderEnabled && (
+                <p className="mt-1 text-[10px] text-slate-400 dark:text-slate-400">
+                  না দেখা পর্যন্ত প্রতি ৫ মিনিট পর পর নোটিফিকেশন বাজবে
+                </p>
+              )}
               <div className="mt-2.5 flex items-center gap-2">
                 <button
                   type="button"
                   onClick={() => {
-                    setLiveToastReq(null);
+                    setLiveToast(null);
                     handleNavigate('requests');
                   }}
                   className="rounded-lg bg-[#1668C4] hover:bg-[#1256a3] px-3 py-1.5 text-xs font-bold text-white transition-colors cursor-pointer"
@@ -1042,10 +1206,10 @@ const AdminWorkspace: React.FC = () => {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setLiveToastReq(null)}
-                  className="rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-white"
+                  onClick={handleMarkUnseenAsSeen}
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white cursor-pointer"
                 >
-                  Dismiss
+                  Mark Seen
                 </button>
               </div>
             </div>

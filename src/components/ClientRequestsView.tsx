@@ -39,6 +39,8 @@ interface ClientRequestsViewProps {
   searchQuery: string;
   soundEnabled: boolean;
   onToggleSound: () => void;
+  reminderEnabled?: boolean;
+  onToggleReminder?: () => void;
   notifPermission: BrowserNotificationState;
   onNotifPermissionChange: (state: BrowserNotificationState) => void;
   onNavigate: (section: AdminSection, opts?: { accountId?: string; pageId?: string }) => void;
@@ -75,6 +77,8 @@ export const ClientRequestsView: React.FC<ClientRequestsViewProps> = ({
   searchQuery,
   soundEnabled,
   onToggleSound,
+  reminderEnabled = true,
+  onToggleReminder,
   notifPermission,
   onNotifPermissionChange,
   onNavigate,
@@ -272,6 +276,22 @@ export const ClientRequestsView: React.FC<ClientRequestsViewProps> = ({
             {soundEnabled ? <Volume2 className="h-3.5 w-3.5" /> : <VolumeX className="h-3.5 w-3.5" />}
             {soundEnabled ? 'Sound On' : 'Sound Off'}
           </button>
+
+          {onToggleReminder && (
+            <button
+              type="button"
+              onClick={onToggleReminder}
+              title="কেউ রিকোয়েস্ট না দেখলে প্রতি ৫ মিনিট পর পর আবার নোটিফিকেশন বাজবে"
+              className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition-colors cursor-pointer ${
+                reminderEnabled
+                  ? 'border-amber-200 dark:border-amber-700/60 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300'
+                  : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111a2e] text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              <Clock className="h-3.5 w-3.5" />
+              {reminderEnabled ? '5m Repeat: On' : '5m Repeat: Off'}
+            </button>
+          )}
 
           <button
             type="button"

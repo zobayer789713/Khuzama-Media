@@ -1,4 +1,8 @@
 const SOUND_PREF_KEY = 'khuzama_request_sound_enabled_v1';
+const REMINDER_PREF_KEY = 'khuzama_request_reminder_5m_v1';
+const VIEWED_REQUESTS_KEY = 'khuzama_viewed_request_ids_v1';
+
+export const REQUEST_REMINDER_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
 
 export type BrowserNotificationState = 'granted' | 'denied' | 'default' | 'unsupported';
 
@@ -58,6 +62,61 @@ export function setRequestSoundEnabled(enabled: boolean): void {
   } catch {
     // Ignore storage quota errors
   }
+}
+
+export function isRequestReminderEnabled(): boolean {
+  if (typeof window === 'undefined') return true;
+  try {
+    const raw = window.localStorage.getItem(REMINDER_PREF_KEY);
+    if (raw === '0') return false;
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+export function setRequestReminderEnabled(enabled: boolean): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(REMINDER_PREF_KEY, enabled ? '1' : '0');
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function getViewedRequestIds(): Set<string> {
+  if (typeof window === 'undefined') return new Set();
+  try {
+    const raw = window.localStorage.getItem(VIEWED_REQUESTS_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(parsed.filter((item): item is string => typeof item === 'string'));
+  } catch {
+    return new Set();
+  }
+}
+
+export function markRequestsViewed(ids: string[]): Set<string> {
+  const current = Array.from(getViewedRequestIds());
+  const nextSet = new Set(current);
+  let changed = false;
+  for (const id of ids) {
+    if (id && !nextSet.has(id)) {
+      nextSet.add(id);
+      changed = true;
+    }
+  }
+  if (changed && typeof window !== 'undefined') {
+    try {
+      const capped = Array.from(nextSet).slice(-150);
+      window.localStorage.setItem(VIEWED_REQUESTS_KEY, JSON.stringify(capped));
+      return new Set(capped);
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+  return nextSet;
 }
 
 /**
