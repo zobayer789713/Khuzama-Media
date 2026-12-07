@@ -210,9 +210,11 @@ function buildShortName(raw: string): string {
 }
 
 /**
- * Dynamically overrides the active web app manifest while viewing a private
- * client share link (`?share=<token>`) so installing the app from that page
- * pins the client's isolated Ad Account Overview or Campaign Report directly.
+ * Updates document title and iOS web-app title while viewing a private client
+ * share link (`?share=<token>`). Keeps the real HTTPS `/manifest.webmanifest`
+ * untouched so Chromium (Android Chrome / Desktop Chrome & Edge) reliably fires
+ * the native 1-click `beforeinstallprompt` WebAPK install dialog; standalone
+ * launches automatically restore the client's saved share token via localStorage.
  */
 export function applyDynamicShareManifest(params: {
   token: string;
@@ -223,49 +225,10 @@ export function applyDynamicShareManifest(params: {
     return () => {};
   }
 
-  const origin = window.location.origin;
-  const encodedToken = encodeURIComponent(params.token);
-  const startUrl = `${origin}/?share=${encodedToken}`;
   const cleanTarget = params.targetName.trim() || 'Client Report';
   const manifestName = `${cleanTarget} — Khuzama`;
   const shortName = buildShortName(cleanTarget);
 
-  const manifestData = {
-    id: `/?share=${encodedToken}`,
-    name: manifestName,
-    short_name: shortName,
-    description: params.description,
-    start_url: startUrl,
-    scope: `${origin}/`,
-    display: 'standalone',
-    theme_color: '#1668C4',
-    background_color: '#eef3f9',
-    icons: [
-      {
-        src: `${origin}/pwa-192x192.png`,
-        sizes: '192x192',
-        type: 'image/png',
-        purpose: 'any',
-      },
-      {
-        src: `${origin}/pwa-512x512.png`,
-        sizes: '512x512',
-        type: 'image/png',
-        purpose: 'any',
-      },
-      {
-        src: `${origin}/pwa-maskable-512x512.png`,
-        sizes: '512x512',
-        type: 'image/png',
-        purpose: 'maskable',
-      },
-    ],
-  };
-
-  let blobUrl: string | null = null;
-  let linkEl = document.querySelector<HTMLLinkElement>('link[rel="manifest"]');
-  const createdLink = !linkEl;
-  const previousHref = linkEl?.getAttribute('href') ?? null;
   const previousTitle = document.title;
   const appleTitleMeta = document.querySelector<HTMLMetaElement>(
     'meta[name="apple-mobile-web-app-title"]'
@@ -273,24 +236,12 @@ export function applyDynamicShareManifest(params: {
   const previousAppleTitle = appleTitleMeta?.getAttribute('content') ?? null;
 
   try {
-    const blob = new Blob([JSON.stringify(manifestData)], {
-      type: 'application/manifest+json',
-    });
-    blobUrl = URL.createObjectURL(blob);
-
-    if (!linkEl) {
-      linkEl = document.createElement('link');
-      linkEl.rel = 'manifest';
-      document.head.appendChild(linkEl);
-    }
-    linkEl.href = blobUrl;
-
     document.title = manifestName;
     if (appleTitleMeta) {
       appleTitleMeta.setAttribute('content', shortName);
     }
   } catch {
-    // Silently keep default manifest if browser blocks Blob manifest creation
+    // Ignore title update errors
   }
 
   return () => {
@@ -298,16 +249,6 @@ export function applyDynamicShareManifest(params: {
       document.title = previousTitle;
       if (appleTitleMeta && previousAppleTitle !== null) {
         appleTitleMeta.setAttribute('content', previousAppleTitle);
-      }
-      if (linkEl) {
-        if (createdLink) {
-          linkEl.remove();
-        } else if (previousHref !== null) {
-          linkEl.setAttribute('href', previousHref);
-        }
-      }
-      if (blobUrl) {
-        URL.revokeObjectURL(blobUrl);
       }
     } catch {
       // Ignore cleanup failures
