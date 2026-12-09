@@ -52,6 +52,9 @@ export interface DailyPoint {
   results: number;
   linkClicks?: number;
   outboundClicks?: number;
+  purchases?: number;
+  messagingConversations?: number;
+  leads?: number;
   purchaseValue?: number;
   video3sViews?: number;
   videoThruPlays?: number;

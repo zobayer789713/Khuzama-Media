@@ -289,13 +289,13 @@ service cloud.firestore {
         isOptionalString(data, 'metaCampaignId', 80) &&
         data.campaignName is string && data.campaignName.size() >= 1 && data.campaignName.size() <= 200 &&
         isOptionalString(data, 'thumbnailUrl', 2000) &&
-        (!('thumbnailUrl' in data) || data.thumbnailUrl == null || data.thumbnailUrl == '' || data.thumbnailUrl.matches('^https://.*')) &&
+        (!('thumbnailUrl' in data) || data.thumbnailUrl == null || data.thumbnailUrl == '' || data.thumbnailUrl.matches('^https?://.*')) &&
         data.status in ['Active', 'Paused', 'Completed'] &&
         data.objective is string && data.objective.size() >= 1 && data.objective.size() <= 100 &&
         isOptionalString(data, 'destinationType', 60) &&
         isOptionalString(data, 'optimizationGoal', 60) &&
         data.budget is number && data.budget >= 0 &&
-        (!('budgetType' in data) || data.budgetType in ['daily', 'lifetime']) &&
+        (!('budgetType' in data) || data.budgetType == null || data.budgetType in ['daily', 'lifetime']) &&
         data.amountSpent is number && data.amountSpent >= 0 &&
         data.impressions is number && data.impressions >= 0 &&
         data.reach is number && data.reach >= 0 &&

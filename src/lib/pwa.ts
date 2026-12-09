@@ -7,6 +7,11 @@ interface BeforeInstallPromptEvent extends Event {
 
 export type DevicePlatform = 'ios' | 'android' | 'desktop';
 
+export interface InAppBrowserInfo {
+  isInApp: boolean;
+  appLabel: string | null;
+}
+
 interface StoredShareInstall {
   token: string;
   label?: string;
@@ -27,6 +32,7 @@ declare global {
 let deferredPromptStore: BeforeInstallPromptEvent | null = null;
 let installedStore = false;
 let alreadyInstalledOnDeviceStore = false;
+let swReadyStore = false;
 let initialized = false;
 const listeners = new Set<() => void>();
 
@@ -62,6 +68,43 @@ export function detectIsInIframe(): boolean {
   }
 }
 
+export function detectInAppBrowser(): InAppBrowserInfo {
+  if (typeof window === 'undefined') return { isInApp: false, appLabel: null };
+  const ua = window.navigator.userAgent || '';
+  if (/WhatsApp/i.test(ua)) return { isInApp: true, appLabel: 'WhatsApp' };
+  if (/FB_IAB|FBAN|FBAV|Messenger/i.test(ua)) {
+    return { isInApp: true, appLabel: 'Facebook / Messenger' };
+  }
+  if (/Instagram/i.test(ua)) return { isInApp: true, appLabel: 'Instagram' };
+  if (/Telegram/i.test(ua)) return { isInApp: true, appLabel: 'Telegram' };
+  if (/\bLine\//i.test(ua)) return { isInApp: true, appLabel: 'LINE' };
+  if (/; wv\)/i.test(ua) && /Android/i.test(ua)) {
+    return { isInApp: true, appLabel: 'In-App Browser' };
+  }
+  return { isInApp: false, appLabel: null };
+}
+
+export function getAndroidChromeIntentUrl(targetUrl: string): string | null {
+  try {
+    const parsed = new URL(targetUrl);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    const hostAndPath = `${parsed.host}${parsed.pathname}${parsed.search}${parsed.hash}`;
+    const scheme = parsed.protocol.replace(':', '');
+    return `intent://${hostAndPath}#Intent;scheme=${scheme};package=com.android.chrome;S.browser_fallback_url=${encodeURIComponent(
+      targetUrl
+    )};end`;
+  } catch {
+    return null;
+  }
+}
+
+export function markSWReady(): void {
+  if (!swReadyStore) {
+    swReadyStore = true;
+    notifyListeners();
+  }
+}
+
 export function initPWAListeners(): void {
   if (initialized || typeof window === 'undefined') return;
   initialized = true;
@@ -87,6 +130,32 @@ export function initPWAListeners(): void {
     window.__khuzamaInstallPrompt = null;
     notifyListeners();
   });
+
+  if ('serviceWorker' in window.navigator) {
+    if (window.navigator.serviceWorker.controller) {
+      swReadyStore = true;
+    }
+    window.navigator.serviceWorker.addEventListener('controllerchange', () => {
+      markSWReady();
+    });
+    window.navigator.serviceWorker
+      .getRegistration('/')
+      .then((reg) => {
+        if (reg?.active) {
+          markSWReady();
+        }
+      })
+      .catch(() => {
+        // Ignore registration check errors
+      });
+    window.navigator.serviceWorker.ready
+      .then(() => {
+        markSWReady();
+      })
+      .catch(() => {
+        // Ignore SW readiness check errors in restricted contexts
+      });
+  }
 
   // Best-effort check on Android Chrome whether the PWA/WebAPK is already installed
   const navWithRelated = window.navigator as Navigator & {
@@ -133,6 +202,7 @@ export function usePWAInstall() {
   const [, setTick] = useState(0);
   const [platform] = useState<DevicePlatform>(() => detectDevicePlatform());
   const [isInIframe] = useState<boolean>(() => detectIsInIframe());
+  const [inAppBrowser] = useState<InAppBrowserInfo>(() => detectInAppBrowser());
 
   useEffect(() => {
     initPWAListeners();
@@ -149,7 +219,8 @@ export function usePWAInstall() {
   }, []);
 
   const install = async (): Promise<'accepted' | 'dismissed' | 'unavailable'> => {
-    const promptEvent = deferredPromptStore || (typeof window !== 'undefined' ? window.__khuzamaInstallPrompt || null : null);
+    const promptEvent =
+      deferredPromptStore || (typeof window !== 'undefined' ? window.__khuzamaInstallPrompt || null : null);
     if (!promptEvent) return 'unavailable';
     try {
       await promptEvent.prompt();
@@ -180,6 +251,8 @@ export function usePWAInstall() {
     isInstallable: hasPrompt,
     isInstalled: installedStore,
     alreadyInstalledOnDevice: alreadyInstalledOnDeviceStore,
+    swReady: swReadyStore,
+    inAppBrowser,
     isIOS: platform === 'ios',
     isAndroid: platform === 'android',
     isDesktop: platform === 'desktop',

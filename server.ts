@@ -787,6 +787,71 @@ async function fetchMetaInsightsWithFallback(
   return { rows: [], failedError: lastError };
 }
 
+function resolveAccurateCampaignResultCount(params: {
+  objective?: string;
+  destinationType?: string;
+  optimizationGoal?: string;
+  campaignName?: string;
+  purchases: number;
+  messagingConversations: number;
+  leads: number;
+  linkClicks: number;
+  clicks: number;
+}): number {
+  const obj = (params.objective || '').toUpperCase();
+  const dest = (params.destinationType || '').toUpperCase();
+  const optGoal = (params.optimizationGoal || '').toUpperCase();
+  const name = (params.campaignName || '').toLowerCase();
+  const purchases = Math.max(0, Number(params.purchases || 0));
+  const msgs = Math.max(0, Number(params.messagingConversations || 0));
+  const leads = Math.max(0, Number(params.leads || 0));
+
+  const isExplicitMsgDest =
+    dest.includes('MESSAG') ||
+    dest.includes('WHATSAPP') ||
+    dest.includes('INSTAGRAM_DIRECT') ||
+    dest.includes('DIRECT') ||
+    optGoal === 'CONVERSATIONS' ||
+    optGoal === 'MESSAGING_PURCHASE_CONVERSION' ||
+    obj.includes('MESSAG') ||
+    obj.includes('INBOX');
+
+  const isExplicitWebsiteDest =
+    dest === 'WEBSITE' ||
+    dest === 'SHOP_AND_WEBSITE' ||
+    dest === 'APP' ||
+    optGoal === 'OFFSITE_CONVERSIONS' ||
+    optGoal === 'VALUE' ||
+    obj === 'CONVERSIONS' ||
+    obj === 'PRODUCT_CATALOG_SALES';
+
+  if (isExplicitMsgDest && !isExplicitWebsiteDest) return msgs;
+  if (isExplicitWebsiteDest && !isExplicitMsgDest) {
+    if (purchases > 0 || msgs === 0) return purchases;
+    return msgs;
+  }
+  if (msgs > 0 && purchases === 0) return msgs;
+  if (purchases > 0 && msgs === 0) return purchases;
+  if (msgs > 0 && purchases > 0) {
+    const nameLooksWeb = /\b(web|website|site|pixel|catalog|cart|checkout|landing|shop|ecom)\b/.test(name);
+    const nameLooksMsg = /\b(msg|message|messages|inbox|whatsapp|wa|chat|dm)\b/.test(name);
+    if (nameLooksMsg && !nameLooksWeb) return msgs;
+    if (nameLooksWeb && !nameLooksMsg) return purchases;
+    return msgs >= purchases ? msgs : purchases;
+  }
+  if (leads > 0 || obj.includes('LEAD')) return leads;
+  if (
+    obj.includes('SALES') ||
+    obj.includes('CONVERSION') ||
+    obj.includes('PURCHASE') ||
+    obj.includes('CATALOG') ||
+    obj.includes('ENGAGEMENT')
+  ) {
+    return 0;
+  }
+  return Math.max(0, Number(params.linkClicks || 0) || Number(params.clicks || 0));
+}
+
 function mapRawDailyRow(row: any) {
   const rowMsgs = pickActionCount(row.actions, MESSAGE_ACTION_TYPES);
   const rowLeads = pickActionCount(row.actions, LEAD_ACTION_TYPES);
@@ -796,7 +861,7 @@ function mapRawDailyRow(row: any) {
   const rowOutboundClicks = extractOutboundClicks(row);
   const rowVideo3s = extractVideo3sViews(row);
   const rowThruPlays = extractVideoThruPlays(row);
-  const rowResults = rowMsgs + rowLeads + rowPurch || rowLinkClicks || Number(row.clicks || 0);
+  const rowResults = rowMsgs + rowLeads + rowPurch;
   const point: {
     date: string;
     spend: number;
@@ -804,6 +869,9 @@ function mapRawDailyRow(row: any) {
     reach: number;
     clicks: number;
     results: number;
+    purchases: number;
+    messagingConversations: number;
+    leads: number;
     linkClicks?: number;
     outboundClicks?: number;
     purchaseValue?: number;
@@ -816,6 +884,9 @@ function mapRawDailyRow(row: any) {
     reach: Number(row.reach || 0),
     clicks: Number(row.clicks || 0),
     results: rowResults,
+    purchases: rowPurch,
+    messagingConversations: rowMsgs,
+    leads: rowLeads,
   };
   if (rowLinkClicks > 0) point.linkClicks = rowLinkClicks;
   if (rowOutboundClicks > 0) point.outboundClicks = rowOutboundClicks;
@@ -827,23 +898,34 @@ function mapRawDailyRow(row: any) {
 
 async function fetchAccountCampaignsFromMeta(
   cleanId: string,
-  options: { datePreset?: string; since?: string; until?: string; currency?: string; timezoneName?: string } = {}
+  options: {
+    datePreset?: string;
+    since?: string;
+    until?: string;
+    currency?: string;
+    timezoneName?: string;
+    targetMetaPageId?: string;
+    targetPageName?: string;
+  } = {}
 ) {
   const datePreset = options.datePreset || 'maximum';
   const since = options.since || '';
   const until = options.until || '';
   const currency = options.currency || 'USD';
   const timezoneName = options.timezoneName || DEFAULT_META_TIMEZONE;
+  const targetMetaPageId = (options.targetMetaPageId || '').trim();
+  const targetPageName = (options.targetPageName || '').trim();
+  const hasPageScope = Boolean(targetMetaPageId || targetPageName);
 
   // Try full creative payload first; automatically downgrade nested fields if Meta hits payload-size error (code 1)
   const campaignFieldTiers = [
     {
-      limit: '40',
+      limit: '50',
       fields:
         'id,name,status,effective_status,objective,daily_budget,lifetime_budget,start_time,stop_time,promoted_object,adsets.limit(5){promoted_object,start_time,end_time,optimization_goal,destination_type},ads.limit(2){status,effective_status,creative{id,actor_id,image_url,thumbnail_url,object_story_spec,effective_object_story_id}}',
     },
     {
-      limit: '40',
+      limit: '50',
       fields:
         'id,name,status,effective_status,objective,daily_budget,lifetime_budget,start_time,stop_time,promoted_object,adsets.limit(5){promoted_object,start_time,end_time,optimization_goal,destination_type},ads.limit(2){status,effective_status,creative{id,actor_id,image_url,thumbnail_url,effective_object_story_id}}',
     },
@@ -857,12 +939,42 @@ async function fetchAccountCampaignsFromMeta(
   const rawCampaigns: RawMetaCampaign[] = [];
   let campaignsLoaded = false;
   let lastCampaignErr: any = null;
+  const activeFilter = JSON.stringify([
+    { field: 'effective_status', operator: 'IN', value: ['ACTIVE', 'IN_PROCESS', 'WITH_ISSUES'] },
+  ]);
 
   for (const tier of campaignFieldTiers) {
     rawCampaigns.length = 0;
-    let afterCursor: string | undefined;
+    const seenCampaignIds = new Set<string>();
     try {
-      for (let pageIdx = 0; pageIdx < 8; pageIdx++) {
+      // 1. Always fetch all Active / delivering campaigns first so they are never omitted on huge accounts
+      let activeCursor: string | undefined;
+      for (let pageIdx = 0; pageIdx < 4; pageIdx++) {
+        const activeRes = await metaGraphFetch<{
+          data?: RawMetaCampaign[];
+          paging?: { cursors?: { after?: string }; next?: string };
+        }>(`/act_${cleanId}/campaigns`, {
+          params: {
+            fields: tier.fields,
+            filtering: activeFilter,
+            limit: tier.limit,
+            ...(activeCursor ? { after: activeCursor } : {}),
+          },
+        });
+        for (const c of activeRes.data || []) {
+          if (c?.id && !seenCampaignIds.has(c.id)) {
+            seenCampaignIds.add(c.id);
+            rawCampaigns.push(c);
+          }
+        }
+        const nextAfter = activeRes.paging?.next ? activeRes.paging?.cursors?.after : undefined;
+        if (!nextAfter) break;
+        activeCursor = nextAfter;
+      }
+
+      // 2. Fetch full campaign history (up to 15 pages = 750 campaigns)
+      let afterCursor: string | undefined;
+      for (let pageIdx = 0; pageIdx < 15; pageIdx++) {
         const campaignsRes = await metaGraphFetch<{
           data?: RawMetaCampaign[];
           paging?: { cursors?: { after?: string }; next?: string };
@@ -873,8 +985,11 @@ async function fetchAccountCampaignsFromMeta(
             ...(afterCursor ? { after: afterCursor } : {}),
           },
         });
-        if (Array.isArray(campaignsRes.data)) {
-          rawCampaigns.push(...campaignsRes.data);
+        for (const c of campaignsRes.data || []) {
+          if (c?.id && !seenCampaignIds.has(c.id)) {
+            seenCampaignIds.add(c.id);
+            rawCampaigns.push(c);
+          }
         }
         const nextAfter = campaignsRes.paging?.next ? campaignsRes.paging?.cursors?.after : undefined;
         if (!nextAfter) break;
@@ -924,27 +1039,42 @@ async function fetchAccountCampaignsFromMeta(
   };
   applyInclusiveDateRangeParams(noUnifiedAggParams, { datePreset, since, until, timeZone: timezoneName });
 
-  const liteAggParams: Record<string, string> = {
-    level: 'campaign',
-    fields: fallbackInsightFields,
-    limit: '500',
-  };
-  applyInclusiveDateRangeParams(liteAggParams, { datePreset, since, until, timeZone: timezoneName });
-
-  const aggVariants: Array<Record<string, string>> = [primaryAggParams, noUnifiedAggParams, liteAggParams];
-  if (!since && !until) {
+  const aggVariants: Array<Record<string, string>> = [primaryAggParams, noUnifiedAggParams];
+  if (!since && !until && datePreset === 'maximum') {
+    const range1095 = JSON.stringify(buildInclusiveTimeRange(1095, timezoneName));
+    const range365 = JSON.stringify(buildInclusiveTimeRange(365, timezoneName));
+    const range179 = JSON.stringify(buildInclusiveTimeRange(179, timezoneName));
     aggVariants.push(
+      // Preserve full sales/video fields using 36-month & 12-month windows if Meta v21 rejects 'maximum'
       {
         level: 'campaign',
         fields: insightFields,
         use_unified_attribution_setting: 'true',
-        time_range: JSON.stringify(buildInclusiveTimeRange(179, timezoneName)),
+        time_range: range1095,
         limit: '500',
       },
       {
         level: 'campaign',
         fields: insightFields,
-        time_range: JSON.stringify(buildInclusiveTimeRange(179, timezoneName)),
+        time_range: range1095,
+        limit: '500',
+      },
+      {
+        level: 'campaign',
+        fields: insightFields,
+        time_range: range365,
+        limit: '500',
+      },
+      {
+        level: 'campaign',
+        fields: insightFields,
+        time_range: range179,
+        limit: '500',
+      },
+      {
+        level: 'campaign',
+        fields: fallbackInsightFields,
+        time_range: range179,
         limit: '500',
       },
       {
@@ -954,6 +1084,14 @@ async function fetchAccountCampaignsFromMeta(
         limit: '500',
       }
     );
+  } else {
+    const liteAggParams: Record<string, string> = {
+      level: 'campaign',
+      fields: fallbackInsightFields,
+      limit: '500',
+    };
+    applyInclusiveDateRangeParams(liteAggParams, { datePreset, since, until, timeZone: timezoneName });
+    aggVariants.push(liteAggParams);
   }
 
   const dailyRange60 = JSON.stringify(buildInclusiveTimeRange(59, timezoneName));
@@ -1012,9 +1150,9 @@ async function fetchAccountCampaignsFromMeta(
 
   const pagesMap = new Map<string, { metaPageId: string; pageName: string; profileImageUrl: string }>();
 
-  // Fetch Facebook Pages + Bulk account-level campaign aggregates + Bulk daily breakdown in parallel (just a handful of API calls!)
-  const [, bulkAggResult, bulkDailyResult] = await Promise.all([
-    mapWithConcurrency(Array.from(pageIdSet), 6, async (pId) => {
+  const fetchPagesMetadata = async (pageIds: string[]) => {
+    await mapWithConcurrency(pageIds, 6, async (pId) => {
+      if (!pId || pId === 'unassigned') return;
       try {
         const p = await metaGraphFetch<{
           id: string;
@@ -1036,16 +1174,78 @@ async function fetchAccountCampaignsFromMeta(
           profileImageUrl: '',
         });
       }
-    }),
-    rawCampaigns.length > 0
-      ? fetchMetaInsightsWithFallback(`/act_${cleanId}/insights`, aggVariants, 6)
-      : Promise.resolve({ rows: [], failedError: null }),
-    rawCampaigns.length > 0
-      ? fetchMetaInsightsWithFallback(`/act_${cleanId}/insights`, dailyVariants, 8)
-      : Promise.resolve({ rows: [], failedError: null }),
-  ]);
+    });
+  };
 
-  if (bulkAggResult.failedError && bulkDailyResult.failedError && rawCampaigns.length > 0) {
+  let scopedRawCampaigns = rawCampaigns;
+  let bulkAggResult: { rows: any[]; failedError: any | null } = { rows: [], failedError: null };
+  let bulkDailyResult: { rows: any[]; failedError: any | null } = { rows: [], failedError: null };
+
+  if (hasPageScope) {
+    const matchedPageIds = new Set<string>();
+    if (targetMetaPageId) {
+      const hasDirectIdMatches = rawCampaigns.some((c) => campaignPageMap.get(c.id) === targetMetaPageId);
+      if (hasDirectIdMatches) {
+        matchedPageIds.add(targetMetaPageId);
+        if (targetMetaPageId !== 'unassigned') {
+          await fetchPagesMetadata([targetMetaPageId]);
+        }
+      }
+    }
+
+    if (matchedPageIds.size === 0 && targetPageName) {
+      await fetchPagesMetadata(Array.from(pageIdSet));
+      const normTarget = targetPageName.toLowerCase();
+      for (const [pId, meta] of pagesMap.entries()) {
+        if (meta.pageName.trim().toLowerCase() === normTarget) {
+          matchedPageIds.add(pId);
+        }
+      }
+    }
+
+    scopedRawCampaigns =
+      matchedPageIds.size > 0
+        ? rawCampaigns.filter((c) => matchedPageIds.has(campaignPageMap.get(c.id) || 'unassigned'))
+        : [];
+
+    if (scopedRawCampaigns.length > 0) {
+      const scopedCampaignIds = scopedRawCampaigns.map((c) => c.id);
+      const canFilterInsights = scopedCampaignIds.length <= 50;
+      const campaignFilterParam = canFilterInsights
+        ? JSON.stringify([{ field: 'campaign.id', operator: 'IN', value: scopedCampaignIds }])
+        : '';
+
+      const scopedAggVariants = campaignFilterParam
+        ? aggVariants.map((v) => ({ ...v, filtering: campaignFilterParam }))
+        : aggVariants;
+      const scopedDailyVariants = campaignFilterParam
+        ? dailyVariants.map((v) => ({ ...v, filtering: campaignFilterParam }))
+        : dailyVariants;
+      const insightsPageCap = canFilterInsights ? 5 : 15;
+
+      const [aggRes, dailyRes] = await Promise.all([
+        fetchMetaInsightsWithFallback(`/act_${cleanId}/insights`, scopedAggVariants, insightsPageCap),
+        fetchMetaInsightsWithFallback(`/act_${cleanId}/insights`, scopedDailyVariants, insightsPageCap),
+      ]);
+      bulkAggResult = aggRes;
+      bulkDailyResult = dailyRes;
+    }
+  } else {
+    // Full account pull: fetch Facebook Pages + Bulk account-level campaign aggregates + Bulk daily breakdown in parallel
+    const [, aggRes, dailyRes] = await Promise.all([
+      fetchPagesMetadata(Array.from(pageIdSet)),
+      rawCampaigns.length > 0
+        ? fetchMetaInsightsWithFallback(`/act_${cleanId}/insights`, aggVariants, 15)
+        : Promise.resolve({ rows: [], failedError: null }),
+      rawCampaigns.length > 0
+        ? fetchMetaInsightsWithFallback(`/act_${cleanId}/insights`, dailyVariants, 15)
+        : Promise.resolve({ rows: [], failedError: null }),
+    ]);
+    bulkAggResult = aggRes;
+    bulkDailyResult = dailyRes;
+  }
+
+  if (bulkAggResult.failedError && bulkDailyResult.failedError && scopedRawCampaigns.length > 0) {
     throw bulkAggResult.failedError;
   }
 
@@ -1075,7 +1275,7 @@ async function fetchAccountCampaignsFromMeta(
   const thumbByCampaignId = new Map<string, string>();
   const upgradeQueue: Array<{ campaignId: string; creativeId: string; storyId: string; hasThumb: boolean }> = [];
 
-  for (const c of rawCampaigns) {
+  for (const c of scopedRawCampaigns) {
     const media = extractCampaignCreativeMedia(c);
     creativeMediaById.set(c.id, media);
     const { startTime, stopTime } = resolveCampaignSchedule(c);
@@ -1122,21 +1322,27 @@ async function fetchAccountCampaignsFromMeta(
     });
   }
 
-  // Safety fill: if any Active campaign had spend in aggregate but missed daily pagination cap, fetch its daily rows directly (max 10)
-  const missingDailyActiveIds = rawCampaigns
+  // Safety fill: if any campaign with spend in aggregate missed bulk daily pagination, fetch its daily rows directly (Active first, max 25 or 10 for single-page)
+  const missingDailyCap = hasPageScope ? 10 : 25;
+  const missingDailySpendIds = scopedRawCampaigns
     .filter((c) => {
-      const sched = scheduleById.get(c.id);
       const agg = aggByCampaignId.get(c.id);
-      return sched?.mappedStatus === 'Active' && Number(agg?.spend || 0) > 0 && !dailyMapByCampaignId.has(c.id);
+      return Number(agg?.spend || 0) > 0 && !dailyMapByCampaignId.has(c.id);
     })
-    .slice(0, 10)
+    .sort((a, b) => {
+      const aActive = scheduleById.get(a.id)?.mappedStatus === 'Active' ? 0 : 1;
+      const bActive = scheduleById.get(b.id)?.mappedStatus === 'Active' ? 0 : 1;
+      if (aActive !== bActive) return aActive - bActive;
+      return Number(aggByCampaignId.get(b.id)?.spend || 0) - Number(aggByCampaignId.get(a.id)?.spend || 0);
+    })
+    .slice(0, missingDailyCap)
     .map((c) => c.id);
 
-  if (missingDailyActiveIds.length > 0) {
-    await mapWithConcurrency(missingDailyActiveIds, 4, async (cid) => {
+  if (missingDailySpendIds.length > 0) {
+    await mapWithConcurrency(missingDailySpendIds, 5, async (cid) => {
       const res = await metaGraphFetch<{ data?: any[] }>(`/${cid}/insights`, {
         params: {
-          fields: 'spend,impressions,reach,clicks,inline_link_clicks,inline_link_click_ctr,outbound_clicks,actions,action_values,purchase_roas,video_thruplay_watched_actions,cpm,cpc,ctr',
+          fields: insightFields,
           time_increment: '1',
           time_range: customRange || dailyRange60,
           limit: '100',
@@ -1152,7 +1358,7 @@ async function fetchAccountCampaignsFromMeta(
     });
   }
 
-  const syncedCampaigns = rawCampaigns.map((c) => {
+  const syncedCampaigns = scopedRawCampaigns.map((c) => {
     const pId = campaignPageMap.get(c.id) || 'unassigned';
     const pageMeta = pagesMap.get(pId) || {
       metaPageId: pId,
@@ -1165,7 +1371,7 @@ async function fetchAccountCampaignsFromMeta(
       stopTime: '',
       mappedStatus: 'Paused' as const,
     };
-    const agg = aggByCampaignId.get(c.id) || {};
+    const agg = aggByCampaignId.get(c.id);
     const perDate = dailyMapByCampaignId.get(c.id);
     const dailySeries = perDate
       ? Array.from(perDate.values())
@@ -1173,27 +1379,67 @@ async function fetchAccountCampaignsFromMeta(
           .slice(-90)
       : [];
 
-    const spend = Number(agg.spend || 0);
-    const impressions = Number(agg.impressions || 0);
-    const reach = Number(agg.reach || 0);
-    const clicks = Number(agg.clicks || 0);
-    const linkClicks = Number(agg.inline_link_clicks || 0);
-    const outboundClicks = extractOutboundClicks(agg);
-    const messagingConversations = pickActionCount(agg.actions, MESSAGE_ACTION_TYPES);
-    const leads = pickActionCount(agg.actions, LEAD_ACTION_TYPES);
-    const purchases = pickActionCount(agg.actions, PURCHASE_ACTION_TYPES);
-    const purchaseValue = pickActionCount(agg.action_values, PURCHASE_ACTION_TYPES);
-    const results = messagingConversations + leads + purchases || linkClicks || clicks;
-    const costPerResult = results > 0 ? Number((spend / results).toFixed(2)) : 0;
-    const cpm = Number(agg.cpm || (impressions > 0 ? (spend / impressions) * 1000 : 0));
-    const cpc = Number(agg.cpc || (clicks > 0 ? spend / clicks : 0));
-    const ctr = Number(agg.ctr || (impressions > 0 ? (clicks / impressions) * 100 : 0));
+    const spend = agg
+      ? Number(agg.spend || 0)
+      : dailySeries.reduce((s, d) => s + Number(d.spend || 0), 0);
+    const impressions = agg
+      ? Number(agg.impressions || 0)
+      : dailySeries.reduce((s, d) => s + Number(d.impressions || 0), 0);
+    const reach = agg
+      ? Number(agg.reach || 0)
+      : dailySeries.reduce((s, d) => s + Number(d.reach || 0), 0);
+    const clicks = agg
+      ? Number(agg.clicks || 0)
+      : dailySeries.reduce((s, d) => s + Number(d.clicks || 0), 0);
+    const linkClicks = agg
+      ? Number(agg.inline_link_clicks || 0)
+      : dailySeries.reduce((s, d) => s + Number(d.linkClicks || 0), 0);
+    const outboundClicks = agg
+      ? extractOutboundClicks(agg)
+      : dailySeries.reduce((s, d) => s + Number(d.outboundClicks || 0), 0);
+    const messagingConversations = agg
+      ? pickActionCount(agg.actions, MESSAGE_ACTION_TYPES)
+      : dailySeries.reduce((s, d) => s + Number(d.messagingConversations || 0), 0);
+    const leads = agg
+      ? pickActionCount(agg.actions, LEAD_ACTION_TYPES)
+      : dailySeries.reduce((s, d) => s + Number(d.leads || 0), 0);
+    const purchases = agg
+      ? pickActionCount(agg.actions, PURCHASE_ACTION_TYPES)
+      : dailySeries.reduce((s, d) => s + Number(d.purchases || 0), 0);
+    const purchaseValue = agg
+      ? pickActionCount(agg.action_values, PURCHASE_ACTION_TYPES)
+      : dailySeries.reduce((s, d) => s + Number(d.purchaseValue || 0), 0);
+
+    const { destinationType, optimizationGoal } = resolveAdSetRouting(c);
+    const results = resolveAccurateCampaignResultCount({
+      objective: c.objective || 'OUTCOME_ENGAGEMENT',
+      destinationType,
+      optimizationGoal,
+      campaignName: c.name,
+      purchases,
+      messagingConversations,
+      leads,
+      linkClicks,
+      clicks,
+    });
+    const costPerResult = results > 0 && spend > 0 ? Number((spend / results).toFixed(2)) : 0;
+    const cpm = Number(agg?.cpm || (impressions > 0 ? (spend / impressions) * 1000 : 0));
+    const cpc = Number(agg?.cpc || (clicks > 0 ? spend / clicks : 0));
+    const ctr = Number(agg?.ctr || (impressions > 0 ? (clicks / impressions) * 100 : 0));
     const linkCtr = Number(
-      agg.inline_link_click_ctr || (impressions > 0 && linkClicks > 0 ? (linkClicks / impressions) * 100 : 0)
+      agg?.inline_link_click_ctr || (impressions > 0 && linkClicks > 0 ? (linkClicks / impressions) * 100 : 0)
     );
-    const roas = extractPurchaseRoas(agg, spend, purchaseValue);
-    const video3sViews = extractVideo3sViews(agg);
-    const videoThruPlays = extractVideoThruPlays(agg);
+    const roas = agg
+      ? extractPurchaseRoas(agg, spend, purchaseValue)
+      : spend > 0 && purchaseValue > 0
+        ? Number((purchaseValue / spend).toFixed(2))
+        : 0;
+    const video3sViews = agg
+      ? extractVideo3sViews(agg)
+      : dailySeries.reduce((s, d) => s + Number(d.video3sViews || 0), 0);
+    const videoThruPlays = agg
+      ? extractVideoThruPlays(agg)
+      : dailySeries.reduce((s, d) => s + Number(d.videoThruPlays || 0), 0);
     const hookRate = computeRatePct(video3sViews, impressions);
     const holdRate = computeRatePct(videoThruPlays, video3sViews);
 
@@ -1201,7 +1447,6 @@ async function fetchAccountCampaignsFromMeta(
     const budget = hasDaily
       ? minorUnitsToMajor(c.daily_budget, currency)
       : minorUnitsToMajor(c.lifetime_budget, currency);
-    const { destinationType, optimizationGoal } = resolveAdSetRouting(c);
 
     return {
       id: c.id,
@@ -1645,6 +1890,8 @@ async function startServer() {
     const datePreset = typeof req.body?.datePreset === 'string' ? req.body.datePreset : 'maximum';
     const since = typeof req.body?.since === 'string' ? req.body.since : '';
     const until = typeof req.body?.until === 'string' ? req.body.until : '';
+    const targetMetaPageId = typeof req.body?.targetMetaPageId === 'string' ? req.body.targetMetaPageId.trim() : '';
+    const targetPageName = typeof req.body?.targetPageName === 'string' ? req.body.targetPageName.trim() : '';
 
     try {
       const accountSummary = await fetchAccountBillingSnapshot(cleanId).catch(() => null);
@@ -1654,6 +1901,8 @@ async function startServer() {
         until,
         currency: accountSummary?.currency,
         timezoneName: accountSummary?.timezoneName,
+        targetMetaPageId,
+        targetPageName,
       });
       res.json({
         ok: true,
@@ -1681,16 +1930,21 @@ async function startServer() {
         return;
       }
 
+      const rawPreset = typeof req.body?.datePreset === 'string' ? req.body.datePreset.trim() : 'maximum';
+      const allowedPresets = new Set(['maximum', 'today', 'yesterday', 'last_7d', 'last_30d', 'this_month']);
+      const datePreset = allowedPresets.has(rawPreset) ? rawPreset : 'maximum';
+
       try {
         const account = await fetchAccountOverviewFromMeta(cleanId);
         const cmpRes = await fetchAccountCampaignsFromMeta(cleanId, {
-          datePreset: 'maximum',
+          datePreset,
           currency: account.currency,
           timezoneName: account.timezoneName,
         });
         res.json({
           ok: true,
           configured: true,
+          datePreset,
           account,
           campaigns: cmpRes.campaigns,
         });
@@ -1771,7 +2025,7 @@ async function startServer() {
           datePreset: 'maximum',
           currency: account.currency,
           timezoneName: account.timezoneName,
-        });
+        }).catch(() => null);
 
         const effectiveLimit =
           account.metaActualSpendCap > 0
@@ -1780,7 +2034,9 @@ async function startServer() {
               ? snapshotLimit
               : account.spendingLimit;
         const effectiveRemaining = Number((effectiveLimit - account.amountSpent).toFixed(2));
-        const activeCampaignCount = cmpRes.campaigns.filter((c) => c.status === 'Active').length;
+        const activeCampaignCount = cmpRes
+          ? cmpRes.campaigns.filter((c) => c.status === 'Active').length
+          : account.activeCampaignCount;
 
         const resultPayload = {
           ok: true,
@@ -1800,13 +2056,19 @@ async function startServer() {
             activeCampaignCount,
             lastSyncedAt: syncedAt,
           },
-          campaigns: cmpRes.campaigns.slice(0, 60).map((c) => ({
-            ...c,
-            dailySeries: c.dailySeries.slice(-60),
-          })),
+          ...(cmpRes
+            ? {
+                campaigns: cmpRes.campaigns.slice(0, 60).map((c) => ({
+                  ...c,
+                  dailySeries: c.dailySeries.slice(-60),
+                })),
+              }
+            : {}),
         };
 
-        shareSyncCache.set(rawToken, { fetchedAt: Date.now(), data: resultPayload });
+        if (cmpRes) {
+          shareSyncCache.set(rawToken, { fetchedAt: Date.now(), data: resultPayload });
+        }
         res.json(resultPayload);
         return;
       }
@@ -1814,10 +2076,23 @@ async function startServer() {
       if (linkType === 'campaign_report') {
         const adAccountId = readFsString(payloadFields.adAccountId);
         const metaPageId = readFsString(payloadFields.metaPageId);
+        const rootPageName = readFsString(payloadFields.pageName);
         const cleanId = sanitizeAdAccountId(adAccountId);
         if (!cleanId) {
           res.json({ ok: false, configured: true, syncedAt, message: 'No Meta Ad Account ID linked.' });
           return;
+        }
+
+        const rawGroups = payloadFields.pageGroups?.arrayValue?.values || [];
+        let singleTargetMetaPageId = '';
+        let singleTargetPageName = '';
+        if (rawGroups.length === 1) {
+          const gf = rawGroups[0]?.mapValue?.fields || {};
+          singleTargetMetaPageId = readFsString(gf.metaPageId) || metaPageId;
+          singleTargetPageName = readFsString(gf.pageName) || rootPageName;
+        } else if (rawGroups.length === 0) {
+          singleTargetMetaPageId = metaPageId;
+          singleTargetPageName = rootPageName;
         }
 
         const accountSnapshot = await fetchAccountBillingSnapshot(cleanId).catch(() => null);
@@ -1825,8 +2100,9 @@ async function startServer() {
           datePreset: 'maximum',
           currency: accountSnapshot?.currency,
           timezoneName: accountSnapshot?.timezoneName,
+          ...(singleTargetMetaPageId ? { targetMetaPageId: singleTargetMetaPageId } : {}),
+          ...(singleTargetPageName ? { targetPageName: singleTargetPageName } : {}),
         });
-        const rawGroups = payloadFields.pageGroups?.arrayValue?.values || [];
 
         if (rawGroups.length > 0) {
           const pageGroups = rawGroups.map((gv) => {
@@ -1869,9 +2145,12 @@ async function startServer() {
           return;
         }
 
+        const normRootPageName = rootPageName.trim().toLowerCase();
         const pageCampaigns = metaPageId
           ? cmpRes.campaigns.filter((c) => c.metaPageId === metaPageId)
-          : cmpRes.campaigns;
+          : normRootPageName
+            ? cmpRes.campaigns.filter((c) => c.pageName.trim().toLowerCase() === normRootPageName)
+            : cmpRes.campaigns;
 
         const resultPayload = {
           ok: true,

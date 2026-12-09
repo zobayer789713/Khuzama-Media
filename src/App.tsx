@@ -58,8 +58,21 @@ import {
   filterAndDeduplicateTargetAccounts,
   filterCampaignsForKhuzama,
   filterPagesForKhuzama,
+  KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID,
   sortCampaignsByPriority,
 } from './lib/accountFilters';
+import {
+  AUTO_SYNC_SETTINGS_CHANGED_EVENT,
+  getAdAccountAutoSyncMinutes,
+  getCampaignStaggerStepMs,
+  getLastAdAccountAutoPullAt,
+  getLastCampaignStaggerPullAt,
+  isCampaignStaggerAutoPullEnabled,
+  pickNextStaggeredPage,
+  setLastAdAccountAutoPullAt,
+  setLastCampaignStaggerPullAt,
+  setPageLastAutoPullAt,
+} from './lib/autoSync';
 import { formatCurrency } from './lib/format';
 import {
   subscribeActivityLogs,
@@ -74,6 +87,8 @@ import {
   subscribeSpendingHistory,
   subscribeTeamUsers,
   subscribeWorkspacePricing,
+  syncAccountCampaignsToFirestore,
+  syncSequentialMetaAdAccounts,
 } from './services/firestoreService';
 import type {
   ActivityLog,
@@ -306,6 +321,144 @@ const AdminWorkspace: React.FC = () => {
       r.requestType === 'topup_request' ? seeTopUp : seeCampaign
     );
   }, [clientRequests, can]);
+
+  const canManageAdAccountsPerm = hasAccess && can('manageAdAccounts');
+  const canManageCampaignsPerm = hasAccess && can('manageCampaigns');
+
+  const autoSyncStateRef = useRef({
+    visibleAccounts,
+    pages,
+    visiblePages,
+    campaigns,
+    visibleCampaigns,
+    pricing,
+  });
+  autoSyncStateRef.current = {
+    visibleAccounts,
+    pages,
+    visiblePages,
+    campaigns,
+    visibleCampaigns,
+    pricing,
+  };
+  const adAccountAutoSyncLockRef = useRef(false);
+  const campaignStaggerSyncLockRef = useRef(false);
+
+  // Admin Panel: Sequential Ad Account Auto-Pull (default every 1 hour)
+  useEffect(() => {
+    if (!user || !canManageAdAccountsPerm) return;
+
+    const runAccountAutoPullIfDue = async () => {
+      if (adAccountAutoSyncLockRef.current) return;
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+
+      const intervalMins = getAdAccountAutoSyncMinutes();
+      if (intervalMins <= 0) return;
+
+      const now = Date.now();
+      const lastPullAt = getLastAdAccountAutoPullAt();
+      if (lastPullAt > 0 && now - lastPullAt < intervalMins * 60_000) return;
+
+      const currentAccounts = autoSyncStateRef.current.visibleAccounts;
+      if (currentAccounts.length === 0) return;
+
+      adAccountAutoSyncLockRef.current = true;
+      try {
+        await syncSequentialMetaAdAccounts(currentAccounts, { skipUnchanged: true });
+        setLastAdAccountAutoPullAt(Date.now());
+      } catch {
+        // Non-fatal background sync error; retry on next scheduled check
+      } finally {
+        adAccountAutoSyncLockRef.current = false;
+      }
+    };
+
+    const initialTimer = window.setTimeout(() => {
+      void runAccountAutoPullIfDue();
+    }, 45_000);
+    const intervalId = window.setInterval(() => {
+      void runAccountAutoPullIfDue();
+    }, 60_000);
+    const onWakeOrChange = () => {
+      void runAccountAutoPullIfDue();
+    };
+    document.addEventListener('visibilitychange', onWakeOrChange);
+    window.addEventListener(AUTO_SYNC_SETTINGS_CHANGED_EVENT, onWakeOrChange);
+
+    return () => {
+      window.clearTimeout(initialTimer);
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', onWakeOrChange);
+      window.removeEventListener(AUTO_SYNC_SETTINGS_CHANGED_EVENT, onWakeOrChange);
+    };
+  }, [user, canManageAdAccountsPerm]);
+
+  // Admin Panel: Staggered Campaign Auto-Pull — 1 single Facebook Page at a time every ~1 minute
+  // so all pages finish loading within ~10 minutes every 1 hour (never pulls all pages at once)
+  useEffect(() => {
+    if (!user || !canManageCampaignsPerm) return;
+
+    const runStaggeredPagePullIfDue = async () => {
+      if (campaignStaggerSyncLockRef.current) return;
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      if (!isCampaignStaggerAutoPullEnabled()) return;
+
+      const snap = autoSyncStateRef.current;
+      const now = Date.now();
+      const stepMs = getCampaignStaggerStepMs(snap.visiblePages.length);
+      const lastStepAt = getLastCampaignStaggerPullAt();
+      if (lastStepAt > 0 && now - lastStepAt < stepMs) return;
+
+      const targetPage = pickNextStaggeredPage(snap.visiblePages, snap.visibleCampaigns, now);
+      if (!targetPage) return;
+
+      campaignStaggerSyncLockRef.current = true;
+      setLastCampaignStaggerPullAt(now);
+      setPageLastAutoPullAt(targetPage.id, now);
+      try {
+        await syncAccountCampaignsToFirestore({
+          adAccountId: KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID,
+          existingPages: snap.pages,
+          existingCampaigns: snap.campaigns,
+          pricing: snap.pricing,
+          datePreset: 'maximum',
+          targetPage: {
+            id: targetPage.id,
+            metaPageId: targetPage.metaPageId,
+            pageName: targetPage.pageName,
+          },
+        });
+        const finishedAt = Date.now();
+        setLastCampaignStaggerPullAt(finishedAt);
+        setPageLastAutoPullAt(targetPage.id, finishedAt);
+      } catch {
+        // Non-fatal background sync error; move to next page later without blocking
+      } finally {
+        campaignStaggerSyncLockRef.current = false;
+      }
+    };
+
+    const initialTimer = window.setTimeout(() => {
+      void runStaggeredPagePullIfDue();
+    }, 15_000);
+    const intervalId = window.setInterval(() => {
+      void runStaggeredPagePullIfDue();
+    }, 15_000);
+    const onWakeOrChange = () => {
+      void runStaggeredPagePullIfDue();
+    };
+    document.addEventListener('visibilitychange', onWakeOrChange);
+    window.addEventListener(AUTO_SYNC_SETTINGS_CHANGED_EVENT, onWakeOrChange);
+
+    return () => {
+      window.clearTimeout(initialTimer);
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', onWakeOrChange);
+      window.removeEventListener(AUTO_SYNC_SETTINGS_CHANGED_EVENT, onWakeOrChange);
+    };
+  }, [user, canManageCampaignsPerm]);
 
   const pendingRequestsCount = useMemo(
     () =>

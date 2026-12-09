@@ -3,6 +3,7 @@ import type {
   Campaign,
   CampaignStatus,
   Client,
+  DailyPoint,
   DollarPurchase,
   FacebookPage,
   WorkspacePricing,
@@ -452,6 +453,79 @@ export function resolveCampaignResultMetric(
     costLabel: 'Cost / Result',
     costShortLabel: 'Cost/Res',
   };
+}
+
+export function resolveDailyPointResults(
+  point: DailyPoint,
+  mode: CampaignResultMetric['mode']
+): number {
+  const hasSplit =
+    point.purchases !== undefined ||
+    point.messagingConversations !== undefined ||
+    point.leads !== undefined;
+  if (hasSplit) {
+    if (mode === 'order') return Math.max(0, Number(point.purchases || 0));
+    if (mode === 'message') return Math.max(0, Number(point.messagingConversations || 0));
+    if (mode === 'lead') return Math.max(0, Number(point.leads || 0));
+  }
+  return Math.max(0, Number(point.results || 0));
+}
+
+export type SharedPeriodFilter =
+  | 'all'
+  | 'today'
+  | 'yesterday'
+  | 'last_7d'
+  | 'last_30d'
+  | 'this_month'
+  | 'custom';
+
+export function formatDateInTimeZone(date: Date, timeZone = 'Asia/Dhaka'): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: timeZone || 'Asia/Dhaka',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(date);
+  } catch {
+    const y = date.getFullYear();
+    const m = String(date.getMonth() + 1).padStart(2, '0');
+    const d = String(date.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+}
+
+export function filterDailySeriesByPeriod(
+  series: DailyPoint[],
+  period: SharedPeriodFilter,
+  timeZone = 'Asia/Dhaka',
+  customStart = '',
+  customEnd = ''
+): DailyPoint[] {
+  if (!Array.isArray(series) || series.length === 0 || period === 'all') return series || [];
+  const now = new Date();
+  const todayStr = formatDateInTimeZone(now, timeZone);
+  const yesterdayStr = formatDateInTimeZone(new Date(now.getTime() - 86_400_000), timeZone);
+
+  if (period === 'today') return series.filter((d) => d.date === todayStr);
+  if (period === 'yesterday') return series.filter((d) => d.date === yesterdayStr);
+  if (period === 'last_7d') {
+    const startStr = formatDateInTimeZone(new Date(now.getTime() - 6 * 86_400_000), timeZone);
+    return series.filter((d) => d.date >= startStr && d.date <= todayStr);
+  }
+  if (period === 'last_30d') {
+    const startStr = formatDateInTimeZone(new Date(now.getTime() - 29 * 86_400_000), timeZone);
+    return series.filter((d) => d.date >= startStr && d.date <= todayStr);
+  }
+  if (period === 'this_month') {
+    const ym = todayStr.slice(0, 7);
+    return series.filter((d) => d.date.startsWith(ym));
+  }
+  if (period === 'custom' && customStart && customEnd) {
+    return series.filter((d) => d.date >= customStart && d.date <= customEnd);
+  }
+  return series;
 }
 
 export interface WebsiteSalesMetrics {

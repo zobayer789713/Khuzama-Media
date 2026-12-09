@@ -35,6 +35,7 @@ import {
   recordActivityLog,
   recordNotification,
   syncAllMetaAccountsFromToken,
+  syncSequentialMetaAdAccounts,
   updateAdAccountDetails,
   updateAdAccountStatus,
   updateMetaSpendCapApi,
@@ -44,6 +45,11 @@ import { ShareLinkModal } from './ShareLinkModal';
 import { AccountCampaignsModal } from './AccountCampaignsModal';
 import { useAuth } from '../lib/authContext';
 import { findExtraNonTargetAccounts, normalizeMetaAccountId } from '../lib/accountFilters';
+import {
+  getAdAccountAutoSyncMinutes,
+  setAdAccountAutoSyncMinutes as persistAdAccountAutoSyncMinutes,
+  setLastAdAccountAutoPullAt,
+} from '../lib/autoSync';
 import { formatCurrency, formatDateShort, formatDateTime, formatNumber, formatTimeExact } from '../lib/format';
 import type {
   AccountStatus,
@@ -94,8 +100,9 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
   const [statusFilter, setStatusFilter] = useState<'All' | AccountStatus>('All');
   const [historyAccountId, setHistoryAccountId] = useState<string | null>(initialAccountId || null);
   const [modal, setModal] = useState<ModalMode>(null);
-  const [autoSyncMinutes, setAutoSyncMinutes] = useState<number>(0);
+  const [autoSyncMinutes, setAutoSyncMinutes] = useState<number>(() => getAdAccountAutoSyncMinutes());
   const [syncingId, setSyncingId] = useState<string | null>(null);
+  const [syncProgress, setSyncProgress] = useState<string | null>(null);
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<AdAccount | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -136,13 +143,10 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
   const [adjustAmount, setAdjustAmount] = useState('');
   const [adjustNotes, setAdjustNotes] = useState('');
 
-  useEffect(() => {
-    if (!canManageAccounts || autoSyncMinutes <= 0) return;
-    const timer = setInterval(() => {
-      void handleSyncAllMeta();
-    }, autoSyncMinutes * 60_000);
-    return () => clearInterval(timer);
-  }, [canManageAccounts, autoSyncMinutes, accounts]);
+  const handleChangeAutoSyncMinutes = (nextMinutes: number) => {
+    setAutoSyncMinutes(nextMinutes);
+    persistAdAccountAutoSyncMinutes(nextMinutes);
+  };
 
   const handleSyncSingleMeta = async (account: AdAccount) => {
     setSyncingId(account.id);
@@ -187,40 +191,36 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
   };
 
   const handleSyncAllMeta = async () => {
+    if (syncingId !== null) return;
     const metaAccounts = accounts.filter(
       (a) => a.sourceType === 'meta_api' || /^\d+$/.test(a.metaAccountId.replace(/^act_/, ''))
     );
     if (metaAccounts.length === 0) return;
     setSyncingId('ALL');
+    setSyncProgress(`0/${metaAccounts.length}`);
     setBannerError(null);
-    let synced = 0;
-    for (const acc of metaAccounts) {
-      try {
-        const res = await importMetaAccountApi(acc.metaAccountId);
-        await withFirestoreWriteTimeout(
-          updateAdAccountDetails(acc, {
-            accountName: res.account.accountName,
-            status: res.account.status,
-            amountSpent: res.account.amountSpent,
-            outstandingBalance: res.account.outstandingBalance,
-            activeCampaignCount: res.account.activeCampaignCount,
-            spentToday: res.account.spentToday,
-            spentThisMonth: res.account.spentThisMonth,
-            monthlySpend: res.account.monthlySpend,
-            metaActualSpendCap: res.account.metaActualSpendCap,
-            ...(res.account.metaActualSpendCap > 0 ? { spendingLimit: res.account.metaActualSpendCap } : {}),
-            sourceType: 'meta_api',
-            syncTimestamp: true,
-          })
+    setBannerSuccess(null);
+    try {
+      const result = await syncSequentialMetaAdAccounts(metaAccounts, {
+        skipUnchanged: true,
+        onProgress: (done, total) => setSyncProgress(`${done}/${total}`),
+      });
+      setLastAdAccountAutoPullAt(Date.now());
+      if (result.updated > 0 || result.unchanged > 0) {
+        const parts: string[] = [];
+        if (result.updated > 0) parts.push(`${result.updated} updated`);
+        if (result.unchanged > 0) parts.push(`${result.unchanged} up to date`);
+        setBannerSuccess(
+          `Pulled spending limits & balances for ${result.total} Meta Ad Account(s) (${parts.join(', ')}).`
         );
-        synced++;
-      } catch (err: any) {
-        setBannerError(formatFirestoreActionError(err, `Sync failed on ${acc.accountName}`));
-        break;
       }
+      if (result.failed.length > 0) {
+        setBannerError(result.failed.slice(0, 2).join(' · '));
+      }
+    } finally {
+      setSyncProgress(null);
+      setSyncingId(null);
     }
-    if (synced > 0) setBannerSuccess(`Refreshed ${synced} Meta Ad Account(s).`);
-    setSyncingId(null);
   };
 
   const handleDiscoverAndImportAll = async () => {
@@ -660,34 +660,35 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
           <div className="flex flex-wrap items-center gap-2">
             <select
               value={autoSyncMinutes}
-              onChange={(e) => setAutoSyncMinutes(Number(e.target.value))}
+              onChange={(e) => handleChangeAutoSyncMinutes(Number(e.target.value))}
               aria-label="Auto sync schedule"
               className="rounded-xl border border-slate-200/90 dark:border-slate-700 bg-white dark:bg-[#111a2e] px-3 py-2 text-xs font-medium text-slate-600 dark:text-slate-300 focus:border-[#1668C4] focus:outline-none"
             >
-              <option value={0}>Auto sync: Off</option>
-              <option value={5}>Auto sync: 5m</option>
-              <option value={15}>Auto sync: 15m</option>
+              <option value={60}>Auto pull: 1h</option>
+              <option value={15}>Auto pull: 15m</option>
+              <option value={0}>Auto pull: Off</option>
             </select>
 
             <button
               type="button"
               onClick={handleSyncAllMeta}
-              disabled={syncingId === 'ALL'}
-              title="Refresh existing Meta Ad Accounts"
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200/90 dark:border-slate-700 bg-white dark:bg-[#111a2e] px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap transition-colors"
+              disabled={syncingId !== null}
+              title="Pull latest spending limits, balances & spend for listed Meta Ad Accounts (sequentially)"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50 dark:bg-emerald-950/40 px-3 py-2 text-xs font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 disabled:opacity-50 whitespace-nowrap transition-colors"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${syncingId === 'ALL' ? 'animate-spin' : ''}`} />
-              Refresh
+              {syncingId === 'ALL' ? `Pulling ${syncProgress || ''}…` : 'Pull All Limits'}
             </button>
 
             <button
               type="button"
               onClick={handleDiscoverAndImportAll}
-              disabled={syncingId === 'DISCOVER'}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50 dark:bg-emerald-950/40 px-3 py-2 text-xs font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 disabled:opacity-50 whitespace-nowrap transition-colors"
+              disabled={syncingId !== null}
+              title="Discover and import missing target Meta Ad Accounts from token"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200/90 dark:border-slate-700 bg-white dark:bg-[#111a2e] px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap transition-colors"
             >
               <Download className={`h-3.5 w-3.5 ${syncingId === 'DISCOVER' ? 'animate-bounce' : ''}`} />
-              {syncingId === 'DISCOVER' ? 'Pulling…' : 'Pull all Meta'}
+              {syncingId === 'DISCOVER' ? 'Discovering…' : 'Discover New'}
             </button>
 
             <button
@@ -1091,8 +1092,8 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
                           <button
                             type="button"
                             onClick={() => handleSyncSingleMeta(acc)}
-                            disabled={syncingId === acc.id}
-                            title="Refresh live data from Meta API"
+                            disabled={syncingId !== null}
+                            title="Pull latest spending limit & balance for this Ad Account"
                             className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors whitespace-nowrap"
                           >
                             <RefreshCw
@@ -1100,7 +1101,7 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
                                 syncingId === acc.id ? 'animate-spin' : ''
                               }`}
                             />
-                            {syncingId === acc.id ? 'Syncing…' : 'Sync'}
+                            {syncingId === acc.id ? 'Pulling…' : 'Pull Limit'}
                           </button>
                         )}
                       </div>

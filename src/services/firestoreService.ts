@@ -1181,6 +1181,7 @@ export async function createCampaign(input: {
   leads: number;
   purchases: number;
   purchaseValue: number;
+  results?: number;
   ctr?: number;
   linkCtr?: number;
   roas?: number;
@@ -1199,7 +1200,9 @@ export async function createCampaign(input: {
 }): Promise<string> {
   const id = makeId('cmp');
   const results =
-    input.messagingConversations + input.leads + input.purchases || input.linkClicks || input.clicks;
+    input.results !== undefined
+      ? Math.max(0, Number(input.results || 0))
+      : input.messagingConversations + input.leads + input.purchases;
   const costPerResult = results > 0 ? Number((input.amountSpent / results).toFixed(2)) : 0;
   const cpm = input.impressions > 0 ? Number(((input.amountSpent / input.impressions) * 1000).toFixed(2)) : 0;
   const cpc = input.clicks > 0 ? Number((input.amountSpent / input.clicks).toFixed(2)) : 0;
@@ -1354,6 +1357,8 @@ export async function updateCampaignStatus(campaign: Campaign, status: CampaignS
 export async function updateCampaignMetrics(
   campaign: Campaign,
   updates: Partial<{
+    pageId: string;
+    pageName: string;
     campaignName: string;
     thumbnailUrl?: string;
     status: CampaignStatus;
@@ -1393,7 +1398,20 @@ export async function updateCampaignMetrics(
   options: { skipSnapshotSync?: boolean } = {}
 ) {
   try {
+    const nonNeg = (val: unknown) => {
+      const n = Number(val ?? 0);
+      return Number.isFinite(n) ? Math.max(0, n) : 0;
+    };
     const cleanUpdates: Record<string, any> = { ...updates };
+    if (typeof updates.pageName === 'string') {
+      cleanUpdates.pageName = updates.pageName.trim().slice(0, 160) || campaign.pageName;
+    }
+    if (typeof updates.campaignName === 'string') {
+      cleanUpdates.campaignName = updates.campaignName.trim().slice(0, 200) || campaign.campaignName;
+    }
+    if (typeof updates.objective === 'string') {
+      cleanUpdates.objective = updates.objective.trim().slice(0, 100) || campaign.objective;
+    }
     if (typeof updates.startDate === 'string') cleanUpdates.startDate = updates.startDate.slice(0, 40) || null;
     if (typeof updates.endDate === 'string') cleanUpdates.endDate = updates.endDate.slice(0, 40) || null;
     if (typeof updates.destinationType === 'string') {
@@ -1405,14 +1423,43 @@ export async function updateCampaignMetrics(
     if ('thumbnailUrl' in updates) {
       cleanUpdates.thumbnailUrl = sanitizeThumbnailUrl(updates.thumbnailUrl);
     }
+    const numericKeys = [
+      'budget',
+      'amountSpent',
+      'impressions',
+      'reach',
+      'clicks',
+      'linkClicks',
+      'outboundClicks',
+      'messagingConversations',
+      'leads',
+      'purchases',
+      'purchaseValue',
+      'results',
+      'costPerResult',
+      'cpm',
+      'cpc',
+      'ctr',
+      'linkCtr',
+      'roas',
+      'video3sViews',
+      'videoThruPlays',
+      'hookRate',
+      'holdRate',
+    ] as const;
+    for (const k of numericKeys) {
+      if (k in updates && updates[k] !== undefined) {
+        cleanUpdates[k] = nonNeg(updates[k]);
+      }
+    }
     await updateDoc(doc(db, 'campaigns', campaign.id), {
       ...cleanUpdates,
-      dailySeries: updates.dailySeries ? updates.dailySeries.slice(-90) : campaign.dailySeries,
+      dailySeries: (updates.dailySeries ? updates.dailySeries : campaign.dailySeries || []).slice(-90),
       lastSyncedAt: updates.sourceType === 'meta_api' ? serverTimestamp() : campaign.lastSyncedAt || null,
       updatedAt: serverTimestamp(),
     });
     if (!options.skipSnapshotSync) {
-      await syncSnapshotsForTarget('campaign_report', campaign.pageId);
+      await syncSnapshotsForTarget('campaign_report', updates.pageId || campaign.pageId);
     }
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `campaigns/${campaign.id}`);
@@ -2349,6 +2396,8 @@ export function syncMetaCampaignsApi(params: {
   datePreset?: string;
   since?: string;
   until?: string;
+  targetMetaPageId?: string;
+  targetPageName?: string;
 }) {
   return apiFetch<{
     ok: boolean;
@@ -2412,10 +2461,11 @@ export function fetchMetaCampaignInsightsApi(params: {
   });
 }
 
-export function fetchShareAccountDataApi(adAccountId: string) {
+export function fetchShareAccountDataApi(adAccountId: string, datePreset = 'maximum') {
   return apiFetch<{
     ok: boolean;
     configured: boolean;
+    datePreset?: string;
     account: {
       metaAccountId: string;
       accountName: string;
@@ -2433,8 +2483,91 @@ export function fetchShareAccountDataApi(adAccountId: string) {
     campaigns: Array<SharedCampaignItem & { metaCampaignId: string; adAccountId: string; metaPageId: string }>;
   }>('/api/meta/share-account-data', {
     method: 'POST',
-    body: JSON.stringify({ adAccountId }),
+    body: JSON.stringify({ adAccountId, datePreset }),
   });
+}
+
+function areAccountMonthlyMapsEqual(
+  a?: Record<string, number> | null,
+  b?: Record<string, number> | null
+): boolean {
+  const mapA = a || {};
+  const mapB = b || {};
+  const keysA = Object.keys(mapA);
+  const keysB = Object.keys(mapB);
+  if (keysA.length !== keysB.length) return false;
+  return keysA.every((k) => Number(mapA[k] || 0) === Number(mapB[k] || 0));
+}
+
+export async function syncSequentialMetaAdAccounts(
+  accounts: AdAccount[],
+  options: {
+    skipUnchanged?: boolean;
+    onProgress?: (done: number, total: number) => void;
+  } = {}
+): Promise<{
+  total: number;
+  updated: number;
+  unchanged: number;
+  failed: string[];
+}> {
+  const metaAccounts = accounts.filter(
+    (a) => a.sourceType === 'meta_api' || /^\d+$/.test((a.metaAccountId || '').replace(/^act_/, ''))
+  );
+  const total = metaAccounts.length;
+  let updated = 0;
+  let unchanged = 0;
+  const failed: string[] = [];
+
+  for (let idx = 0; idx < metaAccounts.length; idx++) {
+    const acc = metaAccounts[idx];
+    options.onProgress?.(idx + 1, total);
+    try {
+      const res = await importMetaAccountApi(acc.metaAccountId);
+      const remote = res.account;
+      const nextLimit = remote.metaActualSpendCap > 0 ? remote.metaActualSpendCap : acc.spendingLimit;
+      const isUnchanged =
+        acc.sourceType === 'meta_api' &&
+        acc.accountName === remote.accountName &&
+        acc.status === remote.status &&
+        Number(acc.amountSpent || 0) === Number(remote.amountSpent || 0) &&
+        Number(acc.outstandingBalance || 0) === Number(remote.outstandingBalance || 0) &&
+        Number(acc.activeCampaignCount || 0) === Number(remote.activeCampaignCount || 0) &&
+        Number(acc.spentToday || 0) === Number(remote.spentToday || 0) &&
+        Number(acc.spentThisMonth || 0) === Number(remote.spentThisMonth || 0) &&
+        Number(acc.metaActualSpendCap || 0) === Number(remote.metaActualSpendCap || 0) &&
+        Number(acc.spendingLimit || 0) === Number(nextLimit || 0) &&
+        areAccountMonthlyMapsEqual(acc.monthlySpend, remote.monthlySpend);
+
+      if (options.skipUnchanged && isUnchanged) {
+        unchanged++;
+        continue;
+      }
+
+      await withFirestoreWriteTimeout(
+        updateAdAccountDetails(acc, {
+          accountName: remote.accountName,
+          status: remote.status,
+          amountSpent: remote.amountSpent,
+          outstandingBalance: remote.outstandingBalance,
+          activeCampaignCount: remote.activeCampaignCount,
+          spentToday: remote.spentToday,
+          spentThisMonth: remote.spentThisMonth,
+          monthlySpend: remote.monthlySpend,
+          metaActualSpendCap: remote.metaActualSpendCap,
+          ...(remote.metaActualSpendCap > 0 ? { spendingLimit: remote.metaActualSpendCap } : {}),
+          sourceType: 'meta_api',
+          syncTimestamp: true,
+        })
+      );
+      updated++;
+    } catch (err: any) {
+      failed.push(`${acc.accountName}: ${formatFirestoreActionError(err, 'sync failed')}`);
+      if (isFirestoreQuotaError(err)) break;
+    }
+  }
+
+  return { total, updated, unchanged, failed };
 }
 
 export async function syncPublicShareSnapshotApi(token: string, force = false): Promise<{
@@ -2448,16 +2581,26 @@ export async function syncPublicShareSnapshotApi(token: string, force = false): 
   pageGroups?: SharedPageGroup[];
 } | null> {
   if (!token || token.length < 24) return null;
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer =
+    controller && typeof window !== 'undefined'
+      ? window.setTimeout(() => controller.abort(), 45_000)
+      : null;
   try {
     const res = await fetch(buildApiUrl('/api/share/sync'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ token, force }),
+      ...(controller ? { signal: controller.signal } : {}),
     });
     if (!res.ok) return null;
     return await res.json();
   } catch {
     return null;
+  } finally {
+    if (timer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(timer);
+    }
   }
 }
 
@@ -2508,6 +2651,10 @@ const campaignSyncInFlight = new Map<
     pagesCount: number;
     adAccountId: string;
     accountSummary?: MetaAccountBillingSummary | null;
+    updatedCount: number;
+    createdCount: number;
+    failedCount: number;
+    firstError?: string;
   }>
 >();
 
@@ -2518,21 +2665,49 @@ export async function syncAccountCampaignsToFirestore(params: {
   accounts?: AdAccount[];
   pricing?: WorkspacePricing | null;
   datePreset?: string;
+  targetPage?: { id: string; metaPageId?: string; pageName: string };
 }): Promise<{
   campaignsCount: number;
   pagesCount: number;
   adAccountId: string;
   accountSummary?: MetaAccountBillingSummary | null;
+  updatedCount: number;
+  createdCount: number;
+  failedCount: number;
+  firstError?: string;
 }> {
-  const lockKey = normalizeMetaAccountId(params.adAccountId) || params.adAccountId;
+  const scopeKey = params.targetPage?.id || 'ALL';
+  const lockKey = `${normalizeMetaAccountId(params.adAccountId) || params.adAccountId}::${scopeKey}`;
   const activePromise = campaignSyncInFlight.get(lockKey);
   if (activePromise) return activePromise;
 
   const task = (async () => {
+    const targetMetaPageId = params.targetPage?.metaPageId?.trim() || '';
+    const targetPageName = params.targetPage?.pageName?.trim() || '';
     const res = await syncMetaCampaignsApi({
       adAccountId: params.adAccountId,
       datePreset: params.datePreset || 'maximum',
+      ...(targetMetaPageId ? { targetMetaPageId } : {}),
+      ...(targetPageName ? { targetPageName } : {}),
     });
+
+    const targetNormName = targetPageName.toLowerCase();
+    const matchesTargetPage = (mpId?: string, pgName?: string): boolean => {
+      if (!params.targetPage) return true;
+      const cleanMpId = (mpId || '').trim();
+      const cleanPgName = (pgName || '').trim().toLowerCase();
+      if (targetMetaPageId && cleanMpId) {
+        return cleanMpId === targetMetaPageId;
+      }
+      return Boolean(targetNormName && cleanPgName && cleanPgName === targetNormName);
+    };
+
+    const scopedResPages = params.targetPage
+      ? res.pages.filter((mp) => matchesTargetPage(mp.metaPageId, mp.pageName))
+      : res.pages;
+    const scopedResCampaigns = params.targetPage
+      ? res.campaigns.filter((mc) => matchesTargetPage(mc.metaPageId, mc.pageName))
+      : res.campaigns;
 
     // Campaign dollar pricing is strictly independent from Ad Account dollar pricing.
     const resolvedDefaultRates = resolveCampaignRates(
@@ -2620,7 +2795,9 @@ export async function syncAccountCampaignsToFirestore(params: {
     const pageByMetaPageId = new Map<string, FacebookPage>();
     const pageByNormName = new Map<string, FacebookPage>();
     const pageIdByMetaPageId = new Map<string, string>();
+    const pageNameById = new Map<string, string>();
     for (const existing of currentPages) {
+      pageNameById.set(existing.id, existing.pageName);
       if (existing.metaPageId) {
         pageByMetaPageId.set(existing.metaPageId, existing);
         pageIdByMetaPageId.set(existing.metaPageId, existing.id);
@@ -2646,7 +2823,10 @@ export async function syncAccountCampaignsToFirestore(params: {
           Number(pa.impressions || 0) !== Number(pb.impressions || 0) ||
           Number(pa.reach || 0) !== Number(pb.reach || 0) ||
           Number(pa.clicks || 0) !== Number(pb.clicks || 0) ||
-          Number(pa.results || 0) !== Number(pb.results || 0)
+          Number(pa.results || 0) !== Number(pb.results || 0) ||
+          Number(pa.purchases ?? -1) !== Number(pb.purchases ?? -1) ||
+          Number(pa.messagingConversations ?? -1) !== Number(pb.messagingConversations ?? -1) ||
+          Number(pa.leads ?? -1) !== Number(pb.leads ?? -1)
         ) {
           return false;
         }
@@ -2664,7 +2844,8 @@ export async function syncAccountCampaignsToFirestore(params: {
       return true;
     };
 
-    for (const mp of res.pages) {
+    let touchedTargetPageTimestamp = false;
+    for (const mp of scopedResPages) {
       const existingPg =
         pageByMetaPageId.get(mp.metaPageId) ||
         pageByNormName.get(mp.pageName.trim().toLowerCase());
@@ -2679,13 +2860,16 @@ export async function syncAccountCampaignsToFirestore(params: {
           })
         );
         pageIdByMetaPageId.set(mp.metaPageId, createdId);
+        pageNameById.set(createdId, mp.pageName);
         dirtyPageIds.add(createdId);
       } else {
         pageIdByMetaPageId.set(mp.metaPageId, existingPg.id);
         const needsDesignation = existingPg.designatedAccountId !== res.adAccountId;
         const needsImageUpdate = Boolean(mp.profileImageUrl) && mp.profileImageUrl !== existingPg.profileImageUrl;
         const needsNameUpdate = Boolean(mp.pageName) && !mp.pageName.startsWith('Facebook Page ') && mp.pageName !== existingPg.pageName;
-        if (needsDesignation || needsImageUpdate || needsNameUpdate) {
+        const isExplicitTargetPage = Boolean(params.targetPage && existingPg.id === params.targetPage.id);
+        if (needsNameUpdate) pageNameById.set(existingPg.id, mp.pageName);
+        if (needsDesignation || needsImageUpdate || needsNameUpdate || isExplicitTargetPage) {
           await withFirestoreWriteTimeout(
             updateFacebookPage(
               existingPg.id,
@@ -2698,9 +2882,20 @@ export async function syncAccountCampaignsToFirestore(params: {
               { skipSnapshotSync: true }
             )
           );
+          if (isExplicitTargetPage) touchedTargetPageTimestamp = true;
           dirtyPageIds.add(existingPg.id);
         }
       }
+    }
+
+    if (params.targetPage && !touchedTargetPageTimestamp) {
+      await withFirestoreWriteTimeout(
+        updateFacebookPage(
+          params.targetPage.id,
+          { syncTimestamp: true },
+          { skipSnapshotSync: true }
+        )
+      ).catch(() => {});
     }
 
     const existingCmpByMetaId = new Map<string, Campaign>();
@@ -2708,109 +2903,198 @@ export async function syncAccountCampaignsToFirestore(params: {
       if (c.metaCampaignId) existingCmpByMetaId.set(c.metaCampaignId, c);
     }
 
-    const brandNewCount = res.campaigns.filter((mc) => !existingCmpByMetaId.has(mc.metaCampaignId)).length;
+    const brandNewCount = scopedResCampaigns.filter((mc) => !existingCmpByMetaId.has(mc.metaCampaignId)).length;
     const bulkSkipAuditLogs = brandNewCount > 3;
 
-    for (const mc of res.campaigns) {
-      let localPageId =
-        pageIdByMetaPageId.get(mc.metaPageId) ||
-        pageByNormName.get(mc.pageName.trim().toLowerCase())?.id;
-      if (!localPageId) {
-        localPageId = await withFirestoreWriteTimeout(
-          createFacebookPage({
-            metaPageId: mc.metaPageId,
-            pageName: mc.pageName,
-            profileImageUrl: mc.pageProfileImageUrl,
-            clientName: mc.pageName,
-            designatedAccountId: res.adAccountId,
-          })
-        );
-        pageIdByMetaPageId.set(mc.metaPageId, localPageId);
-        dirtyPageIds.add(localPageId);
-      }
+    let updatedCount = 0;
+    let createdCount = 0;
+    let failedCount = 0;
+    let firstError = '';
 
-      const existingCmp = existingCmpByMetaId.get(mc.metaCampaignId);
-      if (existingCmp) {
-        const nextBuyRate =
-          existingCmp.dollarBuyingRate !== undefined && existingCmp.dollarBuyingRate !== null
-            ? existingCmp.dollarBuyingRate
-            : resolvedDefaultRates.buyingRate;
-        const nextSellRate =
-          existingCmp.dollarSellingRate !== undefined && existingCmp.dollarSellingRate !== null
-            ? existingCmp.dollarSellingRate
-            : resolvedDefaultRates.sellingRate;
-        const nextThumb = sanitizeThumbnailUrl(mc.thumbnailUrl) || existingCmp.thumbnailUrl || '';
-        const prevThumb = existingCmp.thumbnailUrl || '';
-        const nextStart = (mc.startDate || '').slice(0, 40);
-        const nextEnd = (mc.endDate || '').slice(0, 40);
-        const nextDest = (mc.destinationType || '').slice(0, 60);
-        const nextOpt = (mc.optimizationGoal || '').slice(0, 60);
-        const nextSeries = Array.isArray(mc.dailySeries) && mc.dailySeries.length > 0 ? mc.dailySeries : existingCmp.dailySeries;
+    for (const mc of scopedResCampaigns) {
+      try {
+        let localPageId =
+          (params.targetPage ? params.targetPage.id : undefined) ||
+          pageIdByMetaPageId.get(mc.metaPageId) ||
+          pageByNormName.get(mc.pageName.trim().toLowerCase())?.id;
+        if (!localPageId) {
+          localPageId = await withFirestoreWriteTimeout(
+            createFacebookPage({
+              metaPageId: mc.metaPageId,
+              pageName: mc.pageName,
+              profileImageUrl: mc.pageProfileImageUrl,
+              clientName: mc.pageName,
+              designatedAccountId: res.adAccountId,
+            })
+          );
+          pageIdByMetaPageId.set(mc.metaPageId, localPageId);
+          pageNameById.set(localPageId, mc.pageName);
+          dirtyPageIds.add(localPageId);
+        }
 
-        // Skip no-op Firestore writes to stay well within daily Enterprise free-tier write unit limits
-        const isSalesCampaign = resolveCampaignResultMetric(mc).mode === 'order';
-        const compactSeries = (list: DailyPoint[]): DailyPoint[] =>
-          isSalesCampaign
-            ? list
-            : list.map((d) => ({
+        const resolvedPageName = (pageNameById.get(localPageId) || mc.pageName || '').trim().slice(0, 160);
+        const metricResolved = resolveCampaignResultMetric(mc);
+        const exactResults = metricResolved.resultCount;
+        const exactCostPerResult =
+          exactResults > 0 && mc.amountSpent > 0 ? Number((mc.amountSpent / exactResults).toFixed(2)) : 0;
+
+        const existingCmp = existingCmpByMetaId.get(mc.metaCampaignId);
+        if (existingCmp) {
+          const nextBuyRate =
+            existingCmp.dollarBuyingRate !== undefined && existingCmp.dollarBuyingRate !== null
+              ? existingCmp.dollarBuyingRate
+              : resolvedDefaultRates.buyingRate;
+          const nextSellRate =
+            existingCmp.dollarSellingRate !== undefined && existingCmp.dollarSellingRate !== null
+              ? existingCmp.dollarSellingRate
+              : resolvedDefaultRates.sellingRate;
+          const nextThumb = sanitizeThumbnailUrl(mc.thumbnailUrl) || sanitizeThumbnailUrl(existingCmp.thumbnailUrl) || '';
+          const prevThumb = existingCmp.thumbnailUrl || '';
+          const nextStart = (mc.startDate || '').slice(0, 40);
+          const nextEnd = (mc.endDate || '').slice(0, 40);
+          const nextDest = (mc.destinationType || '').slice(0, 60);
+          const nextOpt = (mc.optimizationGoal || '').slice(0, 60);
+          const nextSeries = Array.isArray(mc.dailySeries) && mc.dailySeries.length > 0 ? mc.dailySeries : existingCmp.dailySeries;
+
+          // Keep daily split fields (purchases, messagingConversations, leads) across all campaigns for accurate period filtering
+          const isSalesCampaign = metricResolved.mode === 'order';
+          const compactSeries = (list: DailyPoint[]): DailyPoint[] =>
+            isSalesCampaign
+              ? list
+              : list.map((d) => ({
+                  date: d.date,
+                  spend: d.spend,
+                  impressions: d.impressions,
+                  reach: d.reach,
+                  clicks: d.clicks,
+                  results: d.results,
+                  ...(d.purchases !== undefined ? { purchases: d.purchases } : {}),
+                  ...(d.messagingConversations !== undefined
+                    ? { messagingConversations: d.messagingConversations }
+                    : {}),
+                  ...(d.leads !== undefined ? { leads: d.leads } : {}),
+                }));
+          const normalizedNextSeries = compactSeries(nextSeries);
+          const salesFieldsMatch =
+            !isSalesCampaign ||
+            (Number(existingCmp.ctr || 0) === Number(mc.ctr || 0) &&
+              Number(existingCmp.linkCtr || 0) === Number(mc.linkCtr || 0) &&
+              Number(existingCmp.outboundClicks || 0) === Number(mc.outboundClicks || 0) &&
+              Number(existingCmp.roas || 0) === Number(mc.roas || 0) &&
+              Number(existingCmp.video3sViews || 0) === Number(mc.video3sViews || 0) &&
+              Number(existingCmp.videoThruPlays || 0) === Number(mc.videoThruPlays || 0) &&
+              Number(existingCmp.hookRate || 0) === Number(mc.hookRate || 0) &&
+              Number(existingCmp.holdRate || 0) === Number(mc.holdRate || 0));
+
+          const cleanNextCampaignName = mc.campaignName.trim().slice(0, 200);
+          const isUnchanged =
+            existingCmp.pageId === localPageId &&
+            existingCmp.pageName === resolvedPageName &&
+            existingCmp.campaignName === cleanNextCampaignName &&
+            prevThumb === nextThumb &&
+            existingCmp.status === mc.status &&
+            existingCmp.objective === mc.objective &&
+            (existingCmp.destinationType || '') === nextDest &&
+            (existingCmp.optimizationGoal || '') === nextOpt &&
+            Number(existingCmp.budget || 0) === Number(mc.budget || 0) &&
+            existingCmp.budgetType === mc.budgetType &&
+            Number(existingCmp.amountSpent || 0) === Number(mc.amountSpent || 0) &&
+            Number(existingCmp.impressions || 0) === Number(mc.impressions || 0) &&
+            Number(existingCmp.reach || 0) === Number(mc.reach || 0) &&
+            Number(existingCmp.clicks || 0) === Number(mc.clicks || 0) &&
+            Number(existingCmp.linkClicks || 0) === Number(mc.linkClicks || 0) &&
+            Number(existingCmp.messagingConversations || 0) === Number(mc.messagingConversations || 0) &&
+            Number(existingCmp.leads || 0) === Number(mc.leads || 0) &&
+            Number(existingCmp.purchases || 0) === Number(mc.purchases || 0) &&
+            Number(existingCmp.purchaseValue || 0) === Number(mc.purchaseValue || 0) &&
+            Number(existingCmp.results || 0) === exactResults &&
+            Number(existingCmp.costPerResult || 0) === exactCostPerResult &&
+            salesFieldsMatch &&
+            (existingCmp.startDate || '') === nextStart &&
+            (existingCmp.endDate || '') === nextEnd &&
+            Number(existingCmp.dollarBuyingRate ?? -1) === Number(nextBuyRate ?? -1) &&
+            Number(existingCmp.dollarSellingRate ?? -1) === Number(nextSellRate ?? -1) &&
+            areDailySeriesEqual(existingCmp.dailySeries, normalizedNextSeries, isSalesCampaign);
+
+          if (isUnchanged) continue;
+
+          await withFirestoreWriteTimeout(
+            updateCampaignMetrics(
+              existingCmp,
+              {
+                pageId: localPageId,
+                pageName: resolvedPageName,
+                campaignName: cleanNextCampaignName,
+                ...(nextThumb !== prevThumb ? { thumbnailUrl: nextThumb } : {}),
+                status: mc.status,
+                objective: mc.objective,
+                destinationType: nextDest,
+                optimizationGoal: nextOpt,
+                budget: mc.budget,
+                budgetType: mc.budgetType,
+                amountSpent: mc.amountSpent,
+                impressions: mc.impressions,
+                reach: mc.reach,
+                clicks: mc.clicks,
+                linkClicks: mc.linkClicks,
+                outboundClicks: Math.max(0, Number(mc.outboundClicks || 0)),
+                messagingConversations: mc.messagingConversations,
+                leads: mc.leads,
+                purchases: mc.purchases,
+                purchaseValue: mc.purchaseValue,
+                results: exactResults,
+                costPerResult: exactCostPerResult,
+                cpm: mc.cpm,
+                cpc: mc.cpc,
+                ctr: mc.ctr,
+                linkCtr: Math.max(0, Number(mc.linkCtr || 0)),
+                roas: mc.roas,
+                video3sViews: Math.max(0, Number(mc.video3sViews || 0)),
+                videoThruPlays: Math.max(0, Number(mc.videoThruPlays || 0)),
+                hookRate: Math.max(0, Number(mc.hookRate || 0)),
+                holdRate: Math.max(0, Number(mc.holdRate || 0)),
+                startDate: nextStart,
+                endDate: nextEnd,
+                dailySeries: normalizedNextSeries,
+                dollarBuyingRate: nextBuyRate,
+                dollarSellingRate: nextSellRate,
+                sourceType: 'meta_api',
+              },
+              { skipSnapshotSync: true }
+            )
+          );
+          updatedCount++;
+          dirtyPageIds.add(existingCmp.pageId);
+          dirtyPageIds.add(localPageId);
+        } else {
+          const isSalesNew = metricResolved.mode === 'order';
+          const initialSeries = isSalesNew
+            ? mc.dailySeries
+            : (mc.dailySeries || []).map((d) => ({
                 date: d.date,
                 spend: d.spend,
                 impressions: d.impressions,
                 reach: d.reach,
                 clicks: d.clicks,
                 results: d.results,
+                ...(d.purchases !== undefined ? { purchases: d.purchases } : {}),
+                ...(d.messagingConversations !== undefined
+                  ? { messagingConversations: d.messagingConversations }
+                  : {}),
+                ...(d.leads !== undefined ? { leads: d.leads } : {}),
               }));
-        const normalizedNextSeries = compactSeries(nextSeries);
-        const salesFieldsMatch =
-          !isSalesCampaign ||
-          (Number(existingCmp.ctr || 0) === Number(mc.ctr || 0) &&
-            Number(existingCmp.linkCtr || 0) === Number(mc.linkCtr || 0) &&
-            Number(existingCmp.outboundClicks || 0) === Number(mc.outboundClicks || 0) &&
-            Number(existingCmp.roas || 0) === Number(mc.roas || 0) &&
-            Number(existingCmp.video3sViews || 0) === Number(mc.video3sViews || 0) &&
-            Number(existingCmp.videoThruPlays || 0) === Number(mc.videoThruPlays || 0) &&
-            Number(existingCmp.hookRate || 0) === Number(mc.hookRate || 0) &&
-            Number(existingCmp.holdRate || 0) === Number(mc.holdRate || 0));
-
-        const isUnchanged =
-          existingCmp.campaignName === mc.campaignName &&
-          prevThumb === nextThumb &&
-          existingCmp.status === mc.status &&
-          existingCmp.objective === mc.objective &&
-          (existingCmp.destinationType || '') === nextDest &&
-          (existingCmp.optimizationGoal || '') === nextOpt &&
-          Number(existingCmp.budget || 0) === Number(mc.budget || 0) &&
-          existingCmp.budgetType === mc.budgetType &&
-          Number(existingCmp.amountSpent || 0) === Number(mc.amountSpent || 0) &&
-          Number(existingCmp.impressions || 0) === Number(mc.impressions || 0) &&
-          Number(existingCmp.reach || 0) === Number(mc.reach || 0) &&
-          Number(existingCmp.clicks || 0) === Number(mc.clicks || 0) &&
-          Number(existingCmp.linkClicks || 0) === Number(mc.linkClicks || 0) &&
-          Number(existingCmp.messagingConversations || 0) === Number(mc.messagingConversations || 0) &&
-          Number(existingCmp.leads || 0) === Number(mc.leads || 0) &&
-          Number(existingCmp.purchases || 0) === Number(mc.purchases || 0) &&
-          Number(existingCmp.purchaseValue || 0) === Number(mc.purchaseValue || 0) &&
-          Number(existingCmp.results || 0) === Number(mc.results || 0) &&
-          Number(existingCmp.costPerResult || 0) === Number(mc.costPerResult || 0) &&
-          salesFieldsMatch &&
-          (existingCmp.startDate || '') === nextStart &&
-          (existingCmp.endDate || '') === nextEnd &&
-          Number(existingCmp.dollarBuyingRate ?? -1) === Number(nextBuyRate ?? -1) &&
-          Number(existingCmp.dollarSellingRate ?? -1) === Number(nextSellRate ?? -1) &&
-          areDailySeriesEqual(existingCmp.dailySeries, normalizedNextSeries, isSalesCampaign);
-
-        if (isUnchanged) continue;
-
-        await withFirestoreWriteTimeout(
-          updateCampaignMetrics(
-            existingCmp,
-            {
+          await withFirestoreWriteTimeout(
+            createCampaign({
+              pageId: localPageId,
+              pageName: resolvedPageName || mc.pageName,
+              adAccountId: mc.adAccountId,
+              metaCampaignId: mc.metaCampaignId,
               campaignName: mc.campaignName,
-              ...(mc.thumbnailUrl ? { thumbnailUrl: mc.thumbnailUrl } : {}),
+              thumbnailUrl: mc.thumbnailUrl || '',
               status: mc.status,
               objective: mc.objective,
-              destinationType: nextDest,
-              optimizationGoal: nextOpt,
+              destinationType: mc.destinationType || '',
+              optimizationGoal: mc.optimizationGoal || '',
               budget: mc.budget,
               budgetType: mc.budgetType,
               amountSpent: mc.amountSpent,
@@ -2823,10 +3107,7 @@ export async function syncAccountCampaignsToFirestore(params: {
               leads: mc.leads,
               purchases: mc.purchases,
               purchaseValue: mc.purchaseValue,
-              results: mc.results,
-              costPerResult: mc.costPerResult,
-              cpm: mc.cpm,
-              cpc: mc.cpc,
+              results: exactResults,
               ctr: mc.ctr,
               linkCtr: Math.max(0, Number(mc.linkCtr || 0)),
               roas: mc.roas,
@@ -2834,84 +3115,46 @@ export async function syncAccountCampaignsToFirestore(params: {
               videoThruPlays: Math.max(0, Number(mc.videoThruPlays || 0)),
               hookRate: Math.max(0, Number(mc.hookRate || 0)),
               holdRate: Math.max(0, Number(mc.holdRate || 0)),
-              startDate: nextStart,
-              endDate: nextEnd,
-              dailySeries: normalizedNextSeries,
-              dollarBuyingRate: nextBuyRate,
-              dollarSellingRate: nextSellRate,
+              startDate: mc.startDate,
+              endDate: mc.endDate,
+              dailySeries: initialSeries,
+              dollarBuyingRate: resolvedDefaultRates.buyingRate,
+              dollarSellingRate: resolvedDefaultRates.sellingRate,
               sourceType: 'meta_api',
-            },
-            { skipSnapshotSync: true }
-          )
-        );
-        dirtyPageIds.add(existingCmp.pageId);
-      } else {
-        const isSalesNew = resolveCampaignResultMetric(mc).mode === 'order';
-        const initialSeries = isSalesNew
-          ? mc.dailySeries
-          : (mc.dailySeries || []).map((d) => ({
-              date: d.date,
-              spend: d.spend,
-              impressions: d.impressions,
-              reach: d.reach,
-              clicks: d.clicks,
-              results: d.results,
-            }));
-        await withFirestoreWriteTimeout(
-          createCampaign({
-            pageId: localPageId,
-            pageName: mc.pageName,
-            adAccountId: mc.adAccountId,
-            metaCampaignId: mc.metaCampaignId,
-            campaignName: mc.campaignName,
-            thumbnailUrl: mc.thumbnailUrl || '',
-            status: mc.status,
-            objective: mc.objective,
-            destinationType: mc.destinationType || '',
-            optimizationGoal: mc.optimizationGoal || '',
-            budget: mc.budget,
-            budgetType: mc.budgetType,
-            amountSpent: mc.amountSpent,
-            impressions: mc.impressions,
-            reach: mc.reach,
-            clicks: mc.clicks,
-            linkClicks: mc.linkClicks,
-            outboundClicks: Math.max(0, Number(mc.outboundClicks || 0)),
-            messagingConversations: mc.messagingConversations,
-            leads: mc.leads,
-            purchases: mc.purchases,
-            purchaseValue: mc.purchaseValue,
-            ctr: mc.ctr,
-            linkCtr: Math.max(0, Number(mc.linkCtr || 0)),
-            roas: mc.roas,
-            video3sViews: Math.max(0, Number(mc.video3sViews || 0)),
-            videoThruPlays: Math.max(0, Number(mc.videoThruPlays || 0)),
-            hookRate: Math.max(0, Number(mc.hookRate || 0)),
-            holdRate: Math.max(0, Number(mc.holdRate || 0)),
-            startDate: mc.startDate,
-            endDate: mc.endDate,
-            dailySeries: initialSeries,
-            dollarBuyingRate: resolvedDefaultRates.buyingRate,
-            dollarSellingRate: resolvedDefaultRates.sellingRate,
-            sourceType: 'meta_api',
-            skipSnapshotSync: true,
-            skipAuditLogs: bulkSkipAuditLogs,
-          })
-        );
-        dirtyPageIds.add(localPageId);
+              skipSnapshotSync: true,
+              skipAuditLogs: bulkSkipAuditLogs,
+            })
+          );
+          createdCount++;
+          dirtyPageIds.add(localPageId);
+        }
+      } catch (err: any) {
+        if (isFirestoreQuotaError(err)) throw err;
+        failedCount++;
+        if (!firstError) {
+          firstError = formatFirestoreActionError(err, `Failed on ${mc.campaignName}`);
+        }
       }
     }
 
     // Batch-refresh only affected active share snapshots ONCE (eliminates O(N^2) snapshot rewrites!)
     if (dirtyPageIds.size > 0) {
-      await withFirestoreWriteTimeout(syncSnapshotsForPagesOnce(dirtyPageIds), 20_000);
+      await withFirestoreWriteTimeout(syncSnapshotsForPagesOnce(dirtyPageIds), 20_000).catch(() => {});
+    }
+
+    if (failedCount > 0 && updatedCount === 0 && createdCount === 0 && scopedResCampaigns.length > 0) {
+      throw new Error(firstError || `Failed to save synced campaigns (${failedCount} error(s)).`);
     }
 
     return {
-      campaignsCount: res.campaigns.length,
-      pagesCount: res.pages.length,
+      campaignsCount: scopedResCampaigns.length,
+      pagesCount: params.targetPage ? 1 : scopedResPages.length,
       adAccountId: res.adAccountId,
       accountSummary: res.accountSummary ?? null,
+      updatedCount,
+      createdCount,
+      failedCount,
+      firstError: firstError || undefined,
     };
   })();
 

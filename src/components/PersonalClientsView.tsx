@@ -440,7 +440,7 @@ export const PersonalClientsView: React.FC<PersonalClientsViewProps> = ({
             className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200/90 dark:border-slate-700 bg-white dark:bg-[#111a2e] px-3.5 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap transition-colors self-start sm:self-auto"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${syncingId === 'ALL' ? 'animate-spin' : ''}`} />
-            {syncingId === 'ALL' ? 'Refreshing all…' : 'Refresh all Meta'}
+            {syncingId === 'ALL' ? 'Pulling all…' : 'Pull All Limits'}
           </button>
         )}
       </div>
@@ -915,7 +915,7 @@ export const PersonalClientsView: React.FC<PersonalClientsViewProps> = ({
                             syncingId === acc.id ? 'animate-spin' : ''
                           }`}
                         />
-                        {syncingId === acc.id ? 'Syncing…' : 'Refresh'}
+                        {syncingId === acc.id ? 'Pulling…' : 'Pull Limit'}
                       </button>
                     ) : (
                       <div className="hidden md:block bg-slate-50/40 dark:bg-slate-800/20" />
@@ -928,11 +928,38 @@ export const PersonalClientsView: React.FC<PersonalClientsViewProps> = ({
         </div>
       )}
 
-      {/* Live Campaigns Modal (0 Firestore writes) */}
+      {/* Live Campaigns Modal (syncs account card totals only when values changed) */}
       {modal.type === 'campaigns' && (
         <AccountCampaignsModal
           account={modal.account}
           onClose={() => setModal({ type: 'none' })}
+          onAccountSynced={(liveAcc) => {
+            const target = modal.account;
+            if (!canManageAccounts || !target.id || target.id.startsWith('preview_')) return;
+            const changed =
+              Math.abs((target.amountSpent || 0) - (liveAcc.amountSpent || 0)) > 0.009 ||
+              Math.abs((target.spentToday || 0) - (liveAcc.spentToday || 0)) > 0.009 ||
+              Math.abs((target.spentThisMonth || 0) - (liveAcc.spentThisMonth || 0)) > 0.009 ||
+              Math.abs((target.spendingLimit || 0) - (liveAcc.spendingLimit || 0)) > 0.009 ||
+              Number(target.activeCampaignCount || 0) !== Number(liveAcc.activeCampaignCount || 0) ||
+              Math.abs((target.outstandingBalance || 0) - (liveAcc.outstandingBalance || 0)) > 0.009 ||
+              target.status !== liveAcc.status;
+            if (!changed) return;
+            void updateAdAccountDetails(target, {
+              accountName: liveAcc.accountName,
+              status: liveAcc.status,
+              spendingLimit: liveAcc.spendingLimit,
+              amountSpent: liveAcc.amountSpent,
+              outstandingBalance: liveAcc.outstandingBalance,
+              activeCampaignCount: liveAcc.activeCampaignCount,
+              spentToday: liveAcc.spentToday,
+              spentThisMonth: liveAcc.spentThisMonth,
+              metaActualSpendCap: liveAcc.metaActualSpendCap,
+              sourceType: 'meta_api',
+              isPersonalClient: true,
+              syncTimestamp: true,
+            }).catch(() => {});
+          }}
         />
       )}
 

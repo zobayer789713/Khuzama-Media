@@ -29,9 +29,11 @@ import { applyDynamicShareManifest, saveInstalledShareToken } from '../lib/pwa';
 import { ThemeToggleButton } from '../lib/themeContext';
 import {
   computeWebsiteSalesMetrics,
+  filterDailySeriesByPeriod,
   getCampaignMonthlySpend,
   getCurrentMonthKey,
   resolveCampaignResultMetric,
+  resolveDailyPointResults,
   sortCampaignsByPriority,
   summarizeCampaignCostMetric,
 } from '../lib/accountFilters';
@@ -65,35 +67,21 @@ type CampaignReportTab = 'report' | 'request';
 
 const AUTO_SYNC_INTERVAL_MS = 15 * 60 * 1000;
 
-function toLocalDateStr(d: Date): string {
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-}
+const SHARE_TIMEZONE = 'Asia/Dhaka';
 
-function filterSeries(series: DailyPoint[], period: PeriodFilter): DailyPoint[] {
-  if (!series || series.length === 0 || period === 'all') return series || [];
-  const now = new Date();
-  const todayStr = toLocalDateStr(now);
-  const y = new Date(now);
-  y.setDate(now.getDate() - 1);
-  const yesterdayStr = toLocalDateStr(y);
-
-  if (period === 'today') return series.filter((d) => d.date === todayStr);
-  if (period === 'yesterday') return series.filter((d) => d.date === yesterdayStr);
-  if (period === 'last_7d') {
-    const cut = new Date(now);
-    cut.setDate(now.getDate() - 6);
-    return series.filter((d) => d.date >= toLocalDateStr(cut));
-  }
-  if (period === 'last_30d') {
-    const cut = new Date(now);
-    cut.setDate(now.getDate() - 29);
-    return series.filter((d) => d.date >= toLocalDateStr(cut));
-  }
-  if (period === 'this_month') {
-    return series.filter((d) => d.date.startsWith(todayStr.slice(0, 7)));
-  }
-  return series;
-}
+const ZERO_SERIES_POINT: DailyPoint = {
+  date: '',
+  spend: 0,
+  impressions: 0,
+  reach: 0,
+  clicks: 0,
+  results: 0,
+  linkClicks: 0,
+  outboundClicks: 0,
+  purchaseValue: 0,
+  video3sViews: 0,
+  videoThruPlays: 0,
+};
 
 function formatCountdown(ms: number): string {
   const totalSec = Math.max(0, Math.ceil(ms / 1000));
@@ -109,27 +97,44 @@ function computePeriodStats(campaigns: SharedCampaignItem[], period: PeriodFilte
   let clicks = 0;
   let results = 0;
 
-  for (const c of campaigns) {
-    const hasSeries = c.dailySeries && c.dailySeries.length > 0;
-    const filtered = hasSeries ? filterSeries(c.dailySeries, period) : [];
-    if (period === 'all' || !hasSeries) {
+  const summaryInputs = campaigns.map((c) => {
+    const metric = resolveCampaignResultMetric(c);
+    if (period === 'all') {
       spent += c.amountSpent;
       impressions += c.impressions;
       reach += c.reach;
       clicks += c.clicks;
-      results += c.results;
-    } else {
-      spent += filtered.reduce((s, d) => s + d.spend, 0);
-      impressions += filtered.reduce((s, d) => s + d.impressions, 0);
-      reach += filtered.reduce((s, d) => s + d.reach, 0);
-      clicks += filtered.reduce((s, d) => s + d.clicks, 0);
-      results += filtered.reduce((s, d) => s + d.results, 0);
+      results += metric.resultCount;
+      return c;
     }
-  }
+
+    const filtered = filterDailySeriesByPeriod(c.dailySeries || [], period, SHARE_TIMEZONE);
+    const pSpent = filtered.reduce((s, d) => s + Number(d.spend || 0), 0);
+    const pImpr = filtered.reduce((s, d) => s + Number(d.impressions || 0), 0);
+    const pReach = filtered.reduce((s, d) => s + Number(d.reach || 0), 0);
+    const pClicks = filtered.reduce((s, d) => s + Number(d.clicks || 0), 0);
+    const pResults = filtered.reduce((s, d) => s + resolveDailyPointResults(d, metric.mode), 0);
+
+    spent += pSpent;
+    impressions += pImpr;
+    reach += pReach;
+    clicks += pClicks;
+    results += pResults;
+
+    return {
+      ...c,
+      amountSpent: pSpent,
+      results: pResults,
+      purchases: metric.mode === 'order' ? pResults : c.purchases,
+      messagingConversations: metric.mode === 'message' ? pResults : c.messagingConversations,
+      leads: metric.mode === 'lead' ? pResults : c.leads,
+      costPerResult: pResults > 0 && pSpent > 0 ? pSpent / pResults : 0,
+    };
+  });
 
   const activeCampaigns = campaigns.filter((c) => c.status === 'Active').length;
-  const costPerResult = results > 0 ? spent / results : 0;
-  const costSummary = summarizeCampaignCostMetric(campaigns);
+  const costPerResult = results > 0 && spent > 0 ? spent / results : 0;
+  const costSummary = summarizeCampaignCostMetric(summaryInputs);
 
   return {
     spent,
@@ -166,16 +171,24 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
   const [selectedCampaignId, setSelectedCampaignId] = useState<string | null>(null);
 
   const mountedRef = useRef(true);
+  const retryTimerRef = useRef<number | null>(null);
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current);
+      }
     };
   }, []);
 
   const performLiveSync = useCallback(
-    async (force = false) => {
+    async (force = false, allowRetryOnFail = false) => {
       if (!token) return;
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
       setSyncingLive(true);
       try {
         const res = await syncPublicShareSnapshotApi(token, force);
@@ -185,6 +198,12 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
           if (Array.isArray(res.pageGroups)) setLivePageGroups(res.pageGroups);
           if (Array.isArray(res.campaigns)) setLiveCampaigns(res.campaigns);
           if (res.syncedAt) setLastLiveSyncAt(res.syncedAt);
+        } else if (allowRetryOnFail) {
+          retryTimerRef.current = window.setTimeout(() => {
+            if (mountedRef.current) {
+              void performLiveSync(false, false);
+            }
+          }, 4_500);
         }
       } finally {
         if (mountedRef.current) {
@@ -212,7 +231,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
         setLoading(false);
         const isExpired = res?.expiresAt ? res.expiresAt.getTime() < Date.now() : false;
         if (res && res.isActive && !isExpired) {
-          void performLiveSync(false);
+          void performLiveSync(false, true);
         }
       })
       .catch(() => {
@@ -220,7 +239,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
       });
 
     const intervalId = window.setInterval(() => {
-      void performLiveSync(true);
+      void performLiveSync(true, false);
     }, AUTO_SYNC_INTERVAL_MS);
 
     return () => {
@@ -555,12 +574,51 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
               {filteredList.map((cmp) => {
                 const metric = resolveCampaignResultMetric(cmp);
                 const periodSeries =
-                  period !== 'all' && Array.isArray(cmp.dailySeries) && cmp.dailySeries.length > 0
-                    ? filterSeries(cmp.dailySeries, period)
+                  period !== 'all'
+                    ? filterDailySeriesByPeriod(cmp.dailySeries || [], period, SHARE_TIMEZONE)
                     : null;
+                const rowSpent =
+                  period === 'all'
+                    ? cmp.amountSpent
+                    : (periodSeries || []).reduce((s, d) => s + Number(d.spend || 0), 0);
+                const rowResults =
+                  period === 'all'
+                    ? metric.resultCount
+                    : (periodSeries || []).reduce((s, d) => s + resolveDailyPointResults(d, metric.mode), 0);
+                const rowCost =
+                  rowResults > 0 && rowSpent > 0
+                    ? rowSpent / rowResults
+                    : period === 'all'
+                      ? metric.costValue
+                      : 0;
+                const rowReach =
+                  period === 'all'
+                    ? cmp.reach
+                    : (periodSeries || []).reduce((s, d) => s + Number(d.reach || 0), 0);
+                const rowImpr =
+                  period === 'all'
+                    ? cmp.impressions
+                    : (periodSeries || []).reduce((s, d) => s + Number(d.impressions || 0), 0);
+                const rowClicks =
+                  period === 'all'
+                    ? cmp.clicks
+                    : (periodSeries || []).reduce((s, d) => s + Number(d.clicks || 0), 0);
+                const rowCtr =
+                  period === 'all'
+                    ? cmp.ctr
+                    : rowImpr > 0
+                      ? (rowClicks / rowImpr) * 100
+                      : 0;
                 const salesMetrics =
                   metric.mode === 'order'
-                    ? computeWebsiteSalesMetrics(cmp, periodSeries && periodSeries.length > 0 ? periodSeries : null)
+                    ? computeWebsiteSalesMetrics(
+                        cmp,
+                        period === 'all'
+                          ? null
+                          : periodSeries && periodSeries.length > 0
+                            ? periodSeries
+                            : [ZERO_SERIES_POINT]
+                      )
                     : null;
                 const monthSpend = getCampaignMonthlySpend(cmp, currentMonthKey);
                 const statusDotCls =
@@ -617,7 +675,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
                           Spent
                         </div>
                         <div className="mt-0.5 text-xs sm:text-sm font-bold text-slate-900 dark:text-white tabular-nums">
-                          {formatCurrency(cmp.amountSpent, currencyCode)}
+                          {formatCurrency(rowSpent, currencyCode)}
                         </div>
                         <div className="text-[10px] font-medium text-blue-700 dark:text-blue-400 tabular-nums">
                           This mo: {formatCurrency(monthSpend, currencyCode)}
@@ -628,7 +686,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
                           {metric.resultShortLabel}
                         </div>
                         <div className="mt-0.5 text-xs sm:text-sm font-bold text-blue-700 dark:text-blue-400 tabular-nums">
-                          {formatNumber(metric.resultCount)}
+                          {formatNumber(rowResults)}
                         </div>
                       </div>
                       <div>
@@ -636,7 +694,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
                           {metric.costShortLabel}
                         </div>
                         <div className="mt-0.5 text-xs sm:text-sm font-bold text-slate-900 dark:text-white tabular-nums">
-                          {formatCurrency(metric.costValue, currencyCode)}
+                          {formatCurrency(rowCost, currencyCode)}
                         </div>
                       </div>
                       <div>
@@ -644,7 +702,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
                           Reach
                         </div>
                         <div className="mt-0.5 text-xs sm:text-sm font-bold text-slate-900 dark:text-white tabular-nums">
-                          {formatCompact(cmp.reach)}
+                          {formatCompact(rowReach)}
                         </div>
                       </div>
                     </div>
@@ -734,11 +792,11 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
                               : `Outbound / Link Clicks: ${formatNumber(salesMetrics.linkClicks)} · Link CTR: ${salesMetrics.ctrLink.toFixed(2)}%`
                           }
                         >
-                          {formatCompact(cmp.impressions)} impr · {formatCompact(salesMetrics.displayOutboundClicks)} outbound
+                          {formatCompact(rowImpr)} impr · {formatCompact(salesMetrics.displayOutboundClicks)} outbound
                         </span>
                       ) : (
                         <span className="tabular-nums">
-                          {formatCompact(cmp.impressions)} impr · {cmp.ctr.toFixed(2)}% CTR
+                          {formatCompact(rowImpr)} impr · {rowCtr.toFixed(2)}% CTR
                         </span>
                       )}
                     </div>
@@ -767,14 +825,47 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
     if (!inspectedCampaign) return null;
     const metric = resolveCampaignResultMetric(inspectedCampaign);
     const inspectedPeriodSeries =
-      period !== 'all' && Array.isArray(inspectedCampaign.dailySeries) && inspectedCampaign.dailySeries.length > 0
-        ? filterSeries(inspectedCampaign.dailySeries, period)
-        : null;
+      period !== 'all'
+        ? filterDailySeriesByPeriod(inspectedCampaign.dailySeries || [], period, SHARE_TIMEZONE)
+        : inspectedCampaign.dailySeries || [];
+    const dispSpent =
+      period === 'all'
+        ? inspectedCampaign.amountSpent
+        : inspectedPeriodSeries.reduce((s, d) => s + Number(d.spend || 0), 0);
+    const dispResults =
+      period === 'all'
+        ? metric.resultCount
+        : inspectedPeriodSeries.reduce((s, d) => s + resolveDailyPointResults(d, metric.mode), 0);
+    const dispCost =
+      dispResults > 0 && dispSpent > 0
+        ? dispSpent / dispResults
+        : period === 'all'
+          ? metric.costValue
+          : 0;
+    const dispReach =
+      period === 'all'
+        ? inspectedCampaign.reach
+        : inspectedPeriodSeries.reduce((s, d) => s + Number(d.reach || 0), 0);
+    const dispImpr =
+      period === 'all'
+        ? inspectedCampaign.impressions
+        : inspectedPeriodSeries.reduce((s, d) => s + Number(d.impressions || 0), 0);
+    const dispClicks =
+      period === 'all'
+        ? inspectedCampaign.clicks
+        : inspectedPeriodSeries.reduce((s, d) => s + Number(d.clicks || 0), 0);
+    const dispCpc = dispClicks > 0 && dispSpent > 0 ? dispSpent / dispClicks : period === 'all' ? inspectedCampaign.cpc : 0;
+    const dispCtr = period === 'all' ? inspectedCampaign.ctr : dispImpr > 0 ? (dispClicks / dispImpr) * 100 : 0;
+    const dispCpm = dispImpr > 0 && dispSpent > 0 ? (dispSpent / dispImpr) * 1000 : period === 'all' ? inspectedCampaign.cpm : 0;
     const inspectedSalesMetrics =
       metric.mode === 'order'
         ? computeWebsiteSalesMetrics(
             inspectedCampaign,
-            inspectedPeriodSeries && inspectedPeriodSeries.length > 0 ? inspectedPeriodSeries : null
+            period === 'all'
+              ? null
+              : inspectedPeriodSeries.length > 0
+                ? inspectedPeriodSeries
+                : [ZERO_SERIES_POINT]
           )
         : null;
     return (
@@ -811,25 +902,25 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
             <div className="rounded-xl bg-slate-50 dark:bg-slate-800/70 p-3">
               <div className="text-xs text-slate-500 dark:text-slate-400">Amount Spent</div>
               <div className="font-bold text-slate-900 dark:text-white tabular-nums">
-                {formatCurrency(inspectedCampaign.amountSpent, currencyCode)}
+                {formatCurrency(dispSpent, currencyCode)}
               </div>
             </div>
             <div className="rounded-xl bg-slate-50 dark:bg-slate-800/70 p-3">
               <div className="text-xs text-slate-500 dark:text-slate-400">{metric.resultLabel}</div>
               <div className="font-bold text-blue-700 dark:text-blue-400 tabular-nums">
-                {formatNumber(metric.resultCount)}
+                {formatNumber(dispResults)}
               </div>
             </div>
             <div className="rounded-xl bg-slate-50 dark:bg-slate-800/70 p-3">
               <div className="text-xs text-slate-500 dark:text-slate-400">{metric.costLabel}</div>
               <div className="font-bold text-slate-900 dark:text-white tabular-nums">
-                {formatCurrency(metric.costValue, currencyCode)}
+                {formatCurrency(dispCost, currencyCode)}
               </div>
             </div>
             <div className="rounded-xl bg-slate-50 dark:bg-slate-800/70 p-3">
               <div className="text-xs text-slate-500 dark:text-slate-400">Reach / Impressions</div>
               <div className="font-bold text-slate-900 dark:text-white tabular-nums">
-                {formatCompact(inspectedCampaign.reach)} / {formatCompact(inspectedCampaign.impressions)}
+                {formatCompact(dispReach)} / {formatCompact(dispImpr)}
               </div>
               {inspectedSalesMetrics && (
                 <div className="mt-0.5 text-[11px] font-medium text-blue-600 dark:text-blue-400 tabular-nums">
@@ -840,8 +931,8 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
             <div className="rounded-xl bg-slate-50 dark:bg-slate-800/70 p-3">
               <div className="text-xs text-slate-500 dark:text-slate-400">CPC / CTR / CPM</div>
               <div className="font-bold text-slate-900 dark:text-white tabular-nums text-xs mt-0.5">
-                {formatCurrency(inspectedCampaign.cpc, currencyCode)} · {inspectedCampaign.ctr.toFixed(2)}% ·{' '}
-                {formatCurrency(inspectedCampaign.cpm, currencyCode)}
+                {formatCurrency(dispCpc, currencyCode)} · {dispCtr.toFixed(2)}% ·{' '}
+                {formatCurrency(dispCpm, currencyCode)}
               </div>
             </div>
             <div className="rounded-xl bg-slate-50 dark:bg-slate-800/70 p-3">
@@ -933,17 +1024,17 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
             </div>
           )}
 
-          {inspectedCampaign.dailySeries.length > 0 && (
+          {inspectedPeriodSeries.length > 0 && (
             <div className="pt-2">
               <h4 className="text-xs font-semibold text-slate-700 dark:text-slate-300 mb-2">Daily Breakdown</h4>
               <TrendAreaChart
-                data={inspectedCampaign.dailySeries.map((d) => ({
+                data={inspectedPeriodSeries.map((d) => ({
                   label: d.date.slice(5),
                   primary: d.spend,
-                  secondary: d.results,
+                  secondary: resolveDailyPointResults(d, metric.mode),
                 }))}
                 primaryLabel="Spend"
-                secondaryLabel="Results"
+                secondaryLabel={metric.resultShortLabel}
                 height={180}
               />
             </div>
@@ -1130,7 +1221,9 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
                 : 'No campaigns found for this Ad Account in the selected filter.'
             )
           ) : (
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div className="space-y-4">
+              {syncControlStrip}
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
               {/* Spending Overview Graph */}
               <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-xs">
                 <div className="flex items-center justify-between mb-4">
@@ -1187,6 +1280,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
                   </div>
                 )}
               </section>
+              </div>
             </div>
           )}
           {restoredFromInstall && onSwitchToStaffLogin && (

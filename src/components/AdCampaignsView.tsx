@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -34,6 +34,7 @@ import { ShareLinkModal } from './ShareLinkModal';
 import { useAuth } from '../lib/authContext';
 import {
   computeWebsiteSalesMetrics,
+  filterDailySeriesByPeriod,
   findNonKhuzamaCampaigns,
   findNonKhuzamaPages,
   getCampaignMonthlySpend,
@@ -43,9 +44,16 @@ import {
   KHUZAMA_CAMPAIGN_ACCOUNT_ID,
   KHUZAMA_CAMPAIGN_ACCOUNT_NAME,
   resolveCampaignResultMetric,
+  resolveDailyPointResults,
   sortCampaignsByPriority,
   summarizeCampaignCostMetric,
 } from '../lib/accountFilters';
+import {
+  isCampaignStaggerAutoPullEnabled,
+  markAllPagesPulledAt,
+  setCampaignStaggerAutoPullEnabled,
+  setPageLastAutoPullAt,
+} from '../lib/autoSync';
 import {
   formatCompact,
   formatCurrency,
@@ -79,27 +87,7 @@ interface AdCampaignsViewProps {
 
 type DateFilterPreset = 'all' | 'today' | 'yesterday' | 'last_7d' | 'last_30d' | 'this_month' | 'custom';
 
-const AUTO_CAMPAIGN_SYNC_COOLDOWN_MS = 60 * 60 * 1000;
-const AUTO_CAMPAIGN_SYNC_TS_KEY = 'khuzama_last_campaign_sync_v1';
 const KHUZAMA_SUMMARY_CACHE_KEY = 'khuzama_account_summary_v1';
-
-function readLastAutoCampaignSyncAt(): number {
-  try {
-    const raw = window.localStorage.getItem(AUTO_CAMPAIGN_SYNC_TS_KEY);
-    const n = raw ? Number(raw) : 0;
-    return Number.isFinite(n) ? n : 0;
-  } catch {
-    return 0;
-  }
-}
-
-function writeLastAutoCampaignSyncAt(ts: number): void {
-  try {
-    window.localStorage.setItem(AUTO_CAMPAIGN_SYNC_TS_KEY, String(ts));
-  } catch {
-    // ignore storage limits
-  }
-}
 
 function readCachedKhuzamaSummary(): MetaAccountBillingSummary | null {
   try {
@@ -126,48 +114,7 @@ function writeCachedKhuzamaSummary(summary: MetaAccountBillingSummary) {
 const inputCls =
   'w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-blue-500 dark:focus:border-blue-400 focus:outline-none';
 
-function toLocalDateStr(d: Date): string {
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-}
-
-function filterSeriesByRange(
-  series: DailyPoint[],
-  preset: DateFilterPreset,
-  customStart: string,
-  customEnd: string
-): DailyPoint[] {
-  if (!series || series.length === 0) return [];
-  if (preset === 'all') return series;
-
-  const now = new Date();
-  const todayStr = toLocalDateStr(now);
-  const yesterday = new Date(now);
-  yesterday.setDate(now.getDate() - 1);
-  const yesterdayStr = toLocalDateStr(yesterday);
-
-  if (preset === 'today') return series.filter((p) => p.date === todayStr);
-  if (preset === 'yesterday') return series.filter((p) => p.date === yesterdayStr);
-  if (preset === 'last_7d') {
-    const cut = new Date(now);
-    cut.setDate(now.getDate() - 6);
-    const cutStr = toLocalDateStr(cut);
-    return series.filter((p) => p.date >= cutStr);
-  }
-  if (preset === 'last_30d') {
-    const cut = new Date(now);
-    cut.setDate(now.getDate() - 29);
-    const cutStr = toLocalDateStr(cut);
-    return series.filter((p) => p.date >= cutStr);
-  }
-  if (preset === 'this_month') {
-    const ym = todayStr.slice(0, 7);
-    return series.filter((p) => p.date.startsWith(ym));
-  }
-  if (preset === 'custom' && customStart && customEnd) {
-    return series.filter((p) => p.date >= customStart && p.date <= customEnd);
-  }
-  return series;
-}
+// Uses timezone-aware filterDailySeriesByPeriod from ../lib/accountFilters
 
 export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
   accounts: _accounts,
@@ -187,7 +134,8 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
 
   const [selectedPageId, setSelectedPageId] = useState<string>(initialPageId || '__ALL__');
   const [statusFilter, setStatusFilter] = useState<'All' | CampaignStatus>('Active');
-  const [syncing, setSyncing] = useState(false);
+  const [syncingScope, setSyncingScope] = useState<'ALL' | string | null>(null);
+  const isSyncingAny = syncingScope !== null;
   const [cleaning, setCleaning] = useState(false);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [bannerSuccess, setBannerSuccess] = useState<string | null>(null);
@@ -195,6 +143,9 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
     readCachedKhuzamaSummary()
   );
   const [loadingBalance, setLoadingBalance] = useState(false);
+  const [staggerAutoPull, setStaggerAutoPull] = useState<boolean>(() =>
+    isCampaignStaggerAutoPullEnabled()
+  );
 
   // Modals
   const [showAddPage, setShowAddPage] = useState(false);
@@ -261,9 +212,6 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
   const rawCampaignsList = allCampaigns ?? campaigns;
   const rawPagesList = allPages ?? pages;
 
-  const latestSyncInputsRef = useRef({ rawPagesList, rawCampaignsList, pricing });
-  latestSyncInputsRef.current = { rawPagesList, rawCampaignsList, pricing };
-
   const refreshKhuzamaBalance = async () => {
     if (!isAdmin) return;
     setLoadingBalance(true);
@@ -282,48 +230,10 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
 
   useEffect(() => {
     if (!isAdmin) return;
-    void refreshKhuzamaBalance();
+    if (!readCachedKhuzamaSummary()) {
+      void refreshKhuzamaBalance();
+    }
   }, [isAdmin]);
-
-  // Run at most one lightweight silent sync per 60 minutes on view open (no aggressive setInterval Firestore polling).
-  // Admins can always click "Sync Khuzama Media" for an immediate refresh.
-  useEffect(() => {
-    if (!canManageCampaigns) return;
-
-    const runSilentSync = async () => {
-      const now = Date.now();
-      if (now - readLastAutoCampaignSyncAt() < AUTO_CAMPAIGN_SYNC_COOLDOWN_MS) return;
-      writeLastAutoCampaignSyncAt(now);
-      setSyncing(true);
-      try {
-        const res = await syncAccountCampaignsToFirestore({
-          adAccountId: KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID,
-          existingPages: latestSyncInputsRef.current.rawPagesList,
-          existingCampaigns: latestSyncInputsRef.current.rawCampaignsList,
-          pricing: latestSyncInputsRef.current.pricing,
-          datePreset: 'maximum',
-        });
-        if (res.accountSummary) {
-          setKhuzamaSummary(res.accountSummary);
-          writeCachedKhuzamaSummary(res.accountSummary);
-        }
-      } catch (err) {
-        if (isFirestoreQuotaError(err)) {
-          setBannerError(formatFirestoreActionError(err, 'Firestore daily write quota exceeded.'));
-        }
-      } finally {
-        setSyncing(false);
-      }
-    };
-
-    const initialTimer = window.setTimeout(() => {
-      void runSilentSync();
-    }, 1000);
-
-    return () => {
-      window.clearTimeout(initialTimer);
-    };
-  }, [canManageCampaigns]);
 
   const nonKhuzamaStats = useMemo(() => {
     const extraCampaigns = findNonKhuzamaCampaigns(rawCampaignsList, rawPagesList);
@@ -431,7 +341,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
     );
     const impressions = pageCampaigns.reduce((s, c) => s + c.impressions, 0);
     const reach = pageCampaigns.reduce((s, c) => s + c.reach, 0);
-    const results = pageCampaigns.reduce((s, c) => s + c.results, 0);
+    const results = pageCampaigns.reduce((s, c) => s + resolveCampaignResultMetric(c).resultCount, 0);
     const costSummary = summarizeCampaignCostMetric(pageCampaigns);
 
     return {
@@ -446,11 +356,11 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
     };
   }, [pageCampaigns, pageAllCampaigns, currentMonthKey]);
 
-  const handleSyncFromMeta = async () => {
-    setSyncing(true);
+  const handleSyncFromMeta = async (targetPage?: FacebookPage | null) => {
+    if (syncingScope !== null) return;
+    setSyncingScope(targetPage ? targetPage.id : 'ALL');
     setBannerError(null);
     setBannerSuccess(null);
-    writeLastAutoCampaignSyncAt(Date.now());
 
     try {
       const res = await syncAccountCampaignsToFirestore({
@@ -459,22 +369,46 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
         existingCampaigns: rawCampaignsList,
         pricing,
         datePreset: 'maximum',
+        ...(targetPage
+          ? {
+              targetPage: {
+                id: targetPage.id,
+                metaPageId: targetPage.metaPageId,
+                pageName: targetPage.pageName,
+              },
+            }
+          : {}),
       });
 
       if (res.accountSummary) {
         setKhuzamaSummary(res.accountSummary);
         writeCachedKhuzamaSummary(res.accountSummary);
-      } else if (isAdmin) {
+      } else if (isAdmin && !targetPage) {
         void refreshKhuzamaBalance();
       }
 
-      setBannerSuccess(
-        `Synchronized ${res.campaignsCount} ${KHUZAMA_CAMPAIGN_ACCOUNT_NAME} (${KHUZAMA_CAMPAIGN_ACCOUNT_ID}) campaign(s) across ${res.pagesCount} Facebook Page(s).`
-      );
+      if (targetPage) {
+        setPageLastAutoPullAt(targetPage.id, Date.now());
+        setBannerSuccess(
+          `Pulled ${res.campaignsCount} campaign(s) for "${targetPage.pageName}" — ${res.createdCount} new, ${res.updatedCount} updated.`
+        );
+      } else {
+        markAllPagesPulledAt(rawPagesList, Date.now());
+        setBannerSuccess(
+          `Pulled ${res.campaignsCount} ${KHUZAMA_CAMPAIGN_ACCOUNT_NAME} (${KHUZAMA_CAMPAIGN_ACCOUNT_ID}) campaign(s) across ${res.pagesCount} Page(s) — ${res.createdCount} new, ${res.updatedCount} updated.`
+        );
+      }
+      if (res.failedCount > 0) {
+        setBannerError(
+          `${res.failedCount} campaign(s) could not be saved${res.firstError ? `: ${res.firstError}` : '.'}`
+        );
+      }
     } catch (err: any) {
       const friendly = formatFirestoreActionError(
         err,
-        'Failed to sync Khuzama Media campaigns from Meta Marketing API.'
+        targetPage
+          ? `Failed to pull campaigns for ${targetPage.pageName} from Meta API.`
+          : 'Failed to sync Khuzama Media campaigns from Meta Marketing API.'
       );
       setBannerError(friendly);
       if (!isFirestoreQuotaError(err)) {
@@ -487,7 +421,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
         }).catch(() => null);
       }
     } finally {
-      setSyncing(false);
+      setSyncingScope(null);
     }
   };
 
@@ -618,7 +552,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
   const detailSeries = useMemo(() => {
     if (!selectedCampaign) return [];
     const base = liveInsightsSeries ?? selectedCampaign.dailySeries ?? [];
-    return filterSeriesByRange(base, datePreset, customStart, customEnd);
+    return filterDailySeriesByPeriod(base, datePreset, 'Asia/Dhaka', customStart, customEnd);
   }, [selectedCampaign, liveInsightsSeries, datePreset, customStart, customEnd]);
 
   return (
@@ -669,14 +603,31 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
             </div>
 
             {canManageCampaigns && (
-              <button
-                type="button"
-                onClick={() => setShowAddPage(true)}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 dark:bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 dark:hover:bg-blue-700 whitespace-nowrap transition-colors"
-              >
-                <Plus className="h-3.5 w-3.5" />
-                Add Facebook Page
-              </button>
+              <>
+                <select
+                  value={staggerAutoPull ? 'staggered' : 'off'}
+                  onChange={(e) => {
+                    const enabled = e.target.value === 'staggered';
+                    setStaggerAutoPull(enabled);
+                    setCampaignStaggerAutoPullEnabled(enabled);
+                  }}
+                  aria-label="Campaign auto pull schedule"
+                  title="Automatically pulls 1 Facebook Page every 1 minute (all pages within 10 mins each hour) instead of all at once"
+                  className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-medium text-slate-600 dark:text-slate-300 focus:border-blue-500 focus:outline-none"
+                >
+                  <option value="staggered">Auto pull: 1 page / 1m (1h)</option>
+                  <option value="off">Auto pull: Off</option>
+                </select>
+
+                <button
+                  type="button"
+                  onClick={() => setShowAddPage(true)}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 dark:bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 dark:hover:bg-blue-700 whitespace-nowrap transition-colors"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  Add Facebook Page
+                </button>
+              </>
             )}
           </div>
         )}
@@ -732,10 +683,12 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
             <div className="mt-5 flex flex-wrap justify-center gap-3">
               <button
                 type="button"
-                onClick={handleSyncFromMeta}
-                className="rounded-xl border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/60 px-4 py-2 text-sm font-semibold text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/70"
+                disabled={isSyncingAny}
+                onClick={() => void handleSyncFromMeta(null)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/60 px-4 py-2 text-sm font-semibold text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/70 disabled:opacity-50"
               >
-                Sync from Meta API
+                <RefreshCw className={`h-4 w-4 ${syncingScope === 'ALL' ? 'animate-spin' : ''}`} />
+                {syncingScope === 'ALL' ? 'Pulling All…' : 'Pull All Campaigns'}
               </button>
               <button
                 type="button"
@@ -858,6 +811,31 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                     <Link2 className="h-3.5 w-3.5" />
                     Generate Report Link
                   </button>
+                )}
+                {canManageCampaigns && (
+                  activePage ? (
+                    <button
+                      type="button"
+                      onClick={() => void handleSyncFromMeta(activePage)}
+                      disabled={isSyncingAny}
+                      title={`Pull latest campaigns for "${activePage.pageName}" only (low Meta API usage)`}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50 dark:bg-emerald-950/50 px-3.5 py-2 text-xs font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 disabled:opacity-50 whitespace-nowrap transition-colors"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${syncingScope === activePage.id ? 'animate-spin' : ''}`} />
+                      {syncingScope === activePage.id ? 'Pulling Page…' : 'Pull Page Campaigns'}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => void handleSyncFromMeta(null)}
+                      disabled={isSyncingAny}
+                      title={`Pull all campaigns across all pages in ${KHUZAMA_CAMPAIGN_ACCOUNT_NAME}`}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50 dark:bg-emerald-950/50 px-3.5 py-2 text-xs font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 disabled:opacity-50 whitespace-nowrap transition-colors"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${syncingScope === 'ALL' ? 'animate-spin' : ''}`} />
+                      {syncingScope === 'ALL' ? 'Pulling All…' : 'Pull All Campaigns'}
+                    </button>
+                  )
                 )}
                 {canManageCampaigns && (
                   <button
@@ -985,12 +963,27 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                   {canManageCampaigns && (
                     <button
                       type="button"
-                      onClick={handleSyncFromMeta}
-                      disabled={syncing}
+                      onClick={() => void handleSyncFromMeta(activePage)}
+                      disabled={isSyncingAny}
+                      title={
+                        activePage
+                          ? `Pull campaigns for "${activePage.pageName}" only`
+                          : `Pull all campaigns across ${KHUZAMA_CAMPAIGN_ACCOUNT_NAME}`
+                      }
                       className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 dark:border-blue-800/70 bg-blue-50 dark:bg-blue-950/60 px-3.5 py-1.5 text-xs font-semibold text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/70 disabled:opacity-50 whitespace-nowrap transition-colors"
                     >
-                      <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
-                      {syncing ? 'Syncing…' : `Sync ${KHUZAMA_CAMPAIGN_ACCOUNT_NAME}`}
+                      <RefreshCw
+                        className={`h-3.5 w-3.5 ${
+                          (activePage ? syncingScope === activePage.id : syncingScope === 'ALL') ? 'animate-spin' : ''
+                        }`}
+                      />
+                      {activePage
+                        ? syncingScope === activePage.id
+                          ? 'Pulling Page…'
+                          : `Pull "${activePage.pageName}"`
+                        : syncingScope === 'ALL'
+                          ? 'Pulling All…'
+                          : 'Pull All Campaigns'}
                     </button>
                   )}
                 </div>
@@ -1424,7 +1417,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                       : selectedCampaign.amountSpent;
                 const seriesResults =
                   useFilteredSeries && detailSeries.length > 0
-                    ? detailSeries.reduce((s, d) => s + d.results, 0)
+                    ? detailSeries.reduce((s, d) => s + resolveDailyPointResults(d, selMetric.mode), 0)
                     : useFilteredSeries
                       ? 0
                       : selMetric.resultCount;
@@ -1600,10 +1593,10 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                       data={detailSeries.map((d) => ({
                         label: d.date.slice(5),
                         primary: d.spend,
-                        secondary: d.results,
+                        secondary: resolveDailyPointResults(d, resolveCampaignResultMetric(selectedCampaign).mode),
                       }))}
                       primaryLabel="Spend"
-                      secondaryLabel="Results"
+                      secondaryLabel={resolveCampaignResultMetric(selectedCampaign).resultShortLabel}
                     />
                   </div>
                   <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-4">
