@@ -33,8 +33,46 @@ let deferredPromptStore: BeforeInstallPromptEvent | null = null;
 let installedStore = false;
 let alreadyInstalledOnDeviceStore = false;
 let swReadyStore = false;
+let apkUrlStore: string | null = null;
+let apkProbeStarted = false;
 let initialized = false;
 const listeners = new Set<() => void>();
+
+function resolveEnvApkUrl(): string | null {
+  try {
+    const raw = (
+      (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_ANDROID_APK_URL ||
+      ''
+    ).trim();
+    if (!raw) return null;
+    if (/^https?:\/\//i.test(raw) || raw.startsWith('/')) return raw;
+  } catch {
+    // Ignore env read issues
+  }
+  return null;
+}
+
+function probeAndroidApkAvailability(): void {
+  if (apkProbeStarted || typeof window === 'undefined') return;
+  apkProbeStarted = true;
+  const envUrl = resolveEnvApkUrl();
+  if (envUrl) {
+    apkUrlStore = envUrl;
+    notifyListeners();
+    return;
+  }
+  fetch('/khuzama-media.apk', { method: 'HEAD' })
+    .then((res) => {
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      if (res.ok && !ct.includes('text/html')) {
+        apkUrlStore = '/khuzama-media.apk';
+        notifyListeners();
+      }
+    })
+    .catch(() => {
+      // No static APK hosted yet
+    });
+}
 
 function notifyListeners() {
   listeners.forEach((fn) => fn());
@@ -112,6 +150,7 @@ export function initPWAListeners(): void {
   if (!installedStore && window.__khuzamaInstallPrompt) {
     deferredPromptStore = window.__khuzamaInstallPrompt;
   }
+  probeAndroidApkAvailability();
 
   window.addEventListener('beforeinstallprompt', (e: Event) => {
     e.preventDefault();
@@ -252,6 +291,7 @@ export function usePWAInstall() {
     isInstalled: installedStore,
     alreadyInstalledOnDevice: alreadyInstalledOnDeviceStore,
     swReady: swReadyStore,
+    apkDownloadUrl: apkUrlStore,
     inAppBrowser,
     isIOS: platform === 'ios',
     isAndroid: platform === 'android',

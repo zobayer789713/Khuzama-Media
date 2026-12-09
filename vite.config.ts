@@ -63,7 +63,7 @@ export default defineConfig(() => {
           // Keep non-recursive assets/*.{js,css} so icons from includeAssets are never duplicated
           // and chat attachment images in dist/assets/aistudio are excluded from precache.
           globPatterns: ['assets/*.{js,css,woff,woff2}', 'index.html'],
-          globIgnores: ['assets/aistudio/**', '**/assets/aistudio/**'],
+          globIgnores: ['assets/aistudio/**', '**/assets/aistudio/**', '*.apk', '**/*.apk'],
           navigateFallback: '/index.html',
           navigateFallbackDenylist: [/^\/api\//],
           runtimeCaching: [
