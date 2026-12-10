@@ -688,7 +688,7 @@ service cloud.firestore {
         (
           hasPerm('manageCampaigns') &&
           incoming().diff(existing()).affectedKeys().hasOnly([
-            'pageId', 'pageName', 'adAccountId', 'metaCampaignId',
+            'id', 'pageId', 'pageName', 'adAccountId', 'metaCampaignId',
             'campaignName', 'thumbnailUrl', 'status', 'objective', 'destinationType', 'optimizationGoal',
             'budget', 'budgetType',
             'amountSpent', 'impressions', 'reach', 'clicks', 'linkClicks', 'outboundClicks',
@@ -697,16 +697,23 @@ service cloud.firestore {
             'video3sViews', 'videoThruPlays', 'hookRate', 'holdRate',
             'startDate', 'endDate', 'dailySeries',
             'dollarBuyingRate', 'dollarSellingRate',
-            'sourceType', 'lastSyncedAt', 'updatedAt'
-          ])
+            'sourceType', 'lastSyncedAt', 'createdAt', 'updatedAt'
+          ]) &&
+          (!('id' in existing()) || incoming().id == existing().id) &&
+          incoming().id == campaignId &&
+          (
+            ('createdAt' in existing() && existing().createdAt is timestamp && incoming().createdAt == existing().createdAt) ||
+            ((!('createdAt' in existing()) || !(existing().createdAt is timestamp)) && incoming().createdAt == request.time)
+          )
         ) || (
           hasPerm('manageAdAccounts') &&
           incoming().diff(existing()).affectedKeys().hasOnly([
             'dollarBuyingRate', 'dollarSellingRate', 'updatedAt'
-          ])
+          ]) &&
+          'createdAt' in existing() &&
+          incoming().createdAt == existing().createdAt
         )
       ) &&
-        incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time;
       allow delete: if hasPerm('manageCampaigns') && isValidId(campaignId);
     }

@@ -1153,9 +1153,46 @@ export async function deleteFacebookPage(id: string, name: string) {
 
 function sanitizeThumbnailUrl(raw?: string | null): string | null {
   if (typeof raw !== 'string') return null;
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 2000 || !/^https:\/\//i.test(trimmed)) return null;
-  return trimmed;
+  const cleaned = raw.replace(/[\r\n]+/g, '').trim();
+  if (!cleaned || cleaned.length > 2000 || !/^https?:\/\/\S+$/i.test(cleaned)) return null;
+  return cleaned;
+}
+
+function sanitizeDailySeries(raw?: DailyPoint[] | null): DailyPoint[] {
+  if (!Array.isArray(raw)) return [];
+  const finiteNonNeg = (val: unknown): number => {
+    const n = Number(val ?? 0);
+    return Number.isFinite(n) ? Math.max(0, n) : 0;
+  };
+  return raw
+    .filter((pt): pt is DailyPoint => Boolean(pt && typeof pt === 'object' && typeof pt.date === 'string' && pt.date.trim().length > 0))
+    .slice(-90)
+    .map((pt) => {
+      const clean: DailyPoint = {
+        date: String(pt.date).trim().slice(0, 40),
+        spend: finiteNonNeg(pt.spend),
+        impressions: finiteNonNeg(pt.impressions),
+        reach: finiteNonNeg(pt.reach),
+        clicks: finiteNonNeg(pt.clicks),
+        results: finiteNonNeg(pt.results),
+      };
+      if (pt.linkClicks !== undefined) clean.linkClicks = finiteNonNeg(pt.linkClicks);
+      if (pt.outboundClicks !== undefined) clean.outboundClicks = finiteNonNeg(pt.outboundClicks);
+      if (pt.messagingConversations !== undefined) clean.messagingConversations = finiteNonNeg(pt.messagingConversations);
+      if (pt.leads !== undefined) clean.leads = finiteNonNeg(pt.leads);
+      if (pt.purchases !== undefined) clean.purchases = finiteNonNeg(pt.purchases);
+      if (pt.purchaseValue !== undefined) clean.purchaseValue = finiteNonNeg(pt.purchaseValue);
+      if (pt.video3sViews !== undefined) clean.video3sViews = finiteNonNeg(pt.video3sViews);
+      if (pt.videoThruPlays !== undefined) clean.videoThruPlays = finiteNonNeg(pt.videoThruPlays);
+      return clean;
+    });
+}
+
+function sanitizeOptionalRate(val: unknown): number | null {
+  if (val === null || val === undefined || val === '') return null;
+  const n = Number(val);
+  if (!Number.isFinite(n) || n < 0) return null;
+  return Number(n.toFixed(2));
 }
 
 export async function createCampaign(input: {
@@ -1243,50 +1280,44 @@ export async function createCampaign(input: {
     await setDoc(doc(db, 'campaigns', id), {
       id,
       pageId: input.pageId,
-      pageName: input.pageName.slice(0, 160),
-      adAccountId: input.adAccountId || null,
-      metaCampaignId: input.metaCampaignId || null,
-      campaignName: input.campaignName.trim().slice(0, 200),
+      pageName: input.pageName.trim().slice(0, 160) || 'Facebook Page',
+      adAccountId: input.adAccountId ? String(input.adAccountId).trim().slice(0, 128) || null : null,
+      metaCampaignId: input.metaCampaignId ? String(input.metaCampaignId).trim().slice(0, 80) || null : null,
+      campaignName: input.campaignName.trim().slice(0, 200) || 'Untitled Campaign',
       thumbnailUrl: sanitizeThumbnailUrl(input.thumbnailUrl),
-      status: input.status,
-      objective: input.objective.trim().slice(0, 100),
-      destinationType: input.destinationType ? input.destinationType.slice(0, 60) : null,
-      optimizationGoal: input.optimizationGoal ? input.optimizationGoal.slice(0, 60) : null,
-      budget: Number(input.budget || 0),
-      budgetType: input.budgetType,
-      amountSpent: Number(input.amountSpent || 0),
-      impressions: Number(input.impressions || 0),
-      reach: Number(input.reach || 0),
-      clicks: Number(input.clicks || 0),
-      linkClicks: Number(input.linkClicks || 0),
-      outboundClicks: Math.max(0, Number(input.outboundClicks || 0)),
-      messagingConversations: Number(input.messagingConversations || 0),
-      leads: Number(input.leads || 0),
-      purchases: Number(input.purchases || 0),
-      purchaseValue: Number(input.purchaseValue || 0),
-      results,
-      costPerResult,
-      cpm,
-      cpc,
-      ctr,
-      linkCtr,
-      roas,
-      video3sViews,
-      videoThruPlays,
-      hookRate,
-      holdRate,
-      startDate: input.startDate ? input.startDate.slice(0, 40) : null,
-      endDate: input.endDate ? input.endDate.slice(0, 40) : null,
-      dailySeries: (input.dailySeries || []).slice(-90),
-      dollarBuyingRate:
-        input.dollarBuyingRate !== undefined && input.dollarBuyingRate !== null
-          ? Math.max(0, Number(Number(input.dollarBuyingRate).toFixed(2)))
-          : null,
-      dollarSellingRate:
-        input.dollarSellingRate !== undefined && input.dollarSellingRate !== null
-          ? Math.max(0, Number(Number(input.dollarSellingRate).toFixed(2)))
-          : null,
-      sourceType: input.sourceType || 'manual',
+      status: input.status === 'Paused' || input.status === 'Completed' ? input.status : 'Active',
+      objective: input.objective.trim().slice(0, 100) || 'OUTCOME_ENGAGEMENT',
+      destinationType: input.destinationType ? input.destinationType.trim().slice(0, 60) || null : null,
+      optimizationGoal: input.optimizationGoal ? input.optimizationGoal.trim().slice(0, 60) || null : null,
+      budget: Math.max(0, Number.isFinite(Number(input.budget)) ? Number(input.budget) : 0),
+      budgetType: input.budgetType === 'lifetime' ? 'lifetime' : 'daily',
+      amountSpent: Math.max(0, Number.isFinite(Number(input.amountSpent)) ? Number(input.amountSpent) : 0),
+      impressions: Math.max(0, Number.isFinite(Number(input.impressions)) ? Number(input.impressions) : 0),
+      reach: Math.max(0, Number.isFinite(Number(input.reach)) ? Number(input.reach) : 0),
+      clicks: Math.max(0, Number.isFinite(Number(input.clicks)) ? Number(input.clicks) : 0),
+      linkClicks: Math.max(0, Number.isFinite(Number(input.linkClicks)) ? Number(input.linkClicks) : 0),
+      outboundClicks: Math.max(0, Number.isFinite(Number(input.outboundClicks)) ? Number(input.outboundClicks) : 0),
+      messagingConversations: Math.max(0, Number.isFinite(Number(input.messagingConversations)) ? Number(input.messagingConversations) : 0),
+      leads: Math.max(0, Number.isFinite(Number(input.leads)) ? Number(input.leads) : 0),
+      purchases: Math.max(0, Number.isFinite(Number(input.purchases)) ? Number(input.purchases) : 0),
+      purchaseValue: Math.max(0, Number.isFinite(Number(input.purchaseValue)) ? Number(input.purchaseValue) : 0),
+      results: Math.max(0, Number.isFinite(Number(results)) ? Number(results) : 0),
+      costPerResult: Math.max(0, Number.isFinite(Number(costPerResult)) ? Number(costPerResult) : 0),
+      cpm: Math.max(0, Number.isFinite(Number(cpm)) ? Number(cpm) : 0),
+      cpc: Math.max(0, Number.isFinite(Number(cpc)) ? Number(cpc) : 0),
+      ctr: Math.max(0, Number.isFinite(Number(ctr)) ? Number(ctr) : 0),
+      linkCtr: Math.max(0, Number.isFinite(Number(linkCtr)) ? Number(linkCtr) : 0),
+      roas: Math.max(0, Number.isFinite(Number(roas)) ? Number(roas) : 0),
+      video3sViews: Math.max(0, Number.isFinite(Number(video3sViews)) ? Number(video3sViews) : 0),
+      videoThruPlays: Math.max(0, Number.isFinite(Number(videoThruPlays)) ? Number(videoThruPlays) : 0),
+      hookRate: Math.max(0, Number.isFinite(Number(hookRate)) ? Number(hookRate) : 0),
+      holdRate: Math.max(0, Number.isFinite(Number(holdRate)) ? Number(holdRate) : 0),
+      startDate: input.startDate ? String(input.startDate).trim().slice(0, 40) || null : null,
+      endDate: input.endDate ? String(input.endDate).trim().slice(0, 40) || null : null,
+      dailySeries: sanitizeDailySeries(input.dailySeries),
+      dollarBuyingRate: sanitizeOptionalRate(input.dollarBuyingRate),
+      dollarSellingRate: sanitizeOptionalRate(input.dollarSellingRate),
+      sourceType: input.sourceType === 'meta_api' ? 'meta_api' : 'manual',
       lastSyncedAt: input.sourceType === 'meta_api' ? serverTimestamp() : null,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
@@ -1357,8 +1388,11 @@ export async function updateCampaignStatus(campaign: Campaign, status: CampaignS
 export async function updateCampaignMetrics(
   campaign: Campaign,
   updates: Partial<{
+    id: string;
     pageId: string;
     pageName: string;
+    adAccountId: string | null;
+    metaCampaignId: string | null;
     campaignName: string;
     thumbnailUrl?: string;
     status: CampaignStatus;
@@ -1395,33 +1429,73 @@ export async function updateCampaignMetrics(
     dollarSellingRate: number | null;
     sourceType: 'meta_api' | 'manual';
   }>,
-  options: { skipSnapshotSync?: boolean } = {}
+  options: { skipSnapshotSync?: boolean; repairMissingCreatedAt?: boolean; suppressPermissionErrorLog?: boolean } = {}
 ) {
   try {
     const nonNeg = (val: unknown) => {
       const n = Number(val ?? 0);
       return Number.isFinite(n) ? Math.max(0, n) : 0;
     };
-    const cleanUpdates: Record<string, any> = { ...updates };
+    const cleanUpdates: Record<string, any> = {};
+    if (updates.id === campaign.id) {
+      cleanUpdates.id = campaign.id;
+    }
+    if (typeof updates.pageId === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(updates.pageId)) {
+      cleanUpdates.pageId = updates.pageId;
+    }
     if (typeof updates.pageName === 'string') {
-      cleanUpdates.pageName = updates.pageName.trim().slice(0, 160) || campaign.pageName;
+      cleanUpdates.pageName =
+        updates.pageName.trim().slice(0, 160) || (campaign.pageName || '').trim().slice(0, 160) || 'Facebook Page';
+    }
+    if ('adAccountId' in updates) {
+      cleanUpdates.adAccountId =
+        typeof updates.adAccountId === 'string' && updates.adAccountId.trim()
+          ? updates.adAccountId.trim().slice(0, 128)
+          : null;
+    }
+    if ('metaCampaignId' in updates) {
+      cleanUpdates.metaCampaignId =
+        typeof updates.metaCampaignId === 'string' && updates.metaCampaignId.trim()
+          ? updates.metaCampaignId.trim().slice(0, 80)
+          : null;
     }
     if (typeof updates.campaignName === 'string') {
-      cleanUpdates.campaignName = updates.campaignName.trim().slice(0, 200) || campaign.campaignName;
+      cleanUpdates.campaignName =
+        updates.campaignName.trim().slice(0, 200) ||
+        (campaign.campaignName || '').trim().slice(0, 200) ||
+        'Untitled Campaign';
     }
     if (typeof updates.objective === 'string') {
-      cleanUpdates.objective = updates.objective.trim().slice(0, 100) || campaign.objective;
+      cleanUpdates.objective =
+        updates.objective.trim().slice(0, 100) ||
+        (campaign.objective || '').trim().slice(0, 100) ||
+        'OUTCOME_ENGAGEMENT';
     }
-    if (typeof updates.startDate === 'string') cleanUpdates.startDate = updates.startDate.slice(0, 40) || null;
-    if (typeof updates.endDate === 'string') cleanUpdates.endDate = updates.endDate.slice(0, 40) || null;
+    if (updates.status === 'Active' || updates.status === 'Paused' || updates.status === 'Completed') {
+      cleanUpdates.status = updates.status;
+    }
+    if ('budgetType' in updates) {
+      cleanUpdates.budgetType = updates.budgetType === 'lifetime' ? 'lifetime' : 'daily';
+    }
+    if ('sourceType' in updates) {
+      cleanUpdates.sourceType = updates.sourceType === 'meta_api' ? 'meta_api' : 'manual';
+    }
+    if (typeof updates.startDate === 'string') cleanUpdates.startDate = updates.startDate.trim().slice(0, 40) || null;
+    if (typeof updates.endDate === 'string') cleanUpdates.endDate = updates.endDate.trim().slice(0, 40) || null;
     if (typeof updates.destinationType === 'string') {
-      cleanUpdates.destinationType = updates.destinationType.slice(0, 60) || null;
+      cleanUpdates.destinationType = updates.destinationType.trim().slice(0, 60) || null;
     }
     if (typeof updates.optimizationGoal === 'string') {
-      cleanUpdates.optimizationGoal = updates.optimizationGoal.slice(0, 60) || null;
+      cleanUpdates.optimizationGoal = updates.optimizationGoal.trim().slice(0, 60) || null;
     }
     if ('thumbnailUrl' in updates) {
       cleanUpdates.thumbnailUrl = sanitizeThumbnailUrl(updates.thumbnailUrl);
+    }
+    if ('dollarBuyingRate' in updates) {
+      cleanUpdates.dollarBuyingRate = sanitizeOptionalRate(updates.dollarBuyingRate);
+    }
+    if ('dollarSellingRate' in updates) {
+      cleanUpdates.dollarSellingRate = sanitizeOptionalRate(updates.dollarSellingRate);
     }
     const numericKeys = [
       'budget',
@@ -1452,16 +1526,27 @@ export async function updateCampaignMetrics(
         cleanUpdates[k] = nonNeg(updates[k]);
       }
     }
+    const existingValidLastSyncedAt =
+      campaign.lastSyncedAt instanceof Date && Number.isFinite(campaign.lastSyncedAt.getTime())
+        ? campaign.lastSyncedAt
+        : null;
     await updateDoc(doc(db, 'campaigns', campaign.id), {
       ...cleanUpdates,
-      dailySeries: (updates.dailySeries ? updates.dailySeries : campaign.dailySeries || []).slice(-90),
-      lastSyncedAt: updates.sourceType === 'meta_api' ? serverTimestamp() : campaign.lastSyncedAt || null,
+      dailySeries: sanitizeDailySeries(updates.dailySeries ? updates.dailySeries : campaign.dailySeries),
+      lastSyncedAt: cleanUpdates.sourceType === 'meta_api' ? serverTimestamp() : existingValidLastSyncedAt,
+      ...(options.repairMissingCreatedAt ? { createdAt: serverTimestamp() } : {}),
       updatedAt: serverTimestamp(),
     });
     if (!options.skipSnapshotSync) {
-      await syncSnapshotsForTarget('campaign_report', updates.pageId || campaign.pageId);
+      await syncSnapshotsForTarget('campaign_report', cleanUpdates.pageId || campaign.pageId);
     }
-  } catch (err) {
+  } catch (err: any) {
+    const code = String(err?.code || '');
+    const msg = String(err?.message || '');
+    const isPermErr = code === 'permission-denied' || /Missing or insufficient permissions/i.test(msg);
+    if (options.suppressPermissionErrorLog && isPermErr) {
+      throw err;
+    }
     handleFirestoreError(err, OperationType.UPDATE, `campaigns/${campaign.id}`);
   }
 }
@@ -1472,10 +1557,8 @@ export async function updateCampaignRates(
 ) {
   try {
     await updateDoc(doc(db, 'campaigns', campaign.id), {
-      dollarBuyingRate:
-        rates.dollarBuyingRate === null ? null : Math.max(0, Number(Number(rates.dollarBuyingRate).toFixed(2))),
-      dollarSellingRate:
-        rates.dollarSellingRate === null ? null : Math.max(0, Number(Number(rates.dollarSellingRate).toFixed(2))),
+      dollarBuyingRate: sanitizeOptionalRate(rates.dollarBuyingRate),
+      dollarSellingRate: sanitizeOptionalRate(rates.dollarSellingRate),
       updatedAt: serverTimestamp(),
     });
   } catch (err) {
@@ -1487,8 +1570,8 @@ export async function applyRatesToCampaigns(
   campaigns: Campaign[],
   rates: { dollarBuyingRate: number; dollarSellingRate: number }
 ) {
-  const buy = Math.max(0, Number(rates.dollarBuyingRate.toFixed(2)));
-  const sell = Math.max(0, Number(rates.dollarSellingRate.toFixed(2)));
+  const buy = sanitizeOptionalRate(rates.dollarBuyingRate) ?? 0;
+  const sell = sanitizeOptionalRate(rates.dollarSellingRate) ?? 0;
   await Promise.all(
     campaigns.map((cmp) =>
       updateDoc(doc(db, 'campaigns', cmp.id), {
@@ -2094,11 +2177,60 @@ export async function fetchPublicShareSnapshot(token: string): Promise<SharedSna
 
 // --- Server-Side Meta Marketing API Proxy Calls ---
 
-const API_BASE_URL = ((import.meta as any).env?.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+const PRODUCTION_RENDER_API_URL = 'https://khuzama-media-1.onrender.com';
+
+const FIREBASE_HOSTING_HOSTNAMES = new Set([
+  'khuzamamedia.xyz',
+  'www.khuzamamedia.xyz',
+  'khuzama-media-portal.web.app',
+  'khuzama-media-portal.firebaseapp.com',
+  'gen-lang-client-0641116755.web.app',
+  'gen-lang-client-0641116755.firebaseapp.com',
+]);
+
+function resolveApiBaseUrl(): string {
+  const configured = ((import.meta as any).env?.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+  if (configured) return configured;
+
+  if (typeof window !== 'undefined') {
+    const host = (window.location?.hostname || '').toLowerCase();
+    if (FIREBASE_HOSTING_HOSTNAMES.has(host) || host.endsWith('.web.app') || host.endsWith('.firebaseapp.com')) {
+      return PRODUCTION_RENDER_API_URL;
+    }
+  }
+  return '';
+}
 
 function buildApiUrl(endpointPath: string): string {
-  if (!API_BASE_URL || /^https?:\/\//i.test(endpointPath)) return endpointPath;
-  return `${API_BASE_URL}${endpointPath.startsWith('/') ? endpointPath : `/${endpointPath}`}`;
+  if (/^https?:\/\//i.test(endpointPath)) return endpointPath;
+  const baseUrl = resolveApiBaseUrl();
+  if (!baseUrl) return endpointPath;
+  return `${baseUrl}${endpointPath.startsWith('/') ? endpointPath : `/${endpointPath}`}`;
+}
+
+function parseJsonResponseSafely<T>(rawText: string, contentType: string, status: number): T {
+  const trimmed = rawText.trim();
+  const looksLikeHtml =
+    contentType.toLowerCase().includes('text/html') ||
+    trimmed.startsWith('<!DOCTYPE') ||
+    trimmed.startsWith('<!doctype') ||
+    trimmed.startsWith('<html');
+
+  if (looksLikeHtml) {
+    throw new Error(
+      `Backend API returned HTML instead of JSON (HTTP ${status}). Verify the Render server (${PRODUCTION_RENDER_API_URL}) is awake and VITE_API_BASE_URL points to it.`
+    );
+  }
+
+  if (!trimmed) {
+    throw new Error(`Backend API returned an empty response (HTTP ${status}).`);
+  }
+
+  try {
+    return JSON.parse(trimmed) as T;
+  } catch {
+    throw new Error(`Backend API returned invalid JSON (HTTP ${status}).`);
+  }
 }
 
 async function apiFetch<T>(url: string, init: RequestInit = {}, timeoutMs = 60_000): Promise<T> {
@@ -2106,32 +2238,62 @@ async function apiFetch<T>(url: string, init: RequestInit = {}, timeoutMs = 60_0
   const token = user ? await user.getIdToken() : null;
   if (!token) throw new Error('Authentication required');
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  let res: Response;
-  try {
-    res = await fetch(buildApiUrl(url), {
-      ...init,
-      signal: init.signal || controller.signal,
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-        ...(init.headers || {}),
-      },
-    });
-  } catch (err: any) {
-    if (err?.name === 'AbortError') {
-      throw new Error('Meta API request timed out (server took too long to respond). Please wait a moment and try again.');
+  const targetUrl = buildApiUrl(url);
+  const maxAttempts = 2;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    let res: Response;
+    try {
+      res = await fetch(targetUrl, {
+        ...init,
+        signal: init.signal || controller.signal,
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          ...(init.headers || {}),
+        },
+      });
+    } catch (err: any) {
+      clearTimeout(timer);
+      if (err?.name === 'AbortError') {
+        throw new Error('Meta API request timed out (server took too long to respond). Please wait a moment and try again.');
+      }
+      const isTransientNetworkError = err instanceof TypeError || /failed to fetch|network/i.test(String(err?.message || ''));
+      if (attempt < maxAttempts && isTransientNetworkError && !init.signal?.aborted) {
+        await new Promise((resolve) => setTimeout(resolve, 3000));
+        continue;
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
     }
-    throw err;
-  } finally {
-    clearTimeout(timer);
+
+    if ((res.status === 502 || res.status === 503 || res.status === 504) && attempt < maxAttempts && !init.signal?.aborted) {
+      await new Promise((resolve) => setTimeout(resolve, 3500));
+      continue;
+    }
+
+    const contentType = res.headers.get('content-type') || '';
+    const rawText = await res.text().catch(() => '');
+
+    if (!res.ok) {
+      try {
+        const errData = parseJsonResponseSafely<{ error?: string }>(rawText, contentType, res.status);
+        throw new Error(errData?.error || `Request failed (${res.status})`);
+      } catch (parseErr: any) {
+        if (parseErr?.message?.includes('HTML instead of JSON')) {
+          throw parseErr;
+        }
+        throw new Error(`Request failed (${res.status})`);
+      }
+    }
+
+    return parseJsonResponseSafely<T>(rawText, contentType, res.status);
   }
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(data?.error || `Request failed (${res.status})`);
-  }
-  return data as T;
+
+  throw new Error('Meta API request failed after retry.');
 }
 
 export function fetchMetaStatus(): Promise<MetaApiStatus> {
@@ -2218,6 +2380,9 @@ export async function syncAllMetaAccountsFromToken(existingAccounts: AdAccount[]
   discoveredIds: string[];
 }> {
   const res = await discoverMetaAccountsApi();
+  if (!Array.isArray(res?.accounts)) {
+    throw new Error('Backend returned an invalid ad accounts list.');
+  }
   let importedCount = 0;
   let updatedCount = 0;
   const discoveredIds: string[] = [];
@@ -2241,6 +2406,7 @@ export async function syncAllMetaAccountsFromToken(existingAccounts: AdAccount[]
   };
 
   for (const remote of res.accounts) {
+    if (!remote?.metaAccountId) continue;
     discoveredIds.push(remote.metaAccountId);
     const key = normalizeMetaAccountId(remote.metaAccountId);
     const existing = byMetaId.get(key);
@@ -2311,7 +2477,8 @@ export async function syncAllMetaAccountsFromToken(existingAccounts: AdAccount[]
   for (const [, existing] of extraImportedMeta) {
     try {
       const single = await importMetaAccountApi(existing.metaAccountId);
-      const remote = single.account;
+      const remote = single?.account;
+      if (!remote) continue;
       discoveredIds.push(remote.metaAccountId);
       const nextLimit = remote.metaActualSpendCap > 0 ? remote.metaActualSpendCap : existing.spendingLimit;
       const unchanged =
@@ -2524,7 +2691,10 @@ export async function syncSequentialMetaAdAccounts(
     options.onProgress?.(idx + 1, total);
     try {
       const res = await importMetaAccountApi(acc.metaAccountId);
-      const remote = res.account;
+      const remote = res?.account;
+      if (!remote) {
+        throw new Error('Backend returned an empty ad account payload.');
+      }
       const nextLimit = remote.metaActualSpendCap > 0 ? remote.metaActualSpendCap : acc.spendingLimit;
       const isUnchanged =
         acc.sourceType === 'meta_api' &&
@@ -2581,27 +2751,41 @@ export async function syncPublicShareSnapshotApi(token: string, force = false): 
   pageGroups?: SharedPageGroup[];
 } | null> {
   if (!token || token.length < 24) return null;
-  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  const timer =
-    controller && typeof window !== 'undefined'
-      ? window.setTimeout(() => controller.abort(), 45_000)
-      : null;
-  try {
-    const res = await fetch(buildApiUrl('/api/share/sync'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ token, force }),
-      ...(controller ? { signal: controller.signal } : {}),
-    });
-    if (!res.ok) return null;
-    return await res.json();
-  } catch {
-    return null;
-  } finally {
-    if (timer !== null && typeof window !== 'undefined') {
-      window.clearTimeout(timer);
+  const targetUrl = buildApiUrl('/api/share/sync');
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer =
+      controller && typeof window !== 'undefined'
+        ? window.setTimeout(() => controller.abort(), 45_000)
+        : null;
+    try {
+      const res = await fetch(targetUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token, force }),
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      if ((res.status === 502 || res.status === 503 || res.status === 504) && attempt < 2) {
+        await new Promise((resolve) => setTimeout(resolve, 3500));
+        continue;
+      }
+      if (!res.ok) return null;
+      const contentType = res.headers.get('content-type') || '';
+      const rawText = await res.text().catch(() => '');
+      return parseJsonResponseSafely(rawText, contentType, res.status);
+    } catch {
+      if (attempt < 2) {
+        await new Promise((resolve) => setTimeout(resolve, 3000));
+        continue;
+      }
+      return null;
+    } finally {
+      if (timer !== null && typeof window !== 'undefined') {
+        window.clearTimeout(timer);
+      }
     }
   }
+  return null;
 }
 
 export async function pruneNonKhuzamaCampaignData(
@@ -2702,6 +2886,10 @@ export async function syncAccountCampaignsToFirestore(params: {
       return Boolean(targetNormName && cleanPgName && cleanPgName === targetNormName);
     };
 
+    if (!Array.isArray(res?.pages) || !Array.isArray(res?.campaigns)) {
+      throw new Error('Backend returned an invalid campaign sync payload.');
+    }
+
     const scopedResPages = params.targetPage
       ? res.pages.filter((mp) => matchesTargetPage(mp.metaPageId, mp.pageName))
       : res.pages;
@@ -2717,6 +2905,16 @@ export async function syncAccountCampaignsToFirestore(params: {
 
     let currentPages = params.existingPages;
     let currentCampaigns = params.existingCampaigns;
+    const rawCampaignDiagById = new Map<
+      string,
+      {
+        hasId: boolean;
+        hasValidCreatedAt: boolean;
+        hasInvalidThumb: boolean;
+        hasInvalidAdAccountId: boolean;
+        hasInvalidMetaId: boolean;
+      }
+    >();
     try {
       const [pagesSnap, cmpsSnap] = await Promise.all([
         getDocs(collection(db, 'facebook_pages')),
@@ -2740,12 +2938,28 @@ export async function syncAccountCampaignsToFirestore(params: {
       });
       currentCampaigns = cmpsSnap.docs.map((d) => {
         const v = d.data();
+        const docId = d.id;
+        const rawThumb = v.thumbnailUrl;
+        rawCampaignDiagById.set(docId, {
+          hasId: v.id === docId,
+          hasValidCreatedAt: v.createdAt instanceof Timestamp || typeof v.createdAt?.toDate === 'function',
+          hasInvalidThumb:
+            rawThumb !== undefined &&
+            rawThumb !== null &&
+            (typeof rawThumb !== 'string' ||
+              rawThumb.length > 2000 ||
+              (rawThumb !== '' && !/^https?:\/\/\S+$/i.test(rawThumb))),
+          hasInvalidAdAccountId:
+            v.adAccountId !== undefined && v.adAccountId !== null && (typeof v.adAccountId !== 'string' || v.adAccountId.length > 128),
+          hasInvalidMetaId:
+            v.metaCampaignId !== undefined && v.metaCampaignId !== null && (typeof v.metaCampaignId !== 'string' || v.metaCampaignId.length > 80),
+        });
         return {
           id: v.id || d.id,
           pageId: v.pageId,
           pageName: v.pageName,
-          adAccountId: v.adAccountId || '',
-          metaCampaignId: v.metaCampaignId || '',
+          adAccountId: typeof v.adAccountId === 'string' ? v.adAccountId : String(v.adAccountId || ''),
+          metaCampaignId: typeof v.metaCampaignId === 'string' ? v.metaCampaignId : String(v.metaCampaignId || ''),
           campaignName: v.campaignName,
           thumbnailUrl: typeof v.thumbnailUrl === 'string' ? v.thumbnailUrl : '',
           status: (v.status as CampaignStatus) || 'Active',
@@ -3016,16 +3230,90 @@ export async function syncAccountCampaignsToFirestore(params: {
             Number(existingCmp.dollarSellingRate ?? -1) === Number(nextSellRate ?? -1) &&
             areDailySeriesEqual(existingCmp.dailySeries, normalizedNextSeries, isSalesCampaign);
 
-          if (isUnchanged) continue;
+          const rawDiag = rawCampaignDiagById.get(existingCmp.id);
+          const needsRepair = Boolean(
+            rawDiag &&
+              (!rawDiag.hasId ||
+                !rawDiag.hasValidCreatedAt ||
+                rawDiag.hasInvalidThumb ||
+                rawDiag.hasInvalidAdAccountId ||
+                rawDiag.hasInvalidMetaId)
+          );
 
-          await withFirestoreWriteTimeout(
-            updateCampaignMetrics(
-              existingCmp,
-              {
+          if (isUnchanged && !needsRepair) continue;
+
+          try {
+            await withFirestoreWriteTimeout(
+              updateCampaignMetrics(
+                existingCmp,
+                {
+                  ...(rawDiag && !rawDiag.hasId ? { id: existingCmp.id } : {}),
+                  pageId: localPageId,
+                  pageName: resolvedPageName,
+                  ...(rawDiag?.hasInvalidAdAccountId || mc.adAccountId !== existingCmp.adAccountId
+                    ? { adAccountId: mc.adAccountId || existingCmp.adAccountId || null }
+                    : {}),
+                  ...(rawDiag?.hasInvalidMetaId || mc.metaCampaignId !== existingCmp.metaCampaignId
+                    ? { metaCampaignId: mc.metaCampaignId || existingCmp.metaCampaignId || null }
+                    : {}),
+                  campaignName: cleanNextCampaignName,
+                  ...(nextThumb !== prevThumb || rawDiag?.hasInvalidThumb ? { thumbnailUrl: nextThumb } : {}),
+                  status: mc.status,
+                  objective: mc.objective,
+                  destinationType: nextDest,
+                  optimizationGoal: nextOpt,
+                  budget: mc.budget,
+                  budgetType: mc.budgetType,
+                  amountSpent: mc.amountSpent,
+                  impressions: mc.impressions,
+                  reach: mc.reach,
+                  clicks: mc.clicks,
+                  linkClicks: mc.linkClicks,
+                  outboundClicks: Math.max(0, Number(mc.outboundClicks || 0)),
+                  messagingConversations: mc.messagingConversations,
+                  leads: mc.leads,
+                  purchases: mc.purchases,
+                  purchaseValue: mc.purchaseValue,
+                  results: exactResults,
+                  costPerResult: exactCostPerResult,
+                  cpm: mc.cpm,
+                  cpc: mc.cpc,
+                  ctr: mc.ctr,
+                  linkCtr: Math.max(0, Number(mc.linkCtr || 0)),
+                  roas: mc.roas,
+                  video3sViews: Math.max(0, Number(mc.video3sViews || 0)),
+                  videoThruPlays: Math.max(0, Number(mc.videoThruPlays || 0)),
+                  hookRate: Math.max(0, Number(mc.hookRate || 0)),
+                  holdRate: Math.max(0, Number(mc.holdRate || 0)),
+                  startDate: nextStart,
+                  endDate: nextEnd,
+                  dailySeries: normalizedNextSeries,
+                  dollarBuyingRate: nextBuyRate,
+                  dollarSellingRate: nextSellRate,
+                  sourceType: 'meta_api',
+                },
+                {
+                  skipSnapshotSync: true,
+                  repairMissingCreatedAt: rawDiag ? !rawDiag.hasValidCreatedAt : false,
+                  suppressPermissionErrorLog: true,
+                }
+              )
+            );
+          } catch (updateErr: any) {
+            const code = String(updateErr?.code || '');
+            const msg = String(updateErr?.message || '');
+            const isPermErr = code === 'permission-denied' || /Missing or insufficient permissions/i.test(msg);
+            if (!isPermErr) throw updateErr;
+
+            // Legacy document with incompatible extra/corrupt fields: replace cleanly with valid schema doc
+            await withFirestoreWriteTimeout(
+              createCampaign({
                 pageId: localPageId,
-                pageName: resolvedPageName,
-                campaignName: cleanNextCampaignName,
-                ...(nextThumb !== prevThumb ? { thumbnailUrl: nextThumb } : {}),
+                pageName: resolvedPageName || mc.pageName,
+                adAccountId: mc.adAccountId || existingCmp.adAccountId,
+                metaCampaignId: mc.metaCampaignId || existingCmp.metaCampaignId,
+                campaignName: mc.campaignName,
+                thumbnailUrl: nextThumb,
                 status: mc.status,
                 objective: mc.objective,
                 destinationType: nextDest,
@@ -3043,9 +3331,6 @@ export async function syncAccountCampaignsToFirestore(params: {
                 purchases: mc.purchases,
                 purchaseValue: mc.purchaseValue,
                 results: exactResults,
-                costPerResult: exactCostPerResult,
-                cpm: mc.cpm,
-                cpc: mc.cpc,
                 ctr: mc.ctr,
                 linkCtr: Math.max(0, Number(mc.linkCtr || 0)),
                 roas: mc.roas,
@@ -3056,13 +3341,15 @@ export async function syncAccountCampaignsToFirestore(params: {
                 startDate: nextStart,
                 endDate: nextEnd,
                 dailySeries: normalizedNextSeries,
-                dollarBuyingRate: nextBuyRate,
-                dollarSellingRate: nextSellRate,
+                dollarBuyingRate: sanitizeOptionalRate(nextBuyRate),
+                dollarSellingRate: sanitizeOptionalRate(nextSellRate),
                 sourceType: 'meta_api',
-              },
-              { skipSnapshotSync: true }
-            )
-          );
+                skipSnapshotSync: true,
+                skipAuditLogs: true,
+              })
+            );
+            await withFirestoreWriteTimeout(deleteDoc(doc(db, 'campaigns', existingCmp.id)));
+          }
           updatedCount++;
           dirtyPageIds.add(existingCmp.pageId);
           dirtyPageIds.add(localPageId);
