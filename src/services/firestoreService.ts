@@ -1155,7 +1155,7 @@ function sanitizeThumbnailUrl(raw?: string | null): string | null {
   if (typeof raw !== 'string') return null;
   const cleaned = raw.replace(/[\r\n]+/g, '').trim();
   if (!cleaned || cleaned.length > 2000 || !/^https?:\/\/\S+$/i.test(cleaned)) return null;
-  return cleaned;
+  return cleaned.replace(/^https?:\/\//i, (m) => m.toLowerCase());
 }
 
 function sanitizeDailySeries(raw?: DailyPoint[] | null): DailyPoint[] {
@@ -1193,6 +1193,163 @@ function sanitizeOptionalRate(val: unknown): number | null {
   const n = Number(val);
   if (!Number.isFinite(n) || n < 0) return null;
   return Number(n.toFixed(2));
+}
+
+const CAMPAIGN_REQUIRED_KEYS = [
+  'id',
+  'pageId',
+  'pageName',
+  'campaignName',
+  'status',
+  'objective',
+  'budget',
+  'amountSpent',
+  'impressions',
+  'reach',
+  'clicks',
+  'results',
+  'costPerResult',
+  'sourceType',
+  'createdAt',
+  'updatedAt',
+] as const;
+
+const CAMPAIGN_ALLOWED_KEYS = new Set<string>([
+  'id',
+  'pageId',
+  'pageName',
+  'adAccountId',
+  'metaCampaignId',
+  'campaignName',
+  'thumbnailUrl',
+  'status',
+  'objective',
+  'destinationType',
+  'optimizationGoal',
+  'budget',
+  'budgetType',
+  'amountSpent',
+  'impressions',
+  'reach',
+  'clicks',
+  'linkClicks',
+  'outboundClicks',
+  'messagingConversations',
+  'leads',
+  'purchases',
+  'purchaseValue',
+  'results',
+  'costPerResult',
+  'cpm',
+  'cpc',
+  'ctr',
+  'linkCtr',
+  'roas',
+  'video3sViews',
+  'videoThruPlays',
+  'hookRate',
+  'holdRate',
+  'startDate',
+  'endDate',
+  'dailySeries',
+  'dollarBuyingRate',
+  'dollarSellingRate',
+  'sourceType',
+  'lastSyncedAt',
+  'createdAt',
+  'updatedAt',
+]);
+
+function diagnoseCampaignDoc(docData: Record<string, any>, docId: string): Record<string, unknown> {
+  const keys = Object.keys(docData);
+  const missingRequired = CAMPAIGN_REQUIRED_KEYS.filter((k) => !(k in docData));
+  const extraKeys = keys.filter((k) => !CAMPAIGN_ALLOWED_KEYS.has(k));
+  const failedChecks: string[] = [];
+
+  const isIdOk = (v: unknown) => typeof v === 'string' && v.length >= 1 && v.length <= 128 && /^[a-zA-Z0-9_-]+$/.test(v);
+  if (!isIdOk(docId)) failedChecks.push(`docId:${typeof docId}:${String(docId).length}`);
+  if (!isIdOk(docData.id)) failedChecks.push(`id:${typeof docData.id}:${String(docData.id).length}`);
+  if (docData.id !== docId) failedChecks.push('id!=docId');
+  if (!isIdOk(docData.pageId)) failedChecks.push(`pageId:${typeof docData.pageId}:${String(docData.pageId || '').slice(0, 40)}`);
+  if (typeof docData.pageName !== 'string' || docData.pageName.length < 1 || docData.pageName.length > 160) {
+    failedChecks.push(`pageName:${typeof docData.pageName}:${String(docData.pageName || '').length}`);
+  }
+  if (typeof docData.campaignName !== 'string' || docData.campaignName.length < 1 || docData.campaignName.length > 200) {
+    failedChecks.push(`campaignName:${typeof docData.campaignName}:${String(docData.campaignName || '').length}`);
+  }
+  if (docData.thumbnailUrl !== undefined && docData.thumbnailUrl !== null && docData.thumbnailUrl !== '') {
+    if (
+      typeof docData.thumbnailUrl !== 'string' ||
+      docData.thumbnailUrl.length > 2000 ||
+      (!docData.thumbnailUrl.startsWith('https://') && !docData.thumbnailUrl.startsWith('http://'))
+    ) {
+      failedChecks.push(`thumbnailUrl:${typeof docData.thumbnailUrl}:${String(docData.thumbnailUrl).length}`);
+    }
+  }
+  if (!['Active', 'Paused', 'Completed'].includes(docData.status)) failedChecks.push(`status:${String(docData.status)}`);
+  if (typeof docData.objective !== 'string' || docData.objective.length < 1 || docData.objective.length > 100) {
+    failedChecks.push(`objective:${typeof docData.objective}:${String(docData.objective || '').length}`);
+  }
+  if (docData.budgetType !== undefined && docData.budgetType !== null && !['daily', 'lifetime'].includes(docData.budgetType)) {
+    failedChecks.push(`budgetType:${String(docData.budgetType)}`);
+  }
+  if (!['meta_api', 'manual'].includes(docData.sourceType)) failedChecks.push(`sourceType:${String(docData.sourceType)}`);
+
+  const optStrChecks: Array<[string, number]> = [
+    ['adAccountId', 128],
+    ['metaCampaignId', 80],
+    ['destinationType', 60],
+    ['optimizationGoal', 60],
+    ['startDate', 40],
+    ['endDate', 40],
+  ];
+  for (const [k, maxLen] of optStrChecks) {
+    const v = docData[k];
+    if (v !== undefined && v !== null && (typeof v !== 'string' || v.length > maxLen)) {
+      failedChecks.push(`${k}:${typeof v}:${String(v).length}`);
+    }
+  }
+
+  const nonNegRequired = ['budget', 'amountSpent', 'impressions', 'reach', 'clicks', 'results', 'costPerResult'];
+  for (const k of nonNegRequired) {
+    const v = docData[k];
+    if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) {
+      failedChecks.push(`${k}:${typeof v}:${String(v)}`);
+    }
+  }
+
+  const optNonNeg = [
+    'outboundClicks',
+    'linkCtr',
+    'video3sViews',
+    'videoThruPlays',
+    'hookRate',
+    'holdRate',
+    'dollarBuyingRate',
+    'dollarSellingRate',
+  ];
+  for (const k of optNonNeg) {
+    const v = docData[k];
+    if (v !== undefined && v !== null && (typeof v !== 'number' || !Number.isFinite(v) || v < 0)) {
+      failedChecks.push(`${k}:${typeof v}:${String(v)}`);
+    }
+  }
+
+  if ('dailySeries' in docData) {
+    const ds = docData.dailySeries;
+    if (!Array.isArray(ds) || ds.length > 90 || (ds.length > 0 && (typeof ds[0] !== 'object' || ds[0] === null))) {
+      failedChecks.push(`dailySeries:${Array.isArray(ds) ? ds.length : typeof ds}`);
+    }
+  }
+
+  return {
+    missingRequired,
+    extraKeys,
+    failedChecks,
+    dailySeriesCount: Array.isArray(docData.dailySeries) ? docData.dailySeries.length : null,
+    hasThumb: Boolean(docData.thumbnailUrl),
+    sourceType: docData.sourceType,
+  };
 }
 
 export async function createCampaign(input: {
@@ -1234,6 +1391,7 @@ export async function createCampaign(input: {
   sourceType?: 'meta_api' | 'manual';
   skipSnapshotSync?: boolean;
   skipAuditLogs?: boolean;
+  diagnosticContext?: Record<string, unknown>;
 }): Promise<string> {
   const id = makeId('cmp');
   const results =
@@ -1276,83 +1434,88 @@ export async function createCampaign(input: {
         ? Number(Math.min(100, (videoThruPlays / video3sViews) * 100).toFixed(2))
         : 0;
 
+  const payload = {
+    id,
+    pageId: input.pageId,
+    pageName: input.pageName.trim().slice(0, 160) || 'Facebook Page',
+    adAccountId: input.adAccountId ? String(input.adAccountId).trim().slice(0, 128) || null : null,
+    metaCampaignId: input.metaCampaignId ? String(input.metaCampaignId).trim().slice(0, 80) || null : null,
+    campaignName: input.campaignName.trim().slice(0, 200) || 'Untitled Campaign',
+    thumbnailUrl: sanitizeThumbnailUrl(input.thumbnailUrl),
+    status: input.status === 'Paused' || input.status === 'Completed' ? input.status : 'Active',
+    objective: input.objective.trim().slice(0, 100) || 'OUTCOME_ENGAGEMENT',
+    destinationType: input.destinationType ? input.destinationType.trim().slice(0, 60) || null : null,
+    optimizationGoal: input.optimizationGoal ? input.optimizationGoal.trim().slice(0, 60) || null : null,
+    budget: Math.max(0, Number.isFinite(Number(input.budget)) ? Number(input.budget) : 0),
+    budgetType: input.budgetType === 'lifetime' ? 'lifetime' : 'daily',
+    amountSpent: Math.max(0, Number.isFinite(Number(input.amountSpent)) ? Number(input.amountSpent) : 0),
+    impressions: Math.max(0, Number.isFinite(Number(input.impressions)) ? Number(input.impressions) : 0),
+    reach: Math.max(0, Number.isFinite(Number(input.reach)) ? Number(input.reach) : 0),
+    clicks: Math.max(0, Number.isFinite(Number(input.clicks)) ? Number(input.clicks) : 0),
+    linkClicks: Math.max(0, Number.isFinite(Number(input.linkClicks)) ? Number(input.linkClicks) : 0),
+    outboundClicks: Math.max(0, Number.isFinite(Number(input.outboundClicks)) ? Number(input.outboundClicks) : 0),
+    messagingConversations: Math.max(0, Number.isFinite(Number(input.messagingConversations)) ? Number(input.messagingConversations) : 0),
+    leads: Math.max(0, Number.isFinite(Number(input.leads)) ? Number(input.leads) : 0),
+    purchases: Math.max(0, Number.isFinite(Number(input.purchases)) ? Number(input.purchases) : 0),
+    purchaseValue: Math.max(0, Number.isFinite(Number(input.purchaseValue)) ? Number(input.purchaseValue) : 0),
+    results: Math.max(0, Number.isFinite(Number(results)) ? Number(results) : 0),
+    costPerResult: Math.max(0, Number.isFinite(Number(costPerResult)) ? Number(costPerResult) : 0),
+    cpm: Math.max(0, Number.isFinite(Number(cpm)) ? Number(cpm) : 0),
+    cpc: Math.max(0, Number.isFinite(Number(cpc)) ? Number(cpc) : 0),
+    ctr: Math.max(0, Number.isFinite(Number(ctr)) ? Number(ctr) : 0),
+    linkCtr: Math.max(0, Number.isFinite(Number(linkCtr)) ? Number(linkCtr) : 0),
+    roas: Math.max(0, Number.isFinite(Number(roas)) ? Number(roas) : 0),
+    video3sViews: Math.max(0, Number.isFinite(Number(video3sViews)) ? Number(video3sViews) : 0),
+    videoThruPlays: Math.max(0, Number.isFinite(Number(videoThruPlays)) ? Number(videoThruPlays) : 0),
+    hookRate: Math.max(0, Number.isFinite(Number(hookRate)) ? Number(hookRate) : 0),
+    holdRate: Math.max(0, Number.isFinite(Number(holdRate)) ? Number(holdRate) : 0),
+    startDate: input.startDate ? String(input.startDate).trim().slice(0, 40) || null : null,
+    endDate: input.endDate ? String(input.endDate).trim().slice(0, 40) || null : null,
+    dailySeries: sanitizeDailySeries(input.dailySeries),
+    dollarBuyingRate: sanitizeOptionalRate(input.dollarBuyingRate),
+    dollarSellingRate: sanitizeOptionalRate(input.dollarSellingRate),
+    sourceType: input.sourceType === 'meta_api' ? 'meta_api' : 'manual',
+    lastSyncedAt: input.sourceType === 'meta_api' ? serverTimestamp() : null,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
   try {
-    await setDoc(doc(db, 'campaigns', id), {
-      id,
-      pageId: input.pageId,
-      pageName: input.pageName.trim().slice(0, 160) || 'Facebook Page',
-      adAccountId: input.adAccountId ? String(input.adAccountId).trim().slice(0, 128) || null : null,
-      metaCampaignId: input.metaCampaignId ? String(input.metaCampaignId).trim().slice(0, 80) || null : null,
-      campaignName: input.campaignName.trim().slice(0, 200) || 'Untitled Campaign',
-      thumbnailUrl: sanitizeThumbnailUrl(input.thumbnailUrl),
-      status: input.status === 'Paused' || input.status === 'Completed' ? input.status : 'Active',
-      objective: input.objective.trim().slice(0, 100) || 'OUTCOME_ENGAGEMENT',
-      destinationType: input.destinationType ? input.destinationType.trim().slice(0, 60) || null : null,
-      optimizationGoal: input.optimizationGoal ? input.optimizationGoal.trim().slice(0, 60) || null : null,
-      budget: Math.max(0, Number.isFinite(Number(input.budget)) ? Number(input.budget) : 0),
-      budgetType: input.budgetType === 'lifetime' ? 'lifetime' : 'daily',
-      amountSpent: Math.max(0, Number.isFinite(Number(input.amountSpent)) ? Number(input.amountSpent) : 0),
-      impressions: Math.max(0, Number.isFinite(Number(input.impressions)) ? Number(input.impressions) : 0),
-      reach: Math.max(0, Number.isFinite(Number(input.reach)) ? Number(input.reach) : 0),
-      clicks: Math.max(0, Number.isFinite(Number(input.clicks)) ? Number(input.clicks) : 0),
-      linkClicks: Math.max(0, Number.isFinite(Number(input.linkClicks)) ? Number(input.linkClicks) : 0),
-      outboundClicks: Math.max(0, Number.isFinite(Number(input.outboundClicks)) ? Number(input.outboundClicks) : 0),
-      messagingConversations: Math.max(0, Number.isFinite(Number(input.messagingConversations)) ? Number(input.messagingConversations) : 0),
-      leads: Math.max(0, Number.isFinite(Number(input.leads)) ? Number(input.leads) : 0),
-      purchases: Math.max(0, Number.isFinite(Number(input.purchases)) ? Number(input.purchases) : 0),
-      purchaseValue: Math.max(0, Number.isFinite(Number(input.purchaseValue)) ? Number(input.purchaseValue) : 0),
-      results: Math.max(0, Number.isFinite(Number(results)) ? Number(results) : 0),
-      costPerResult: Math.max(0, Number.isFinite(Number(costPerResult)) ? Number(costPerResult) : 0),
-      cpm: Math.max(0, Number.isFinite(Number(cpm)) ? Number(cpm) : 0),
-      cpc: Math.max(0, Number.isFinite(Number(cpc)) ? Number(cpc) : 0),
-      ctr: Math.max(0, Number.isFinite(Number(ctr)) ? Number(ctr) : 0),
-      linkCtr: Math.max(0, Number.isFinite(Number(linkCtr)) ? Number(linkCtr) : 0),
-      roas: Math.max(0, Number.isFinite(Number(roas)) ? Number(roas) : 0),
-      video3sViews: Math.max(0, Number.isFinite(Number(video3sViews)) ? Number(video3sViews) : 0),
-      videoThruPlays: Math.max(0, Number.isFinite(Number(videoThruPlays)) ? Number(videoThruPlays) : 0),
-      hookRate: Math.max(0, Number.isFinite(Number(hookRate)) ? Number(hookRate) : 0),
-      holdRate: Math.max(0, Number.isFinite(Number(holdRate)) ? Number(holdRate) : 0),
-      startDate: input.startDate ? String(input.startDate).trim().slice(0, 40) || null : null,
-      endDate: input.endDate ? String(input.endDate).trim().slice(0, 40) || null : null,
-      dailySeries: sanitizeDailySeries(input.dailySeries),
-      dollarBuyingRate: sanitizeOptionalRate(input.dollarBuyingRate),
-      dollarSellingRate: sanitizeOptionalRate(input.dollarSellingRate),
-      sourceType: input.sourceType === 'meta_api' ? 'meta_api' : 'manual',
-      lastSyncedAt: input.sourceType === 'meta_api' ? serverTimestamp() : null,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-
-    const followUps: Array<Promise<unknown>> = [];
-    if (!input.skipAuditLogs) {
-      followUps.push(
-        recordNotification({
-          type: 'campaign_detected',
-          title: 'Campaign Added',
-          message: `${input.campaignName.trim()} added under ${input.pageName}.`,
-          targetType: 'campaign',
-          targetId: id,
-        }),
-        recordActivityLog({
-          action: 'Campaign Created',
-          targetType: 'campaign',
-          targetId: id,
-          targetName: input.campaignName.trim(),
-          details: `Page: ${input.pageName} · Status: ${input.status} · Budget: $${Number(input.budget || 0).toFixed(2)}`,
-        })
-      );
-    }
-    if (!input.skipSnapshotSync) {
-      followUps.push(syncSnapshotsForTarget('campaign_report', input.pageId));
-    }
-    if (followUps.length > 0) {
-      await Promise.all(followUps);
-    }
-
-    return id;
+    await setDoc(doc(db, 'campaigns', id), payload);
   } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, `campaigns/${id}`);
+    handleFirestoreError(err, OperationType.CREATE, `campaigns/${id}`, {
+      ...diagnoseCampaignDoc(payload, id),
+      ...(input.diagnosticContext || {}),
+    });
   }
+
+  const followUps: Array<Promise<unknown>> = [];
+  if (!input.skipAuditLogs) {
+    followUps.push(
+      recordNotification({
+        type: 'campaign_detected',
+        title: 'Campaign Added',
+        message: `${input.campaignName.trim()} added under ${input.pageName}.`,
+        targetType: 'campaign',
+        targetId: id,
+      }).catch(() => {}),
+      recordActivityLog({
+        action: 'Campaign Created',
+        targetType: 'campaign',
+        targetId: id,
+        targetName: input.campaignName.trim(),
+        details: `Page: ${input.pageName} · Status: ${input.status} · Budget: $${Number(input.budget || 0).toFixed(2)}`,
+      }).catch(() => {})
+    );
+  }
+  if (!input.skipSnapshotSync) {
+    followUps.push(syncSnapshotsForTarget('campaign_report', input.pageId).catch(() => {}));
+  }
+  if (followUps.length > 0) {
+    await Promise.all(followUps);
+  }
+
+  return id;
 }
 
 export async function updateCampaignStatus(campaign: Campaign, status: CampaignStatus) {
@@ -2610,10 +2773,14 @@ export function syncMetaCampaignsApi(params: {
       endDate: string;
       dailySeries: DailyPoint[];
     }>;
-  }>('/api/meta/sync-campaigns', {
-    method: 'POST',
-    body: JSON.stringify(params),
-  });
+  }>(
+    '/api/meta/sync-campaigns',
+    {
+      method: 'POST',
+      body: JSON.stringify(params),
+    },
+    120_000
+  );
 }
 
 export function fetchMetaCampaignInsightsApi(params: {
@@ -2648,10 +2815,14 @@ export function fetchShareAccountDataApi(adAccountId: string, datePreset = 'maxi
       timezoneName: string;
     } | null;
     campaigns: Array<SharedCampaignItem & { metaCampaignId: string; adAccountId: string; metaPageId: string }>;
-  }>('/api/meta/share-account-data', {
-    method: 'POST',
-    body: JSON.stringify({ adAccountId, datePreset }),
-  });
+  }>(
+    '/api/meta/share-account-data',
+    {
+      method: 'POST',
+      body: JSON.stringify({ adAccountId, datePreset }),
+    },
+    120_000
+  );
 }
 
 function areAccountMonthlyMapsEqual(
@@ -2756,7 +2927,7 @@ export async function syncPublicShareSnapshotApi(token: string, force = false): 
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     const timer =
       controller && typeof window !== 'undefined'
-        ? window.setTimeout(() => controller.abort(), 45_000)
+        ? window.setTimeout(() => controller.abort(), 120_000)
         : null;
     try {
       const res = await fetch(targetUrl, {
@@ -2913,6 +3084,7 @@ export async function syncAccountCampaignsToFirestore(params: {
         hasInvalidThumb: boolean;
         hasInvalidAdAccountId: boolean;
         hasInvalidMetaId: boolean;
+        unknownKeys: string[];
       }
     >();
     try {
@@ -2953,6 +3125,7 @@ export async function syncAccountCampaignsToFirestore(params: {
             v.adAccountId !== undefined && v.adAccountId !== null && (typeof v.adAccountId !== 'string' || v.adAccountId.length > 128),
           hasInvalidMetaId:
             v.metaCampaignId !== undefined && v.metaCampaignId !== null && (typeof v.metaCampaignId !== 'string' || v.metaCampaignId.length > 80),
+          unknownKeys: Object.keys(v).filter((k) => !CAMPAIGN_ALLOWED_KEYS.has(k)),
         });
         return {
           id: v.id || d.id,
@@ -3131,7 +3304,7 @@ export async function syncAccountCampaignsToFirestore(params: {
           (params.targetPage ? params.targetPage.id : undefined) ||
           pageIdByMetaPageId.get(mc.metaPageId) ||
           pageByNormName.get(mc.pageName.trim().toLowerCase())?.id;
-        if (!localPageId) {
+        if (!localPageId || !/^[a-zA-Z0-9_-]{1,128}$/.test(localPageId)) {
           localPageId = await withFirestoreWriteTimeout(
             createFacebookPage({
               metaPageId: mc.metaPageId,
@@ -3346,6 +3519,14 @@ export async function syncAccountCampaignsToFirestore(params: {
                 sourceType: 'meta_api',
                 skipSnapshotSync: true,
                 skipAuditLogs: true,
+                diagnosticContext: {
+                  sourceBranch: 'update_fallback',
+                  replacedDocId: existingCmp.id,
+                  updateErrCode: code || 'unknown',
+                  existingUnknownKeys: rawDiag?.unknownKeys || [],
+                  existingHasId: rawDiag?.hasId ?? null,
+                  existingHasValidCreatedAt: rawDiag?.hasValidCreatedAt ?? null,
+                },
               })
             );
             await withFirestoreWriteTimeout(deleteDoc(doc(db, 'campaigns', existingCmp.id)));
@@ -3410,6 +3591,10 @@ export async function syncAccountCampaignsToFirestore(params: {
               sourceType: 'meta_api',
               skipSnapshotSync: true,
               skipAuditLogs: bulkSkipAuditLogs,
+              diagnosticContext: {
+                sourceBranch: 'create_new',
+                existingCampaignsLoaded: currentCampaigns.length,
+              },
             })
           );
           createdCount++;

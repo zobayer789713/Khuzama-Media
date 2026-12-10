@@ -6,7 +6,11 @@
       "firebase.json",
       "**/.git/**",
       "**/.DS_Store",
-      "**/node_modules/**"
+      "**/node_modules/**",
+      "**/*.apk",
+      "**/*.aab",
+      "**/*.exe",
+      "**/*.msi"
     ],
     "headers": [
       {

@@ -920,17 +920,17 @@ async function fetchAccountCampaignsFromMeta(
   // Try full creative payload first; automatically downgrade nested fields if Meta hits payload-size error (code 1)
   const campaignFieldTiers = [
     {
-      limit: '50',
+      limit: '75',
       fields:
         'id,name,status,effective_status,objective,daily_budget,lifetime_budget,start_time,stop_time,promoted_object,adsets.limit(5){promoted_object,start_time,end_time,optimization_goal,destination_type},ads.limit(2){status,effective_status,creative{id,actor_id,image_url,thumbnail_url,object_story_spec,effective_object_story_id}}',
     },
     {
-      limit: '50',
+      limit: '75',
       fields:
         'id,name,status,effective_status,objective,daily_budget,lifetime_budget,start_time,stop_time,promoted_object,adsets.limit(5){promoted_object,start_time,end_time,optimization_goal,destination_type},ads.limit(2){status,effective_status,creative{id,actor_id,image_url,thumbnail_url,effective_object_story_id}}',
     },
     {
-      limit: '50',
+      limit: '100',
       fields:
         'id,name,status,effective_status,objective,daily_budget,lifetime_budget,start_time,stop_time,promoted_object,adsets.limit(5){promoted_object,start_time,end_time,optimization_goal,destination_type}',
     },
@@ -972,9 +972,9 @@ async function fetchAccountCampaignsFromMeta(
         activeCursor = nextAfter;
       }
 
-      // 2. Fetch full campaign history (up to 15 pages = 750 campaigns)
+      // 2. Fetch full campaign history (up to 10 pages = 750–1,000 recent campaigns)
       let afterCursor: string | undefined;
-      for (let pageIdx = 0; pageIdx < 15; pageIdx++) {
+      for (let pageIdx = 0; pageIdx < 10; pageIdx++) {
         const campaignsRes = await metaGraphFetch<{
           data?: RawMetaCampaign[];
           paging?: { cursors?: { after?: string }; next?: string };
@@ -1221,7 +1221,7 @@ async function fetchAccountCampaignsFromMeta(
       const scopedDailyVariants = campaignFilterParam
         ? dailyVariants.map((v) => ({ ...v, filtering: campaignFilterParam }))
         : dailyVariants;
-      const insightsPageCap = canFilterInsights ? 5 : 15;
+      const insightsPageCap = canFilterInsights ? 4 : 10;
 
       const [aggRes, dailyRes] = await Promise.all([
         fetchMetaInsightsWithFallback(`/act_${cleanId}/insights`, scopedAggVariants, insightsPageCap),
@@ -1235,10 +1235,10 @@ async function fetchAccountCampaignsFromMeta(
     const [, aggRes, dailyRes] = await Promise.all([
       fetchPagesMetadata(Array.from(pageIdSet)),
       rawCampaigns.length > 0
-        ? fetchMetaInsightsWithFallback(`/act_${cleanId}/insights`, aggVariants, 15)
+        ? fetchMetaInsightsWithFallback(`/act_${cleanId}/insights`, aggVariants, 10)
         : Promise.resolve({ rows: [], failedError: null }),
       rawCampaigns.length > 0
-        ? fetchMetaInsightsWithFallback(`/act_${cleanId}/insights`, dailyVariants, 15)
+        ? fetchMetaInsightsWithFallback(`/act_${cleanId}/insights`, dailyVariants, 10)
         : Promise.resolve({ rows: [], failedError: null }),
     ]);
     bulkAggResult = aggRes;
@@ -1285,7 +1285,7 @@ async function fetchAccountCampaignsFromMeta(
     const initialThumb = media.highResUrl || media.fallbackThumbUrl;
     if (initialThumb) thumbByCampaignId.set(c.id, initialThumb);
 
-    if (!media.highResUrl && (media.creativeId || media.storyId) && mappedStatus === 'Active' && upgradeQueue.length < 15) {
+    if (!media.highResUrl && (media.creativeId || media.storyId) && mappedStatus === 'Active' && upgradeQueue.length < 10) {
       upgradeQueue.push({
         campaignId: c.id,
         creativeId: media.creativeId,
@@ -1322,8 +1322,8 @@ async function fetchAccountCampaignsFromMeta(
     });
   }
 
-  // Safety fill: if any campaign with spend in aggregate missed bulk daily pagination, fetch its daily rows directly (Active first, max 25 or 10 for single-page)
-  const missingDailyCap = hasPageScope ? 10 : 25;
+  // Safety fill: if any campaign with spend in aggregate missed bulk daily pagination, fetch its daily rows directly (Active first, max 15 or 8 for single-page)
+  const missingDailyCap = hasPageScope ? 8 : 15;
   const missingDailySpendIds = scopedRawCampaigns
     .filter((c) => {
       const agg = aggByCampaignId.get(c.id);

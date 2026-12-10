@@ -1003,7 +1003,7 @@ const AdminWorkspace: React.FC = () => {
   );
 
   return (
-    <div className="min-h-screen app-canvas transition-colors">
+    <div className="min-h-screen overflow-x-hidden app-canvas transition-colors">
       <div className="mx-auto flex min-h-screen w-full max-w-[1680px] gap-4 lg:gap-5 p-2.5 sm:p-4">
         {/* Desktop Floating Left Sidebar */}
         <aside className="hidden lg:flex w-[248px] xl:w-[262px] shrink-0 sticky top-4 h-[calc(100vh-2rem)] flex-col rounded-3xl border border-slate-200/75 dark:border-slate-800 bg-white/95 dark:bg-[#111a2e]/95 backdrop-blur-md surface-card overflow-hidden">

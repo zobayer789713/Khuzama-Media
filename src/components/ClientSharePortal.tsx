@@ -337,6 +337,17 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
     return [];
   }, [effectiveAccount, effectiveCampaignPayload]);
 
+  // Auto-switch from default "Active" to "All" if no campaigns are currently active
+  useEffect(() => {
+    if (
+      statusFilter === 'Active' &&
+      activeCampaignList.length > 0 &&
+      !activeCampaignList.some((c) => c.status === 'Active')
+    ) {
+      setStatusFilter('All');
+    }
+  }, [statusFilter, activeCampaignList]);
+
   const filterAndSortCampaigns = useCallback(
     (source: SharedCampaignItem[]) => {
       const q = campaignQuery.trim().toLowerCase();
@@ -403,16 +414,15 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
 
   const syncControlStrip = (
     <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 px-3.5 py-2.5 text-xs shadow-xs">
-      <div className="flex items-center gap-2 text-slate-600 dark:text-slate-300">
-        <span className="inline-block h-2 w-2 rounded-full bg-emerald-500" />
-        <span>
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-slate-600 dark:text-slate-300 min-w-0">
+        <span className="font-medium text-emerald-700 dark:text-emerald-400">
           {(effectiveAccount?.lastSyncedAt || effectiveCampaignPayload?.lastSyncedAt)
             ? `Synced ${formatDateTime(
                 (effectiveAccount?.lastSyncedAt || effectiveCampaignPayload?.lastSyncedAt)!
               )}`
             : 'Live Meta Snapshot'}
         </span>
-        <span className="text-slate-300 dark:text-slate-700">·</span>
+        <span className="text-slate-300 dark:text-slate-700" aria-hidden="true">·</span>
         <span className="font-mono text-slate-500 dark:text-slate-400 tabular-nums">
           Auto-sync in {countdownText}
         </span>
@@ -462,7 +472,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
           </select>
         </div>
 
-        <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+        <div className="flex flex-wrap items-center gap-1.5">
           {[
             { id: 'Active' as const, label: `Active (${activeCount})` },
             { id: 'All' as const, label: `All (${activeCampaignList.length})` },
@@ -621,12 +631,6 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
                       )
                     : null;
                 const monthSpend = getCampaignMonthlySpend(cmp, currentMonthKey);
-                const statusDotCls =
-                  cmp.status === 'Active'
-                    ? 'bg-emerald-500'
-                    : cmp.status === 'Paused'
-                      ? 'bg-amber-500'
-                      : 'bg-slate-400';
                 const statusTextCls =
                   cmp.status === 'Active'
                     ? 'text-emerald-700 dark:text-emerald-400'
@@ -651,10 +655,9 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
                         className="mt-0.5"
                       />
                       <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2 text-[11px] font-semibold">
-                          <span className={`inline-block h-2 w-2 rounded-full ${statusDotCls}`} />
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-semibold">
                           <span className={statusTextCls}>{cmp.status}</span>
-                          <span className="text-slate-300 dark:text-slate-700">·</span>
+                          <span className="text-slate-300 dark:text-slate-700" aria-hidden="true">·</span>
                           <span className="text-slate-500 dark:text-slate-400 truncate">{cmp.objective}</span>
                         </div>
                         <div className="mt-1 text-sm sm:text-base font-bold text-slate-900 dark:text-white leading-snug line-clamp-2">
@@ -708,7 +711,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
                     </div>
 
                     {salesMetrics && (
-                      <div className="mt-2.5 grid grid-cols-4 gap-2 rounded-xl border border-slate-100 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/40 px-2.5 py-2">
+                      <div className="mt-2.5 grid grid-cols-2 sm:grid-cols-4 gap-2 rounded-xl border border-slate-100 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/40 px-2.5 py-2">
                         <div title="3-Second Video Plays ÷ Impressions × 100">
                           <div className="text-[9px] sm:text-[10px] uppercase tracking-wide text-slate-400 dark:text-slate-500">
                             Hook Rate
@@ -1050,7 +1053,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
     const pct = acc.spendingLimit > 0 ? Math.min(100, Math.round((acc.amountSpent / acc.spendingLimit) * 100)) : 0;
 
     return (
-      <div className="min-h-screen bg-[#F4F7FB] dark:bg-slate-950 pb-12 transition-colors">
+      <div className="min-h-screen overflow-x-hidden bg-[#F4F7FB] dark:bg-slate-950 pb-12 transition-colors">
         <header className="sticky top-0 z-30 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md">
           <div className="flex w-full items-center justify-between gap-3 px-4 sm:px-6 lg:px-8 py-3">
             <div className="min-w-0">
@@ -1309,7 +1312,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
   const isMergedReport = Boolean(pageGroups && pageGroups.length > 1);
 
   return (
-    <div className="min-h-screen bg-[#F4F7FB] dark:bg-slate-950 pb-12 transition-colors">
+    <div className="min-h-screen overflow-x-hidden bg-[#F4F7FB] dark:bg-slate-950 pb-12 transition-colors">
       <header className="sticky top-0 z-30 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md">
         <div className="flex w-full items-center justify-between gap-3 px-4 sm:px-6 lg:px-8 py-3">
           <div className="flex items-center gap-3 min-w-0">

@@ -563,7 +563,7 @@ export const PersonalClientsView: React.FC<PersonalClientsViewProps> = ({
       )}
 
       {/* Clean Airy KPI Summary */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+      <div className="grid grid-cols-2 xl:grid-cols-4 gap-3 sm:gap-4">
         <div className="rounded-2xl border border-slate-200/75 dark:border-slate-800 bg-white dark:bg-[#111a2e] p-5 surface-card">
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
@@ -635,7 +635,7 @@ export const PersonalClientsView: React.FC<PersonalClientsViewProps> = ({
 
       {/* Filter Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="inline-flex items-center gap-1 rounded-xl border border-slate-200/80 dark:border-slate-800 bg-white/80 dark:bg-[#111a2e] p-1">
+        <div className="flex flex-wrap items-center gap-1 rounded-xl border border-slate-200/80 dark:border-slate-800 bg-white/80 dark:bg-[#111a2e] p-1">
           {(['All', 'Active', 'In Review', 'Disabled'] as const).map((st) => (
             <button
               key={st}
@@ -884,20 +884,20 @@ export const PersonalClientsView: React.FC<PersonalClientsViewProps> = ({
                     <button
                       type="button"
                       onClick={() => setModal({ type: 'campaigns', account: acc })}
-                      className="flex items-center justify-center gap-1.5 bg-[#1668C4] hover:bg-[#1256a3] px-3 py-3 text-xs font-semibold text-white transition-colors whitespace-nowrap"
+                      className="flex items-center justify-center gap-1 bg-[#1668C4] hover:bg-[#1256a3] px-2 sm:px-3 py-3 text-[11px] sm:text-xs font-semibold text-white transition-colors min-w-0"
                     >
-                      <BarChart2 className="h-3.5 w-3.5" />
-                      Campaigns
+                      <BarChart2 className="h-3.5 w-3.5 shrink-0" />
+                      <span className="truncate">Campaigns</span>
                     </button>
 
                     {canShareLinks ? (
                       <button
                         type="button"
                         onClick={() => setModal({ type: 'share', account: acc })}
-                        className="flex items-center justify-center gap-1.5 bg-slate-50/70 dark:bg-slate-800/35 hover:bg-slate-100 dark:hover:bg-slate-800 px-3 py-3 text-xs font-medium text-slate-700 dark:text-slate-200 transition-colors whitespace-nowrap"
+                        className="flex items-center justify-center gap-1 bg-slate-50/70 dark:bg-slate-800/35 hover:bg-slate-100 dark:hover:bg-slate-800 px-2 sm:px-3 py-3 text-[11px] sm:text-xs font-medium text-slate-700 dark:text-slate-200 transition-colors min-w-0"
                       >
-                        <Link2 className="h-3.5 w-3.5 text-slate-500 dark:text-slate-400" />
-                        Share{accountShareCount > 0 ? ` (${accountShareCount})` : ''}
+                        <Link2 className="h-3.5 w-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
+                        <span className="truncate">Share{accountShareCount > 0 ? ` (${accountShareCount})` : ''}</span>
                       </button>
                     ) : (
                       <div className="hidden md:block bg-slate-50/40 dark:bg-slate-800/20" />
@@ -908,14 +908,14 @@ export const PersonalClientsView: React.FC<PersonalClientsViewProps> = ({
                         type="button"
                         onClick={() => handleRefreshSingle(acc)}
                         disabled={syncingId !== null}
-                        className="flex items-center justify-center gap-1.5 bg-slate-50/70 dark:bg-slate-800/35 hover:bg-slate-100 dark:hover:bg-slate-800 px-3 py-3 text-xs font-medium text-slate-700 dark:text-slate-200 disabled:opacity-50 transition-colors whitespace-nowrap"
+                        className="flex items-center justify-center gap-1 bg-slate-50/70 dark:bg-slate-800/35 hover:bg-slate-100 dark:hover:bg-slate-800 px-2 sm:px-3 py-3 text-[11px] sm:text-xs font-medium text-slate-700 dark:text-slate-200 disabled:opacity-50 transition-colors min-w-0"
                       >
                         <RefreshCw
-                          className={`h-3.5 w-3.5 text-slate-500 dark:text-slate-400 ${
+                          className={`h-3.5 w-3.5 text-slate-500 dark:text-slate-400 shrink-0 ${
                             syncingId === acc.id ? 'animate-spin' : ''
                           }`}
                         />
-                        {syncingId === acc.id ? 'Pulling…' : 'Pull Limit'}
+                        <span className="truncate">{syncingId === acc.id ? 'Pulling…' : 'Pull Limit'}</span>
                       </button>
                     ) : (
                       <div className="hidden md:block bg-slate-50/40 dark:bg-slate-800/20" />

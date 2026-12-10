@@ -4,6 +4,7 @@ import {
   ArrowUp,
   BarChart2,
   Calendar,
+  ChevronRight,
   Facebook,
   Layers,
   Link2,
@@ -332,6 +333,13 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
     }),
     [pageAllCampaigns]
   );
+
+  // Never hide campaigns behind an empty default "Active" tab if only Paused/Completed campaigns exist
+  useEffect(() => {
+    if (statusFilter === 'Active' && pageAllCampaigns.length > 0 && statusCounts.Active === 0) {
+      setStatusFilter('All');
+    }
+  }, [statusFilter, pageAllCampaigns.length, statusCounts.Active]);
 
   const metrics = useMemo(() => {
     const spent = pageCampaigns.reduce((s, c) => s + c.amountSpent, 0);
@@ -702,22 +710,22 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
         </div>
       ) : (
         <>
-          <div className="flex items-center gap-2.5 overflow-x-auto pb-1">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={() => setSelectedPageId('__ALL__')}
-              className={`flex items-center gap-3 rounded-2xl border px-4 py-2.5 text-left transition-all shrink-0 ${
+              className={`flex items-center gap-2.5 rounded-2xl border px-3.5 py-2 text-left transition-all max-w-full ${
                 isAllPagesView
                   ? 'border-blue-600 dark:border-blue-500 bg-white dark:bg-slate-900 shadow-sm ring-1 ring-blue-600 dark:ring-blue-500'
                   : 'border-slate-200 dark:border-slate-800 bg-white/80 dark:bg-slate-900/60 hover:bg-white dark:hover:bg-slate-900'
               }`}
             >
-              <div className="flex h-8 w-8 items-center justify-center rounded-full bg-slate-900 dark:bg-blue-600 text-xs font-bold text-white">
+              <div className="flex h-8 w-8 items-center justify-center rounded-full bg-slate-900 dark:bg-blue-600 text-xs font-bold text-white shrink-0">
                 ALL
               </div>
-              <div>
-                <div className="text-sm font-bold text-slate-900 dark:text-white whitespace-nowrap">All Pages</div>
-                <div className="text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap">
+              <div className="min-w-0">
+                <div className="text-sm font-bold text-slate-900 dark:text-white truncate">All Pages</div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate tabular-nums">
                   {pages.length} page{pages.length === 1 ? '' : 's'} · {campaigns.length} campaign{campaigns.length === 1 ? '' : 's'}
                 </div>
               </div>
@@ -731,7 +739,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                   key={p.id}
                   type="button"
                   onClick={() => setSelectedPageId(p.id)}
-                  className={`flex items-center gap-3 rounded-2xl border px-4 py-2.5 text-left transition-all shrink-0 ${
+                  className={`flex items-center gap-2.5 rounded-2xl border px-3.5 py-2 text-left transition-all max-w-full ${
                     isSelected
                       ? 'border-blue-600 dark:border-blue-500 bg-white dark:bg-slate-900 shadow-sm ring-1 ring-blue-600 dark:ring-blue-500'
                       : 'border-slate-200 dark:border-slate-800 bg-white/80 dark:bg-slate-900/60 hover:bg-white dark:hover:bg-slate-900'
@@ -743,9 +751,9 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                     imageUrl={p.profileImageUrl}
                     size="sm"
                   />
-                  <div>
-                    <div className="text-sm font-bold text-slate-900 dark:text-white whitespace-nowrap">{p.pageName}</div>
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                  <div className="min-w-0">
+                    <div className="text-sm font-bold text-slate-900 dark:text-white truncate">{p.pageName}</div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate tabular-nums">
                       {p.clientName} · {count} campaign{count === 1 ? '' : 's'}
                     </div>
                   </div>
@@ -934,31 +942,29 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
               })()}
             </div>
 
-            {/* Campaign Filter & Table */}
-            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden shadow-xs">
-              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 px-5 py-4">
-                <div className="flex flex-wrap items-center gap-3">
-                  <div className="inline-flex items-center gap-1 rounded-xl bg-slate-100 dark:bg-slate-800 p-1">
-                    {(['Active', 'All', 'Paused', 'Completed'] as const).map((st) => (
-                      <button
-                        key={st}
-                        type="button"
-                        onClick={() => setStatusFilter(st)}
-                        className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
-                          statusFilter === st
-                            ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
-                            : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                        }`}
-                      >
-                        {st} ({statusCounts[st]})
-                      </button>
-                    ))}
-                  </div>
+            {/* Campaign Filter & Serial Cards (Full-Width PC & Mobile, Zero Sideways Scroll) */}
+            <div className="space-y-3.5">
+              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 sm:px-5 py-3.5 shadow-xs flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-1 rounded-xl bg-slate-100 dark:bg-slate-800 p-1">
+                  {(['Active', 'All', 'Paused', 'Completed'] as const).map((st) => (
+                    <button
+                      key={st}
+                      type="button"
+                      onClick={() => setStatusFilter(st)}
+                      className={`rounded-lg px-2.5 sm:px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                        statusFilter === st
+                          ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                      }`}
+                    >
+                      {st} ({statusCounts[st]})
+                    </button>
+                  ))}
                 </div>
 
-                <div className="flex flex-wrap items-center gap-3">
+                <div className="flex flex-wrap items-center gap-2.5">
                   <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                    {pageCampaigns.length} campaign{pageCampaigns.length === 1 ? '' : 's'} · Sorted: Active first, Completed last
+                    {pageCampaigns.length} campaign{pageCampaigns.length === 1 ? '' : 's'} · Active first
                   </span>
                   {canManageCampaigns && (
                     <button
@@ -970,7 +976,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                           ? `Pull campaigns for "${activePage.pageName}" only`
                           : `Pull all campaigns across ${KHUZAMA_CAMPAIGN_ACCOUNT_NAME}`
                       }
-                      className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 dark:border-blue-800/70 bg-blue-50 dark:bg-blue-950/60 px-3.5 py-1.5 text-xs font-semibold text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/70 disabled:opacity-50 whitespace-nowrap transition-colors"
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 dark:border-blue-800/70 bg-blue-50 dark:bg-blue-950/60 px-3 py-1.5 text-xs font-semibold text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/70 disabled:opacity-50 whitespace-nowrap transition-colors"
                     >
                       <RefreshCw
                         className={`h-3.5 w-3.5 ${
@@ -990,330 +996,279 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
               </div>
 
               {pageCampaigns.length === 0 ? (
-                <div className="p-10 text-center text-sm text-slate-500 dark:text-slate-400">
+                <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-10 text-center text-sm text-slate-500 dark:text-slate-400 shadow-xs">
                   No campaigns match the current filter{activePage ? ` for ${activePage.pageName}` : ''}.
                 </div>
-              ) : (() => {
-                const hasSalesCampaigns = pageCampaigns.some(
-                  (c) => resolveCampaignResultMetric(c).mode === 'order'
-                );
-                return (
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left border-collapse">
-                    <thead>
-                      <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/60 text-xs font-semibold text-slate-600 dark:text-slate-300">
-                        <th className="py-3 px-4">Campaign</th>
-                        <th className="py-3 px-4">Status</th>
-                        <th className="py-3 px-4">Objective</th>
-                        <th className="py-3 px-4 text-right">Budget</th>
-                        <th className="py-3 px-4 text-right">Spent</th>
-                        <th className="py-3 px-4 text-right">This Month</th>
-                        <th className="py-3 px-4 text-right">Reach &amp; Impressions</th>
-                        <th className="py-3 px-4 text-right">Results</th>
-                        <th className="py-3 px-4 text-right">Cost / Result</th>
-                        {hasSalesCampaigns && (
-                          <>
-                            <th
-                              className="py-3 px-3 text-right whitespace-nowrap"
-                              title="Hook Rate = 3-Second Video Plays ÷ Impressions × 100"
-                            >
-                              Hook Rate
-                            </th>
-                            <th
-                              className="py-3 px-3 text-right whitespace-nowrap"
-                              title="Hold Rate = ThruPlays ÷ 3-Second Video Plays × 100"
-                            >
-                              Hold Rate
-                            </th>
-                            <th
-                              className="py-3 px-3 text-right whitespace-nowrap"
-                              title="Link CTR (primary) and All CTR from Meta Insights"
-                            >
-                              CTR
-                            </th>
-                            <th
-                              className="py-3 px-3 text-right whitespace-nowrap"
-                              title="Website Purchase ROAS (Return on Ad Spend)"
-                            >
-                              ROAS
-                            </th>
-                          </>
-                        )}
-                        <th className="py-3 px-4">Start &amp; End Schedule</th>
-                        <th className="py-3 px-4 text-right">Actions</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-sm">
-                      {pageCampaigns.map((cmp) => {
-                        const monthSpend = getCampaignMonthlySpend(cmp, currentMonthKey);
-                        const resultMetric = resolveCampaignResultMetric(cmp);
-                        const salesMetrics =
-                          resultMetric.mode === 'order' ? computeWebsiteSalesMetrics(cmp) : null;
-                        return (
-                          <tr
-                            key={cmp.id}
-                            className={`hover:bg-blue-50/40 dark:hover:bg-slate-800/60 transition-colors cursor-pointer ${
-                              cmp.status === 'Completed' ? 'opacity-75' : ''
-                            }`}
-                            onClick={() => {
-                              setLiveInsightsSeries(null);
-                              setDatePreset('all');
-                              setSelectedCampaign(cmp);
-                            }}
-                          >
-                            <td className="py-3.5 px-4">
-                              <div className="flex items-center gap-3 min-w-0">
-                                <CampaignThumbnail src={cmp.thumbnailUrl} alt={cmp.campaignName} size="sm" />
-                                <div className="min-w-0">
-                                  <div className="font-semibold text-slate-900 dark:text-white leading-snug">
-                                    {cmp.campaignName}
-                                  </div>
-                                  <div className="text-xs font-mono text-slate-400 dark:text-slate-500 truncate">
-                                    {cmp.pageName} · {cmp.metaCampaignId || cmp.id}
-                                  </div>
-                                </div>
-                              </div>
-                            </td>
-                            <td className="py-3.5 px-4" onClick={(e) => e.stopPropagation()}>
-                              {canManageCampaigns ? (
-                                <select
-                                  value={cmp.status}
-                                  onChange={(e) => updateCampaignStatus(cmp, e.target.value as CampaignStatus)}
-                                  className={`rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-xs font-semibold ${
-                                    cmp.status === 'Active'
-                                      ? 'text-emerald-700 dark:text-emerald-400'
-                                      : cmp.status === 'Paused'
-                                        ? 'text-amber-600 dark:text-amber-400'
-                                        : 'text-slate-600 dark:text-slate-300'
-                                  }`}
-                                >
-                                  <option value="Active">Active</option>
-                                  <option value="Paused">Paused</option>
-                                  <option value="Completed">Completed</option>
-                                </select>
-                              ) : (
-                                <span
-                                  className={`text-xs font-semibold ${
-                                    cmp.status === 'Active'
-                                      ? 'text-emerald-700 dark:text-emerald-400'
-                                      : cmp.status === 'Paused'
-                                        ? 'text-amber-600 dark:text-amber-400'
-                                        : 'text-slate-600 dark:text-slate-300'
-                                  }`}
-                                >
-                                  {cmp.status}
+              ) : (
+                <div className="space-y-3">
+                  {pageCampaigns.map((cmp) => {
+                    const monthSpend = getCampaignMonthlySpend(cmp, currentMonthKey);
+                    const resultMetric = resolveCampaignResultMetric(cmp);
+                    const salesMetrics =
+                      resultMetric.mode === 'order' ? computeWebsiteSalesMetrics(cmp) : null;
+                    const statusColorCls =
+                      cmp.status === 'Active'
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : cmp.status === 'Paused'
+                          ? 'text-amber-600 dark:text-amber-400'
+                          : 'text-slate-500 dark:text-slate-400';
+
+                    return (
+                      <article
+                        key={cmp.id}
+                        onClick={() => {
+                          setLiveInsightsSeries(null);
+                          setDatePreset('all');
+                          setSelectedCampaign(cmp);
+                        }}
+                        className={`w-full rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 shadow-xs hover:border-blue-300 dark:hover:border-blue-700 transition-colors cursor-pointer ${
+                          cmp.status === 'Completed' ? 'opacity-80' : ''
+                        }`}
+                      >
+                        {/* Top Row: Thumbnail + Status/Objective + Title + Actions */}
+                        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                          <div className="flex items-start gap-3 min-w-0 flex-1">
+                            <CampaignThumbnail
+                              src={cmp.thumbnailUrl}
+                              alt={cmp.campaignName}
+                              size="md"
+                              className="mt-0.5 shrink-0"
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] font-semibold">
+                                <span className={statusColorCls}>{cmp.status}</span>
+                                <span className="text-slate-300 dark:text-slate-700" aria-hidden="true">·</span>
+                                <span className="text-slate-500 dark:text-slate-400 truncate max-w-full">
+                                  {cmp.objective}
                                 </span>
-                              )}
-                            </td>
-                            <td className="py-3.5 px-4 text-xs text-slate-600 dark:text-slate-300">{cmp.objective}</td>
-                            <td className="py-3.5 px-4 text-right tabular-nums font-mono text-xs text-slate-700 dark:text-slate-300">
-                              {formatCurrency(cmp.budget)}
-                              <span className="text-slate-400 dark:text-slate-500">/{cmp.budgetType === 'daily' ? 'd' : 'tot'}</span>
-                            </td>
-                            <td className="py-3.5 px-4 text-right tabular-nums font-mono font-semibold text-slate-900 dark:text-white">
+                              </div>
+                              <h4 className="mt-1 text-sm sm:text-base font-bold text-slate-900 dark:text-white leading-snug break-words">
+                                {cmp.campaignName}
+                              </h4>
+                              <div className="mt-0.5 text-[11px] font-mono text-slate-400 dark:text-slate-500 truncate">
+                                {cmp.pageName} · {cmp.metaCampaignId || cmp.id}
+                              </div>
+                            </div>
+                          </div>
+
+                          <div
+                            className="flex flex-wrap items-center justify-end gap-2 shrink-0"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            {canManageCampaigns && (
+                              <select
+                                value={cmp.status}
+                                aria-label={`Status for ${cmp.campaignName}`}
+                                onChange={(e) => void updateCampaignStatus(cmp, e.target.value as CampaignStatus)}
+                                className={`rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2.5 py-1.5 text-xs font-semibold ${statusColorCls}`}
+                              >
+                                <option value="Active">Active</option>
+                                <option value="Paused">Paused</option>
+                                <option value="Completed">Completed</option>
+                              </select>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setLiveInsightsSeries(null);
+                                setDatePreset('all');
+                                setSelectedCampaign(cmp);
+                              }}
+                              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700"
+                            >
+                              <BarChart2 className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+                              Report
+                            </button>
+                            {canManageCampaigns && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (window.confirm(`Delete campaign "${cmp.campaignName}"?`)) {
+                                    void deleteCampaign(cmp);
+                                  }
+                                }}
+                                className="rounded-lg border border-slate-200 dark:border-slate-700 p-1.5 text-slate-400 dark:text-slate-500 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40"
+                                aria-label="Delete campaign"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                            <ChevronRight className="hidden sm:inline h-4 w-4 text-slate-400 dark:text-slate-500" />
+                          </div>
+                        </div>
+
+                        {/* Core Metrics Grid (Serial Full-Width Fit) */}
+                        <div className="mt-3.5 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 border-t border-slate-100 dark:border-slate-800 pt-3">
+                          <div className="min-w-0">
+                            <div className="text-[10px] uppercase tracking-wide text-slate-400 dark:text-slate-500">
+                              Spent
+                            </div>
+                            <div className="mt-0.5 text-xs sm:text-sm font-bold font-mono text-slate-900 dark:text-white tabular-nums">
                               {formatCurrency(cmp.amountSpent)}
-                            </td>
-                            <td className="py-3.5 px-4 text-right tabular-nums font-mono font-semibold text-blue-700 dark:text-blue-400 whitespace-nowrap">
-                              {formatCurrency(monthSpend)}
-                            </td>
-                            <td className="py-3.5 px-4 text-right tabular-nums whitespace-nowrap">
-                              <div className="font-mono font-semibold text-slate-900 dark:text-white">
-                                {formatCompact(cmp.reach)} reach
+                            </div>
+                            <div className="text-[11px] font-medium font-mono text-blue-700 dark:text-blue-400 tabular-nums">
+                              Mo: {formatCurrency(monthSpend)}
+                            </div>
+                          </div>
+
+                          <div className="min-w-0">
+                            <div className="text-[10px] uppercase tracking-wide text-slate-400 dark:text-slate-500 truncate">
+                              {resultMetric.resultLabel}
+                            </div>
+                            <div className="mt-0.5 text-xs sm:text-sm font-bold font-mono text-blue-700 dark:text-blue-400 tabular-nums">
+                              {formatNumber(resultMetric.resultCount)}
+                            </div>
+                          </div>
+
+                          <div className="min-w-0">
+                            <div className="text-[10px] uppercase tracking-wide text-slate-400 dark:text-slate-500 truncate">
+                              {resultMetric.costLabel}
+                            </div>
+                            <div className="mt-0.5 text-xs sm:text-sm font-bold font-mono text-slate-900 dark:text-white tabular-nums">
+                              {formatCurrency(resultMetric.costValue)}
+                            </div>
+                          </div>
+
+                          <div className="min-w-0">
+                            <div className="text-[10px] uppercase tracking-wide text-slate-400 dark:text-slate-500">
+                              Reach
+                            </div>
+                            <div className="mt-0.5 text-xs sm:text-sm font-bold font-mono text-slate-900 dark:text-white tabular-nums">
+                              {formatCompact(cmp.reach)}
+                            </div>
+                          </div>
+
+                          <div className="min-w-0">
+                            <div className="text-[10px] uppercase tracking-wide text-slate-400 dark:text-slate-500">
+                              Impressions
+                            </div>
+                            <div className="mt-0.5 text-xs sm:text-sm font-bold font-mono text-slate-900 dark:text-white tabular-nums">
+                              {formatCompact(cmp.impressions)}
+                            </div>
+                            <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums truncate">
+                              {salesMetrics
+                                ? `${formatCompact(salesMetrics.displayOutboundClicks)} outbound`
+                                : `${cmp.ctr.toFixed(2)}% CTR`}
+                            </div>
+                          </div>
+
+                          <div className="min-w-0">
+                            <div className="text-[10px] uppercase tracking-wide text-slate-400 dark:text-slate-500">
+                              Budget
+                            </div>
+                            <div className="mt-0.5 text-xs sm:text-sm font-bold font-mono text-slate-900 dark:text-white tabular-nums">
+                              {formatCurrency(cmp.budget)}
+                              <span className="text-xs font-normal text-slate-400 dark:text-slate-500">
+                                /{cmp.budgetType === 'daily' ? 'd' : 'tot'}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Website Sales Video & Revenue Strip */}
+                        {salesMetrics && (
+                          <div className="mt-3 grid grid-cols-2 sm:grid-cols-4 gap-2.5 rounded-xl border border-slate-100 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/40 px-3 py-2.5">
+                            <div title="Hook Rate = 3-Second Video Plays ÷ Impressions × 100">
+                              <div className="text-[10px] uppercase tracking-wide text-slate-400 dark:text-slate-500">
+                                Hook Rate
                               </div>
                               <div
-                                className="text-[11px] font-mono text-slate-500 dark:text-slate-400"
-                                title={
-                                  salesMetrics
-                                    ? `Outbound Link Clicks: ${formatNumber(salesMetrics.displayOutboundClicks)} · Link CTR: ${salesMetrics.ctrLink.toFixed(2)}%`
-                                    : undefined
-                                }
+                                className={`mt-0.5 text-xs font-bold font-mono tabular-nums ${
+                                  salesMetrics.hasVideoData && salesMetrics.hookRate >= 30
+                                    ? 'text-emerald-700 dark:text-emerald-400'
+                                    : salesMetrics.hasVideoData && salesMetrics.hookRate >= 20
+                                      ? 'text-amber-600 dark:text-amber-400'
+                                      : 'text-slate-900 dark:text-white'
+                                }`}
                               >
-                                {salesMetrics
-                                  ? `${formatCompact(cmp.impressions)} impr · ${formatCompact(salesMetrics.displayOutboundClicks)} outbound`
-                                  : `${formatCompact(cmp.impressions)} impr · ${cmp.ctr.toFixed(2)}% CTR`}
+                                {salesMetrics.hasVideoData ? `${salesMetrics.hookRate.toFixed(2)}%` : '—'}
                               </div>
-                            </td>
-                            <td className="py-3.5 px-4 text-right tabular-nums">
-                              <div className="font-mono font-semibold text-blue-700 dark:text-blue-400">
-                                {formatNumber(resultMetric.resultCount)}
+                              {salesMetrics.video3sViews > 0 && (
+                                <div className="text-[10px] font-mono text-slate-400 dark:text-slate-500 tabular-nums">
+                                  {formatCompact(salesMetrics.video3sViews)} 3s plays
+                                </div>
+                              )}
+                            </div>
+
+                            <div title="Hold Rate = ThruPlays ÷ 3-Second Video Plays × 100">
+                              <div className="text-[10px] uppercase tracking-wide text-slate-400 dark:text-slate-500">
+                                Hold Rate
                               </div>
-                              <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                                {resultMetric.resultLabel}
+                              <div
+                                className={`mt-0.5 text-xs font-bold font-mono tabular-nums ${
+                                  salesMetrics.hasThruPlayData && salesMetrics.holdRate >= 25
+                                    ? 'text-emerald-700 dark:text-emerald-400'
+                                    : salesMetrics.hasThruPlayData && salesMetrics.holdRate >= 15
+                                      ? 'text-amber-600 dark:text-amber-400'
+                                      : 'text-slate-900 dark:text-white'
+                                }`}
+                              >
+                                {salesMetrics.hasThruPlayData ? `${salesMetrics.holdRate.toFixed(2)}%` : '—'}
                               </div>
-                            </td>
-                            <td className="py-3.5 px-4 text-right tabular-nums">
-                              <div className="font-mono font-semibold text-slate-900 dark:text-white">
-                                {formatCurrency(resultMetric.costValue)}
+                              {salesMetrics.videoThruPlays > 0 && (
+                                <div className="text-[10px] font-mono text-slate-400 dark:text-slate-500 tabular-nums">
+                                  {formatCompact(salesMetrics.videoThruPlays)} thruplays
+                                </div>
+                              )}
+                            </div>
+
+                            <div title={`All CTR: ${salesMetrics.ctrAll.toFixed(2)}% · Link CTR: ${salesMetrics.ctrLink.toFixed(2)}%`}>
+                              <div className="text-[10px] uppercase tracking-wide text-slate-400 dark:text-slate-500">
+                                CTR
                               </div>
-                              <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                                {resultMetric.costLabel}
+                              <div className="mt-0.5 text-xs font-bold font-mono text-slate-900 dark:text-white tabular-nums">
+                                {salesMetrics.displayCtr.toFixed(2)}%
                               </div>
-                            </td>
-                            {hasSalesCampaigns && (
-                              salesMetrics ? (
-                                <>
-                                  <td
-                                    className="py-3.5 px-3 text-right tabular-nums whitespace-nowrap"
-                                    title={
-                                      salesMetrics.hasVideoData
-                                        ? `3s Video Plays: ${formatNumber(salesMetrics.video3sViews)} / Impressions: ${formatNumber(salesMetrics.impressions)}`
-                                        : 'No 3-second video plays (image ad or sync needed)'
-                                    }
-                                  >
-                                    {salesMetrics.hasVideoData ? (
-                                      <>
-                                        <div
-                                          className={`font-mono font-semibold ${
-                                            salesMetrics.hookRate >= 30
-                                              ? 'text-emerald-700 dark:text-emerald-400'
-                                              : salesMetrics.hookRate >= 20
-                                                ? 'text-amber-600 dark:text-amber-400'
-                                                : 'text-slate-900 dark:text-white'
-                                          }`}
-                                        >
-                                          {salesMetrics.hookRate.toFixed(2)}%
-                                        </div>
-                                        {salesMetrics.video3sViews > 0 && (
-                                          <div className="text-[11px] font-mono text-slate-400 dark:text-slate-500">
-                                            {formatCompact(salesMetrics.video3sViews)} 3s
-                                          </div>
-                                        )}
-                                      </>
-                                    ) : (
-                                      <span className="text-xs text-slate-400 dark:text-slate-600">—</span>
-                                    )}
-                                  </td>
-                                  <td
-                                    className="py-3.5 px-3 text-right tabular-nums whitespace-nowrap"
-                                    title={
-                                      salesMetrics.hasThruPlayData
-                                        ? `ThruPlays: ${formatNumber(salesMetrics.videoThruPlays)} / 3s Video Plays: ${formatNumber(salesMetrics.video3sViews)}`
-                                        : 'No ThruPlay video data (image ad or sync needed)'
-                                    }
-                                  >
-                                    {salesMetrics.hasThruPlayData ? (
-                                      <>
-                                        <div
-                                          className={`font-mono font-semibold ${
-                                            salesMetrics.holdRate >= 25
-                                              ? 'text-emerald-700 dark:text-emerald-400'
-                                              : salesMetrics.holdRate >= 15
-                                                ? 'text-amber-600 dark:text-amber-400'
-                                                : 'text-slate-900 dark:text-white'
-                                          }`}
-                                        >
-                                          {salesMetrics.holdRate.toFixed(2)}%
-                                        </div>
-                                        {salesMetrics.videoThruPlays > 0 && (
-                                          <div className="text-[11px] font-mono text-slate-400 dark:text-slate-500">
-                                            {formatCompact(salesMetrics.videoThruPlays)} thru
-                                          </div>
-                                        )}
-                                      </>
-                                    ) : (
-                                      <span className="text-xs text-slate-400 dark:text-slate-600">—</span>
-                                    )}
-                                  </td>
-                                  <td
-                                    className="py-3.5 px-3 text-right tabular-nums whitespace-nowrap"
-                                    title={`All CTR: ${salesMetrics.ctrAll.toFixed(2)}% · Link CTR: ${salesMetrics.ctrLink.toFixed(2)}%`}
-                                  >
-                                    <div className="font-mono font-semibold text-slate-900 dark:text-white">
-                                      {salesMetrics.displayCtr.toFixed(2)}%
-                                    </div>
-                                    <div className="text-[11px] font-mono text-slate-400 dark:text-slate-500">
-                                      {!salesMetrics.isLinkCtr && salesMetrics.ctrLink > 0
-                                        ? `All · Link ${salesMetrics.ctrLink.toFixed(1)}%`
-                                        : salesMetrics.isLinkCtr
-                                          ? 'Link CTR'
-                                          : 'All CTR'}
-                                    </div>
-                                  </td>
-                                  <td
-                                    className="py-3.5 px-3 text-right tabular-nums whitespace-nowrap"
-                                    title={
-                                      salesMetrics.hasRoas
-                                        ? `Purchase Value: ${formatCurrency(salesMetrics.purchaseValue)} / Spend: ${formatCurrency(salesMetrics.spend)}`
-                                        : 'No purchase revenue recorded'
-                                    }
-                                  >
-                                    {salesMetrics.hasRoas ? (
-                                      <>
-                                        <div
-                                          className={`font-mono font-bold ${
-                                            salesMetrics.roas >= 2
-                                              ? 'text-emerald-700 dark:text-emerald-400'
-                                              : salesMetrics.roas >= 1
-                                                ? 'text-amber-600 dark:text-amber-400'
-                                                : 'text-red-600 dark:text-red-400'
-                                          }`}
-                                        >
-                                          {salesMetrics.roas.toFixed(2)}x
-                                        </div>
-                                        {salesMetrics.purchaseValue > 0 && (
-                                          <div className="text-[11px] font-mono text-slate-400 dark:text-slate-500">
-                                            {formatCurrency(salesMetrics.purchaseValue)}
-                                          </div>
-                                        )}
-                                      </>
-                                    ) : (
-                                      <span className="text-xs text-slate-400 dark:text-slate-600">—</span>
-                                    )}
-                                  </td>
-                                </>
-                              ) : (
-                                <>
-                                  <td className="py-3.5 px-3 text-right text-xs text-slate-300 dark:text-slate-700">—</td>
-                                  <td className="py-3.5 px-3 text-right text-xs text-slate-300 dark:text-slate-700">—</td>
-                                  <td className="py-3.5 px-3 text-right text-xs text-slate-300 dark:text-slate-700">—</td>
-                                  <td className="py-3.5 px-3 text-right text-xs text-slate-300 dark:text-slate-700">—</td>
-                                </>
-                              )
-                            )}
-                            <td className="py-3.5 px-4 text-xs text-slate-600 dark:text-slate-300 whitespace-nowrap">
-                              <div>Start: {formatScheduleDateTime(cmp.startDate, '—')}</div>
-                              <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                                End: {cmp.endDate ? formatScheduleDateTime(cmp.endDate) : 'Ongoing'}
+                              <div className="text-[10px] font-mono text-slate-400 dark:text-slate-500 tabular-nums">
+                                {!salesMetrics.isLinkCtr && salesMetrics.ctrLink > 0
+                                  ? `All · Link ${salesMetrics.ctrLink.toFixed(1)}%`
+                                  : salesMetrics.isLinkCtr
+                                    ? 'Link CTR'
+                                    : 'All CTR'}
                               </div>
-                            </td>
-                            <td className="py-3.5 px-4 text-right" onClick={(e) => e.stopPropagation()}>
-                              <div className="inline-flex items-center gap-1.5">
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setLiveInsightsSeries(null);
-                                    setDatePreset('all');
-                                    setSelectedCampaign(cmp);
-                                  }}
-                                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
-                                >
-                                  <BarChart2 className="h-3.5 w-3.5" />
-                                  Report
-                                </button>
-                                {canManageCampaigns && (
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      if (window.confirm(`Delete campaign "${cmp.campaignName}"?`)) {
-                                        void deleteCampaign(cmp);
-                                      }
-                                    }}
-                                    className="rounded-lg border border-slate-200 dark:border-slate-700 p-1.5 text-slate-400 dark:text-slate-500 hover:text-red-600 dark:hover:text-red-400"
-                                    aria-label="Delete campaign"
-                                  >
-                                    <Trash2 className="h-3.5 w-3.5" />
-                                  </button>
-                                )}
+                            </div>
+
+                            <div title="Website Purchase ROAS (Return on Ad Spend)">
+                              <div className="text-[10px] uppercase tracking-wide text-slate-400 dark:text-slate-500">
+                                ROAS
                               </div>
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
+                              <div
+                                className={`mt-0.5 text-xs font-bold font-mono tabular-nums ${
+                                  !salesMetrics.hasRoas
+                                    ? 'text-slate-400 dark:text-slate-500'
+                                    : salesMetrics.roas >= 2
+                                      ? 'text-emerald-700 dark:text-emerald-400'
+                                      : salesMetrics.roas >= 1
+                                        ? 'text-amber-600 dark:text-amber-400'
+                                        : 'text-red-600 dark:text-red-400'
+                                }`}
+                              >
+                                {salesMetrics.hasRoas ? `${salesMetrics.roas.toFixed(2)}x` : '—'}
+                              </div>
+                              {salesMetrics.purchaseValue > 0 && (
+                                <div className="text-[10px] font-mono text-slate-400 dark:text-slate-500 tabular-nums">
+                                  {formatCurrency(salesMetrics.purchaseValue)}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Schedule & Cue Footer */}
+                        <div className="mt-2.5 flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-[11px] text-slate-500 dark:text-slate-400">
+                          <span className="tabular-nums">
+                            Start: {formatScheduleDateTime(cmp.startDate, '—')} · End:{' '}
+                            {cmp.endDate ? formatScheduleDateTime(cmp.endDate) : 'Ongoing'}
+                          </span>
+                          <span className="text-slate-400 dark:text-slate-500">
+                            Tap card for daily breakdown
+                          </span>
+                        </div>
+                      </article>
+                    );
+                  })}
                 </div>
-                );
-              })()}
+              )}
             </div>
           </div>
         </>
@@ -1379,8 +1334,8 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                 </div>
 
                 {datePreset === 'custom' && (
-                  <div className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
-                    <Calendar className="h-4 w-4 text-slate-400" />
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600 dark:text-slate-300 w-full sm:w-auto">
+                    <Calendar className="h-4 w-4 text-slate-400 shrink-0" />
                     <input
                       type="date"
                       value={customStart}

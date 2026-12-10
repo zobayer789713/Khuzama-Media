@@ -562,71 +562,74 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
         </div>
 
         <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden shadow-xs">
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse">
-              <thead>
-                <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/60 text-xs font-semibold text-slate-600 dark:text-slate-300">
-                  <th className="py-3.5 px-5">Date</th>
-                  <th className="py-3.5 px-5">Exact Time</th>
-                  <th className="py-3.5 px-5 text-right">Previous Limit</th>
-                  <th className="py-3.5 px-5 text-right">Updated Limit</th>
-                  <th className="py-3.5 px-5 text-right">Change</th>
-                  <th className="py-3.5 px-5">Update Type</th>
-                  <th className="py-3.5 px-5">Allocation Mode</th>
-                  <th className="py-3.5 px-5">Admin</th>
-                  <th className="py-3.5 px-5">Notes</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-sm">
-                {accountHistory.length === 0 ? (
-                  <tr>
-                    <td colSpan={9} className="py-10 text-center text-slate-500 dark:text-slate-400">
-                      No spending limit events logged for this account yet.
-                    </td>
-                  </tr>
-                ) : (
-                  accountHistory.map((row) => (
-                    <tr key={row.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/50 transition-colors">
-                      <td className="py-3.5 px-5 whitespace-nowrap text-slate-900 dark:text-slate-100">
-                        {formatDateShort(row.createdAt)}
-                      </td>
-                      <td className="py-3.5 px-5 whitespace-nowrap font-mono text-xs text-slate-500 dark:text-slate-400">
-                        {formatTimeExact(row.createdAt)}
-                      </td>
-                      <td className="py-3.5 px-5 text-right tabular-nums font-mono text-slate-600 dark:text-slate-400">
-                        {formatCurrency(row.previousLimit)}
-                      </td>
-                      <td className="py-3.5 px-5 text-right tabular-nums font-mono font-semibold text-slate-900 dark:text-white">
-                        {formatCurrency(row.newLimit)}
-                      </td>
-                      <td
-                        className={`py-3.5 px-5 text-right tabular-nums font-mono font-semibold ${
-                          row.deltaAmount >= 0
-                            ? 'text-emerald-700 dark:text-emerald-400'
-                            : 'text-red-600 dark:text-red-400'
-                        }`}
-                      >
-                        {row.deltaAmount >= 0 ? '+' : '-'}
-                        {formatCurrency(Math.abs(row.deltaAmount))}
-                      </td>
-                      <td className="py-3.5 px-5 whitespace-nowrap font-medium text-slate-800 dark:text-slate-200">
+          {accountHistory.length === 0 ? (
+            <div className="py-10 text-center text-sm text-slate-500 dark:text-slate-400">
+              No spending limit events logged for this account yet.
+            </div>
+          ) : (
+            <div className="divide-y divide-slate-100 dark:divide-slate-800">
+              {accountHistory.map((row) => (
+                <div
+                  key={row.id}
+                  className="p-4 sm:px-5 sm:py-4 hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors space-y-2.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <span className="text-sm font-semibold text-slate-900 dark:text-white">
                         {row.updateType}
-                      </td>
-                      <td className="py-3.5 px-5 whitespace-nowrap text-xs text-slate-600 dark:text-slate-400">
+                      </span>
+                      <span className="ml-2 text-xs text-slate-500 dark:text-slate-400">
+                        {formatDateShort(row.createdAt)} · {formatTimeExact(row.createdAt)}
+                      </span>
+                    </div>
+                    <span
+                      className={`text-sm font-bold font-mono tabular-nums ${
+                        row.deltaAmount >= 0
+                          ? 'text-emerald-700 dark:text-emerald-400'
+                          : 'text-red-600 dark:text-red-400'
+                      }`}
+                    >
+                      {row.deltaAmount >= 0 ? '+' : '-'}
+                      {formatCurrency(Math.abs(row.deltaAmount))}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                    <div>
+                      <div className="text-[10px] uppercase tracking-wide text-slate-400">Previous Limit</div>
+                      <div className="mt-0.5 font-mono text-slate-600 dark:text-slate-300 tabular-nums">
+                        {formatCurrency(row.previousLimit)}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] uppercase tracking-wide text-slate-400">Updated Limit</div>
+                      <div className="mt-0.5 font-mono font-semibold text-slate-900 dark:text-white tabular-nums">
+                        {formatCurrency(row.newLimit)}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] uppercase tracking-wide text-slate-400">Mode</div>
+                      <div className="mt-0.5 text-slate-600 dark:text-slate-300 truncate">
                         {row.syncMode === 'meta_api' ? 'Official Meta API' : 'Internal Allocation'}
-                      </td>
-                      <td className="py-3.5 px-5 whitespace-nowrap text-xs text-slate-600 dark:text-slate-400">
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] uppercase tracking-wide text-slate-400">Admin</div>
+                      <div className="mt-0.5 text-slate-600 dark:text-slate-300 truncate">
                         {row.adminEmail}
-                      </td>
-                      <td className="py-3.5 px-5 text-xs text-slate-500 dark:text-slate-400 max-w-xs truncate">
-                        {row.notes || '—'}
-                      </td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  {row.notes && (
+                    <p className="text-xs text-slate-500 dark:text-slate-400 break-words">
+                      Note: {row.notes}
+                    </p>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       </div>
     );
@@ -777,20 +780,20 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
           totalSpendingLimit > 0 ? Math.max(0, Math.round((totalRemainingSpending / totalSpendingLimit) * 100)) : 0;
 
         return (
-          <section className={`grid grid-cols-1 sm:grid-cols-2 ${isAdmin ? 'xl:grid-cols-4' : 'xl:grid-cols-4'} gap-4`}>
-            <div className="rounded-2xl border border-slate-200/75 dark:border-slate-800 bg-white dark:bg-[#111a2e] p-5 surface-card">
+          <section className="grid grid-cols-2 xl:grid-cols-4 gap-3 sm:gap-4">
+            <div className="rounded-2xl border border-slate-200/75 dark:border-slate-800 bg-white dark:bg-[#111a2e] p-4 sm:p-5 surface-card min-w-0">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                <span className="text-xs font-medium text-slate-500 dark:text-slate-400 truncate">
                   Lifetime spent
                 </span>
-                <span className="flex h-8 w-8 items-center justify-center rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400">
+                <span className="flex h-7 w-7 sm:h-8 sm:w-8 shrink-0 items-center justify-center rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400">
                   <TrendingUp className="h-3.5 w-3.5" />
                 </span>
               </div>
-              <div className="mt-2.5 text-2xl font-bold text-slate-900 dark:text-white tabular-nums font-display">
+              <div className="mt-2.5 text-xl sm:text-2xl font-bold text-slate-900 dark:text-white tabular-nums font-display truncate">
                 {formatCurrency(totalAmountSpent)}
               </div>
-              <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+              <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums truncate">
                 Month {formatCurrency(totalSpentThisMonth)} · Today {formatCurrency(totalSpentToday)}
               </div>
             </div>
@@ -870,7 +873,7 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
 
       {/* Segmented Status Filters */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="inline-flex items-center gap-1 rounded-xl border border-slate-200/80 dark:border-slate-800 bg-white/85 dark:bg-[#111a2e] p-1">
+        <div className="flex flex-wrap items-center gap-1 rounded-xl border border-slate-200/80 dark:border-slate-800 bg-white/85 dark:bg-[#111a2e] p-1 max-w-full">
           {(['All', 'Active', 'In Review', 'Disabled'] as const).map((st) => (
             <button
               key={st}
@@ -1241,10 +1244,10 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
                             setAdjustNotes('');
                             setModal({ type: 'adjust', account: acc, action: 'Increase' });
                           }}
-                          className="flex items-center justify-center gap-1.5 bg-[#1668C4] hover:bg-[#1256a3] px-3 py-3 text-xs font-semibold text-white transition-colors whitespace-nowrap"
+                          className="flex items-center justify-center gap-1 bg-[#1668C4] hover:bg-[#1256a3] px-2 sm:px-3 py-3 text-[11px] sm:text-xs font-semibold text-white transition-colors min-w-0 truncate"
                         >
-                          <ArrowUpRight className="h-3.5 w-3.5" />
-                          Allocate
+                          <ArrowUpRight className="h-3.5 w-3.5 shrink-0" />
+                          <span className="truncate">Allocate</span>
                         </button>
 
                         <button
@@ -1255,30 +1258,30 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
                             setAdjustNotes('');
                             setModal({ type: 'adjust', account: acc, action: 'Pull Back' });
                           }}
-                          className="flex items-center justify-center gap-1.5 bg-slate-50/70 dark:bg-slate-800/35 hover:bg-slate-100 dark:hover:bg-slate-800 px-3 py-3 text-xs font-medium text-slate-700 dark:text-slate-200 transition-colors whitespace-nowrap"
+                          className="flex items-center justify-center gap-1 bg-slate-50/70 dark:bg-slate-800/35 hover:bg-slate-100 dark:hover:bg-slate-800 px-2 sm:px-3 py-3 text-[11px] sm:text-xs font-medium text-slate-700 dark:text-slate-200 transition-colors min-w-0 truncate"
                         >
-                          <RotateCcw className="h-3.5 w-3.5 text-slate-500 dark:text-slate-400" />
-                          Pull back
+                          <RotateCcw className="h-3.5 w-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
+                          <span className="truncate">Pull back</span>
                         </button>
                       </>
                     ) : (
                       <button
                         type="button"
                         onClick={() => setModal({ type: 'campaigns', account: acc })}
-                        className="col-span-2 md:col-span-1 flex items-center justify-center gap-1.5 bg-[#1668C4] hover:bg-[#1256a3] px-3 py-3 text-xs font-semibold text-white transition-colors whitespace-nowrap"
+                        className="col-span-2 md:col-span-1 flex items-center justify-center gap-1 bg-[#1668C4] hover:bg-[#1256a3] px-2 sm:px-3 py-3 text-[11px] sm:text-xs font-semibold text-white transition-colors min-w-0 truncate"
                       >
-                        <BarChart2 className="h-3.5 w-3.5" />
-                        Campaigns
+                        <BarChart2 className="h-3.5 w-3.5 shrink-0" />
+                        <span className="truncate">Campaigns</span>
                       </button>
                     )}
 
                     <button
                       type="button"
                       onClick={() => setHistoryAccountId(acc.id)}
-                      className="flex items-center justify-center gap-1.5 bg-slate-50/70 dark:bg-slate-800/35 hover:bg-slate-100 dark:hover:bg-slate-800 px-3 py-3 text-xs font-medium text-slate-700 dark:text-slate-200 transition-colors whitespace-nowrap"
+                      className="flex items-center justify-center gap-1 bg-slate-50/70 dark:bg-slate-800/35 hover:bg-slate-100 dark:hover:bg-slate-800 px-2 sm:px-3 py-3 text-[11px] sm:text-xs font-medium text-slate-700 dark:text-slate-200 transition-colors min-w-0 truncate"
                     >
-                      <History className="h-3.5 w-3.5 text-slate-500 dark:text-slate-400" />
-                      History
+                      <History className="h-3.5 w-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
+                      <span className="truncate">History</span>
                     </button>
                   </div>
                 </div>
