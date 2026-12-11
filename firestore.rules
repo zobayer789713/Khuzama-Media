@@ -22,33 +22,43 @@ service cloud.firestore {
       return t is string && t.size() >= 24 && t.size() <= 128 && t.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
-    function perm1(em, p) {
-      let ok = exists(/databases/$(database)/documents/team_users/$(em));
-      let tu = get(/databases/$(database)/documents/team_users/$(em));
-      return em in ['hridoy.az789@gmail.com', 'bunonghar17@gmail.com'] || (
-        ok && tu != null && tu.data.status == 'Active' && (
-          p == '*' || tu.data.role == 'admin' ||
-          (tu.data.permissions is map && tu.data.permissions.get(p, false) == true)
+    function isSuperEmail(em) {
+      return em in ['hridoy.az789@gmail.com', 'bunonghar17@gmail.com'];
+    }
+
+    function perm1Doc(tu, p) {
+      return tu != null && tu.data.status == 'Active' && (
+        p == '*' || tu.data.role == 'admin' ||
+        (tu.data.permissions is map && tu.data.permissions.get(p, false) == true)
+      );
+    }
+
+    function perm6Doc(tu, p1, p2, p3, p4, p5, p6) {
+      return tu != null && tu.data.status == 'Active' && (
+        tu.data.role == 'admin' || (
+          tu.data.permissions is map && (
+            tu.data.permissions.get(p1, false) == true ||
+            tu.data.permissions.get(p2, false) == true ||
+            tu.data.permissions.get(p3, false) == true ||
+            tu.data.permissions.get(p4, false) == true ||
+            tu.data.permissions.get(p5, false) == true ||
+            tu.data.permissions.get(p6, false) == true
+          )
         )
       );
     }
 
+    function perm1(em, p) {
+      return isSuperEmail(em) || (
+        exists(/databases/$(database)/documents/team_users/$(em)) &&
+        perm1Doc(get(/databases/$(database)/documents/team_users/$(em)), p)
+      );
+    }
+
     function perm6(em, p1, p2, p3, p4, p5, p6) {
-      let ok = exists(/databases/$(database)/documents/team_users/$(em));
-      let tu = get(/databases/$(database)/documents/team_users/$(em));
-      return em in ['hridoy.az789@gmail.com', 'bunonghar17@gmail.com'] || (
-        ok && tu != null && tu.data.status == 'Active' && (
-          tu.data.role == 'admin' || (
-            tu.data.permissions is map && (
-              tu.data.permissions.get(p1, false) == true ||
-              tu.data.permissions.get(p2, false) == true ||
-              tu.data.permissions.get(p3, false) == true ||
-              tu.data.permissions.get(p4, false) == true ||
-              tu.data.permissions.get(p5, false) == true ||
-              tu.data.permissions.get(p6, false) == true
-            )
-          )
-        )
+      return isSuperEmail(em) || (
+        exists(/databases/$(database)/documents/team_users/$(em)) &&
+        perm6Doc(get(/databases/$(database)/documents/team_users/$(em)), p1, p2, p3, p4, p5, p6)
       );
     }
 
@@ -181,24 +191,18 @@ service cloud.firestore {
       }
 
       function canWriteClient(em) {
-        let isSuper = em in ['hridoy.az789@gmail.com', 'bunonghar17@gmail.com'];
-        let ok = exists(/databases/$(database)/documents/team_users/$(em));
-        let tu = get(/databases/$(database)/documents/team_users/$(em));
-        let active = ok && tu != null && tu.data.status == 'Active';
-        let isAdm = isSuper || (active && tu.data.role == 'admin');
-        let perms = active && tu.data.permissions is map ? tu.data.permissions : {};
         return (
           request.method == 'create' &&
           request.resource.data.createdAt == request.time &&
-          (isAdm || perms.get('manageClients', false) == true || perms.get('manageAdAccounts', false) == true || perms.get('manageCampaigns', false) == true)
+          (perm1(em, 'manageClients') || perm1(em, 'manageAdAccounts') || perm1(em, 'manageCampaigns'))
         ) || (
           request.method == 'update' &&
           request.resource.data.createdAt == resource.data.createdAt && (
             (
-              (isAdm || perms.get('manageClients', false) == true) &&
+              perm1(em, 'manageClients') &&
               request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'clientType', 'sellingRateBdt', 'mergedPageIds', 'phone', 'email', 'notes', 'updatedAt'])
             ) || (
-              (perms.get('manageAdAccounts', false) == true || perms.get('manageCampaigns', false) == true) &&
+              (perm1(em, 'manageAdAccounts') || perm1(em, 'manageCampaigns')) &&
               request.resource.data.diff(resource.data).affectedKeys().hasOnly(['sellingRateBdt', 'mergedPageIds', 'updatedAt'])
             )
           )
@@ -252,24 +256,17 @@ service cloud.firestore {
       }
 
       function canWriteAcct(em) {
-        let isSuper = em in ['hridoy.az789@gmail.com', 'bunonghar17@gmail.com'];
-        let ok = exists(/databases/$(database)/documents/team_users/$(em));
-        let tu = get(/databases/$(database)/documents/team_users/$(em));
-        let active = ok && tu != null && tu.data.status == 'Active';
-        let isAdm = isSuper || (active && tu.data.role == 'admin');
-        let perms = active && tu.data.permissions is map ? tu.data.permissions : {};
         return (
           request.method == 'create' &&
           request.resource.data.createdAt == request.time &&
-          (isAdm || perms.get('manageAdAccounts', false) == true)
+          perm1(em, 'manageAdAccounts')
         ) || (
           request.method == 'update' &&
           request.resource.data.id == resource.data.id &&
           request.resource.data.createdAt == resource.data.createdAt && (
-            isAdm ||
-            perms.get('manageAdAccounts', false) == true ||
-            (perms.get('manageCampaigns', false) == true && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['dollarBuyingRate', 'dollarSellingRate', 'updatedAt'])) ||
-            (perms.get('manageClients', false) == true && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['clientId', 'clientName', 'updatedAt']))
+            perm1(em, 'manageAdAccounts') ||
+            (perm1(em, 'manageCampaigns') && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['dollarBuyingRate', 'dollarSellingRate', 'updatedAt'])) ||
+            (perm1(em, 'manageClients') && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['clientId', 'clientName', 'updatedAt']))
           )
         );
       }
@@ -325,120 +322,74 @@ service cloud.firestore {
           d.createdAt is timestamp && d.updatedAt is timestamp;
       }
 
-      function canWritePage(em) {
-        let isSuper = em in ['hridoy.az789@gmail.com', 'bunonghar17@gmail.com'];
-        let ok = exists(/databases/$(database)/documents/team_users/$(em));
-        let tu = get(/databases/$(database)/documents/team_users/$(em));
-        let active = ok && tu != null && tu.data.status == 'Active';
-        let isAdm = isSuper || (active && tu.data.role == 'admin');
-        let perms = active && tu.data.permissions is map ? tu.data.permissions : {};
-        return (
-          request.method == 'create' &&
-          request.resource.data.createdAt == request.time &&
-          (isAdm || perms.get('manageCampaigns', false) == true)
-        ) || (
-          request.method == 'update' &&
-          request.resource.data.createdAt == resource.data.createdAt && (
-            isAdm ||
-            perms.get('manageCampaigns', false) == true ||
-            (perms.get('manageClients', false) == true && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['clientId', 'clientName', 'updatedAt']))
-          )
-        );
-      }
-
       allow get: if isValidId(pageId) && hasPermAny('viewCampaigns', 'manageCampaigns', 'viewDashboard', 'manageClients', '', '');
       allow list: if hasPermAny('viewCampaigns', 'manageCampaigns', 'viewDashboard', 'manageClients', '', '');
-      allow create, update: if isValidId(pageId) && isVerified() && validPage(request.resource.data) && request.resource.data.updatedAt == request.time && canWritePage(request.auth.token.email.lower());
+      allow create: if isValidId(pageId) && hasPerm('manageCampaigns') &&
+        validPage(request.resource.data) &&
+        request.resource.data.createdAt == request.time &&
+        request.resource.data.updatedAt == request.time;
+      allow update: if isValidId(pageId) && isVerified() &&
+        validPage(request.resource.data) &&
+        request.resource.data.updatedAt == request.time && (
+          (
+            perm1(request.auth.token.email.lower(), 'manageCampaigns') &&
+            (!('id' in resource.data) || resource.data.id == null || resource.data.id == '' || request.resource.data.id == resource.data.id) &&
+            (
+              ('createdAt' in resource.data && resource.data.createdAt is timestamp && request.resource.data.createdAt == resource.data.createdAt) ||
+              ((!('createdAt' in resource.data) || !(resource.data.createdAt is timestamp)) && request.resource.data.createdAt == request.time)
+            )
+          ) || (
+            perm1(request.auth.token.email.lower(), 'manageClients') &&
+            'createdAt' in resource.data && request.resource.data.createdAt == resource.data.createdAt &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['clientId', 'clientName', 'updatedAt'])
+          )
+        );
       allow delete: if hasPerm('manageCampaigns') && isValidId(pageId);
     }
 
     match /campaigns/{campaignId} {
       function validCampaign(d) {
-        return d.keys().hasAll([
-            'id', 'pageId', 'pageName', 'campaignName', 'status', 'objective',
-            'budget', 'amountSpent', 'impressions', 'reach', 'clicks',
-            'results', 'costPerResult', 'sourceType', 'createdAt', 'updatedAt'
-          ]) &&
-          d.keys().hasOnly([
-            'id', 'pageId', 'pageName', 'adAccountId', 'metaCampaignId',
-            'campaignName', 'thumbnailUrl', 'status', 'objective', 'destinationType', 'optimizationGoal',
-            'budget', 'budgetType',
-            'amountSpent', 'impressions', 'reach', 'clicks', 'linkClicks', 'outboundClicks',
-            'messagingConversations', 'leads', 'purchases', 'purchaseValue',
-            'results', 'costPerResult', 'cpm', 'cpc', 'ctr', 'linkCtr', 'roas',
-            'video3sViews', 'videoThruPlays', 'hookRate', 'holdRate',
-            'startDate', 'endDate', 'dailySeries',
-            'dollarBuyingRate', 'dollarSellingRate',
-            'sourceType', 'lastSyncedAt', 'createdAt', 'updatedAt'
-          ]) &&
-          d.id == campaignId && isValidId(d.pageId) &&
+        return d.keys().size() <= 43 &&
+          d.id == campaignId &&
+          d.pageId is string && d.pageId.size() >= 1 && d.pageId.size() <= 128 &&
           d.pageName is string && d.pageName.size() >= 1 && d.pageName.size() <= 160 &&
-          optStr(d, 'adAccountId', 128) && optStr(d, 'metaCampaignId', 80) &&
           d.campaignName is string && d.campaignName.size() >= 1 && d.campaignName.size() <= 200 &&
-          optStr(d, 'thumbnailUrl', 2000) &&
-          (
-            !('thumbnailUrl' in d) || d.thumbnailUrl == null || d.thumbnailUrl == '' ||
-            (d.thumbnailUrl.size() >= 8 && d.thumbnailUrl[0:8] == 'https://') ||
-            (d.thumbnailUrl.size() >= 7 && d.thumbnailUrl[0:7] == 'http://')
-          ) &&
           d.status in ['Active', 'Paused', 'Completed'] &&
           d.objective is string && d.objective.size() >= 1 && d.objective.size() <= 100 &&
-          optStr(d, 'destinationType', 60) && optStr(d, 'optimizationGoal', 60) &&
           d.budget is number && d.budget >= 0 &&
-          (!('budgetType' in d) || d.budgetType == null || d.budgetType in ['daily', 'lifetime']) &&
           d.amountSpent is number && d.amountSpent >= 0 &&
           d.impressions is number && d.impressions >= 0 &&
           d.reach is number && d.reach >= 0 &&
           d.clicks is number && d.clicks >= 0 &&
-          optNum(d, 'linkClicks') && optNum(d, 'outboundClicks') &&
-          optNum(d, 'messagingConversations') && optNum(d, 'leads') &&
-          optNum(d, 'purchases') && optNum(d, 'purchaseValue') &&
           d.results is number && d.results >= 0 &&
           d.costPerResult is number && d.costPerResult >= 0 &&
-          optNum(d, 'cpm') && optNum(d, 'cpc') && optNum(d, 'ctr') &&
-          optNum(d, 'linkCtr') && optNum(d, 'roas') &&
-          optNum(d, 'video3sViews') && optNum(d, 'videoThruPlays') &&
-          optNum(d, 'hookRate') && optNum(d, 'holdRate') &&
-          optStr(d, 'startDate', 40) && optStr(d, 'endDate', 40) &&
-          (!('dailySeries' in d) || (d.dailySeries is list && d.dailySeries.size() <= 90 && (d.dailySeries.size() == 0 || d.dailySeries[0] is map))) &&
-          optNum(d, 'dollarBuyingRate') && optNum(d, 'dollarSellingRate') &&
+          (!('dailySeries' in d) || d.dailySeries == null || (d.dailySeries is list && d.dailySeries.size() <= 90 && (d.dailySeries.size() == 0 || d.dailySeries[0] is map))) &&
           d.sourceType in ['meta_api', 'manual'] &&
-          (!('lastSyncedAt' in d) || d.lastSyncedAt == null || d.lastSyncedAt is timestamp) &&
           d.createdAt is timestamp && d.updatedAt is timestamp;
-      }
-
-      function canWriteCmp(em) {
-        let isSuper = em in ['hridoy.az789@gmail.com', 'bunonghar17@gmail.com'];
-        let ok = exists(/databases/$(database)/documents/team_users/$(em));
-        let tu = get(/databases/$(database)/documents/team_users/$(em));
-        let active = ok && tu != null && tu.data.status == 'Active';
-        let isAdm = isSuper || (active && tu.data.role == 'admin');
-        let perms = active && tu.data.permissions is map ? tu.data.permissions : {};
-        return (
-          request.method == 'create' &&
-          request.resource.data.createdAt == request.time &&
-          (isAdm || perms.get('manageCampaigns', false) == true)
-        ) || (
-          request.method == 'update' && (
-            (
-              (isAdm || perms.get('manageCampaigns', false) == true) &&
-              (!('id' in resource.data) || resource.data.id == null || resource.data.id == '' || request.resource.data.id == resource.data.id) &&
-              (
-                ('createdAt' in resource.data && resource.data.createdAt is timestamp && request.resource.data.createdAt == resource.data.createdAt) ||
-                ((!('createdAt' in resource.data) || !(resource.data.createdAt is timestamp)) && request.resource.data.createdAt == request.time)
-              )
-            ) || (
-              perms.get('manageAdAccounts', false) == true &&
-              request.resource.data.diff(resource.data).affectedKeys().hasOnly(['dollarBuyingRate', 'dollarSellingRate', 'updatedAt']) &&
-              'createdAt' in resource.data && request.resource.data.createdAt == resource.data.createdAt
-            )
-          )
-        );
       }
 
       allow get: if isValidId(campaignId) && hasPermAny('viewCampaigns', 'manageCampaigns', 'viewDashboard', 'manageAdAccounts', '', '');
       allow list: if hasPermAny('viewCampaigns', 'manageCampaigns', 'viewDashboard', 'manageAdAccounts', '', '');
-      allow create, update: if isValidId(campaignId) && isVerified() && validCampaign(request.resource.data) && request.resource.data.updatedAt == request.time && canWriteCmp(request.auth.token.email.lower());
+      allow create: if isValidId(campaignId) && hasPerm('manageCampaigns') &&
+        validCampaign(request.resource.data) &&
+        request.resource.data.createdAt == request.time &&
+        request.resource.data.updatedAt == request.time;
+      allow update: if isValidId(campaignId) && isVerified() &&
+        validCampaign(request.resource.data) &&
+        request.resource.data.updatedAt == request.time && (
+          (
+            perm1(request.auth.token.email.lower(), 'manageCampaigns') &&
+            (!('id' in resource.data) || resource.data.id == null || resource.data.id == '' || request.resource.data.id == resource.data.id) &&
+            (
+              ('createdAt' in resource.data && resource.data.createdAt is timestamp && request.resource.data.createdAt == resource.data.createdAt) ||
+              ((!('createdAt' in resource.data) || !(resource.data.createdAt is timestamp)) && request.resource.data.createdAt == request.time)
+            )
+          ) || (
+            perm1(request.auth.token.email.lower(), 'manageAdAccounts') &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['dollarBuyingRate', 'dollarSellingRate', 'updatedAt']) &&
+            'createdAt' in resource.data && request.resource.data.createdAt == resource.data.createdAt
+          )
+        );
       allow delete: if hasPerm('manageCampaigns') && isValidId(campaignId);
     }
 

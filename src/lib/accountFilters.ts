@@ -185,16 +185,38 @@ const CAMPAIGN_STATUS_PRIORITY: Record<CampaignStatus, number> = {
 };
 
 export function sortCampaignsByPriority<
-  T extends { status: CampaignStatus; updatedAt?: Date | string | null; startDate?: string | null }
+  T extends {
+    status: CampaignStatus;
+    updatedAt?: Date | string | null;
+    startDate?: string | null;
+    dailySeries?: Array<{ date?: string | null; spend?: number | null }> | null;
+  }
 >(list: T[]): T[] {
+  const resolveLatestActivityDate = (item: T): string => {
+    let latestDaily = '';
+    if (Array.isArray(item.dailySeries) && item.dailySeries.length > 0) {
+      for (let i = item.dailySeries.length - 1; i >= 0; i--) {
+        const dt = item.dailySeries[i]?.date ? String(item.dailySeries[i].date).slice(0, 10) : '';
+        if (dt && dt > latestDaily) latestDaily = dt;
+      }
+    }
+    const startDt = item.startDate ? String(item.startDate).slice(0, 10) : '';
+    return latestDaily > startDt ? latestDaily : startDt;
+  };
+
   return [...list].sort((a, b) => {
     const pa = CAMPAIGN_STATUS_PRIORITY[a.status] ?? 1;
     const pb = CAMPAIGN_STATUS_PRIORITY[b.status] ?? 1;
     if (pa !== pb) return pa - pb;
+    const da = resolveLatestActivityDate(a);
+    const db = resolveLatestActivityDate(b);
+    if (db !== da) return db.localeCompare(da);
+    const sa = a.startDate || '';
+    const sb = b.startDate || '';
+    if (sb !== sa) return sb.localeCompare(sa);
     const ta = a.updatedAt ? new Date(a.updatedAt).getTime() : 0;
     const tb = b.updatedAt ? new Date(b.updatedAt).getTime() : 0;
-    if (tb !== ta) return tb - ta;
-    return (b.startDate || '').localeCompare(a.startDate || '');
+    return tb - ta;
   });
 }
 

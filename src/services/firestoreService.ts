@@ -1023,6 +1023,27 @@ export async function deleteAdAccount(account: AdAccount) {
 
 // --- Facebook Pages & Campaigns ---
 
+const FACEBOOK_PAGE_ALLOWED_KEYS = new Set<string>([
+  'id',
+  'metaPageId',
+  'pageName',
+  'profileImageUrl',
+  'clientId',
+  'clientName',
+  'designatedAccountId',
+  'notes',
+  'lastSyncedAt',
+  'createdAt',
+  'updatedAt',
+]);
+
+function sanitizePageImageUrl(raw?: string | null): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.replace(/[\r\n]+/g, '').trim();
+  if (!cleaned || cleaned.length > 500 || !/^https?:\/\/\S+$/i.test(cleaned)) return null;
+  return cleaned.replace(/^https?:\/\//i, (m) => m.toLowerCase());
+}
+
 export async function createFacebookPage(input: {
   metaPageId?: string;
   pageName: string;
@@ -1031,29 +1052,34 @@ export async function createFacebookPage(input: {
   clientName: string;
   designatedAccountId?: string;
   notes?: string;
+  skipAuditLogs?: boolean;
 }): Promise<string> {
   const id = makeId('page');
+  const cleanPageName = input.pageName.trim().slice(0, 160) || 'Facebook Page';
+  const cleanClientName = input.clientName.trim().slice(0, 140) || cleanPageName.slice(0, 140) || 'Client';
   try {
     await setDoc(doc(db, 'facebook_pages', id), {
       id,
       metaPageId: (input.metaPageId || '').trim().slice(0, 80) || null,
-      pageName: input.pageName.trim().slice(0, 160),
-      profileImageUrl: (input.profileImageUrl || '').trim().slice(0, 500) || null,
-      clientId: input.clientId || null,
-      clientName: input.clientName.trim().slice(0, 140),
-      designatedAccountId: input.designatedAccountId || null,
+      pageName: cleanPageName,
+      profileImageUrl: sanitizePageImageUrl(input.profileImageUrl),
+      clientId: input.clientId ? String(input.clientId).trim().slice(0, 128) || null : null,
+      clientName: cleanClientName,
+      designatedAccountId: input.designatedAccountId ? String(input.designatedAccountId).trim().slice(0, 128) || null : null,
       notes: (input.notes || '').trim().slice(0, 1000) || null,
       lastSyncedAt: null,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
-    await recordActivityLog({
-      action: 'Facebook Page Added',
-      targetType: 'facebook_page',
-      targetId: id,
-      targetName: input.pageName.trim(),
-      details: `Linked Facebook Page ${input.pageName.trim()} to client ${input.clientName.trim()}`,
-    });
+    if (!input.skipAuditLogs) {
+      await recordActivityLog({
+        action: 'Facebook Page Added',
+        targetType: 'facebook_page',
+        targetId: id,
+        targetName: cleanPageName,
+        details: `Linked Facebook Page ${cleanPageName} to client ${cleanClientName}`,
+      }).catch(() => {});
+    }
     return id;
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, `facebook_pages/${id}`);
@@ -1096,7 +1122,10 @@ export function formatFirestoreActionError(err: unknown, fallback: string): stri
   if (msg.startsWith('{') && msg.includes('"error"')) {
     try {
       const parsed = JSON.parse(msg);
-      if (typeof parsed?.error === 'string' && parsed.error) return parsed.error;
+      if (typeof parsed?.error === 'string' && parsed.error) {
+        const ctx = [parsed.operationType, parsed.path].filter(Boolean).join(' ');
+        return ctx ? `${parsed.error} (${ctx})` : parsed.error;
+      }
     } catch {
       // ignore
     }
@@ -1107,6 +1136,8 @@ export function formatFirestoreActionError(err: unknown, fallback: string): stri
 export async function updateFacebookPage(
   id: string,
   updates: Partial<{
+    id: string;
+    metaPageId: string;
     pageName: string;
     profileImageUrl: string;
     clientId: string;
@@ -1115,23 +1146,34 @@ export async function updateFacebookPage(
     notes: string;
     syncTimestamp: boolean;
   }>,
-  options: { skipSnapshotSync?: boolean } = {}
+  options: { skipSnapshotSync?: boolean; repairMissingCreatedAt?: boolean; suppressPermissionErrorLog?: boolean } = {}
 ) {
   const payload: Record<string, any> = { updatedAt: serverTimestamp() };
-  if (updates.pageName !== undefined) payload.pageName = updates.pageName.trim().slice(0, 160);
-  if (updates.profileImageUrl !== undefined) payload.profileImageUrl = updates.profileImageUrl.trim().slice(0, 500) || null;
-  if (updates.clientId !== undefined) payload.clientId = updates.clientId || null;
-  if (updates.clientName !== undefined) payload.clientName = updates.clientName.trim().slice(0, 140);
-  if (updates.designatedAccountId !== undefined) payload.designatedAccountId = updates.designatedAccountId || null;
+  if (updates.id === id) payload.id = id;
+  if (updates.metaPageId !== undefined) payload.metaPageId = (updates.metaPageId || '').trim().slice(0, 80) || null;
+  if (updates.pageName !== undefined) payload.pageName = updates.pageName.trim().slice(0, 160) || 'Facebook Page';
+  if (updates.profileImageUrl !== undefined) payload.profileImageUrl = sanitizePageImageUrl(updates.profileImageUrl);
+  if (updates.clientId !== undefined) payload.clientId = updates.clientId ? String(updates.clientId).trim().slice(0, 128) || null : null;
+  if (updates.clientName !== undefined) payload.clientName = updates.clientName.trim().slice(0, 140) || 'Client';
+  if (updates.designatedAccountId !== undefined) {
+    payload.designatedAccountId = updates.designatedAccountId ? String(updates.designatedAccountId).trim().slice(0, 128) || null : null;
+  }
   if (updates.notes !== undefined) payload.notes = updates.notes.trim().slice(0, 1000) || null;
   if (updates.syncTimestamp) payload.lastSyncedAt = serverTimestamp();
+  if (options.repairMissingCreatedAt) payload.createdAt = serverTimestamp();
 
   try {
     await updateDoc(doc(db, 'facebook_pages', id), payload);
     if (!options.skipSnapshotSync) {
       await syncSnapshotsForTarget('campaign_report', id);
     }
-  } catch (err) {
+  } catch (err: any) {
+    const errCode = String(err?.code || '');
+    const errMsg = String(err?.message || '');
+    const isPermErr = errCode === 'permission-denied' || /Missing or insufficient permissions/i.test(errMsg);
+    if (options.suppressPermissionErrorLog && isPermErr) {
+      throw err;
+    }
     handleFirestoreError(err, OperationType.UPDATE, `facebook_pages/${id}`);
   }
 }
@@ -1319,8 +1361,17 @@ function diagnoseCampaignDoc(docData: Record<string, any>, docId: string): Recor
   }
 
   const optNonNeg = [
+    'linkClicks',
     'outboundClicks',
+    'messagingConversations',
+    'leads',
+    'purchases',
+    'purchaseValue',
+    'cpm',
+    'cpc',
+    'ctr',
     'linkCtr',
+    'roas',
     'video3sViews',
     'videoThruPlays',
     'hookRate',
@@ -1347,7 +1398,25 @@ function diagnoseCampaignDoc(docData: Record<string, any>, docId: string): Recor
     extraKeys,
     failedChecks,
     dailySeriesCount: Array.isArray(docData.dailySeries) ? docData.dailySeries.length : null,
+    dailySeries0IsMap:
+      Array.isArray(docData.dailySeries) && docData.dailySeries.length > 0
+        ? typeof docData.dailySeries[0] === 'object' &&
+          docData.dailySeries[0] !== null &&
+          !Array.isArray(docData.dailySeries[0])
+        : null,
     hasThumb: Boolean(docData.thumbnailUrl),
+    thumbLen: typeof docData.thumbnailUrl === 'string' ? docData.thumbnailUrl.length : 0,
+    thumbScheme: typeof docData.thumbnailUrl === 'string' ? docData.thumbnailUrl.slice(0, 8) : '',
+    pageIdLen: typeof docData.pageId === 'string' ? docData.pageId.length : -1,
+    pageNameLen: typeof docData.pageName === 'string' ? docData.pageName.length : -1,
+    campaignNameLen: typeof docData.campaignName === 'string' ? docData.campaignName.length : -1,
+    objectiveLen: typeof docData.objective === 'string' ? docData.objective.length : -1,
+    statusVal: docData.status ?? null,
+    budgetTypeVal: docData.budgetType ?? null,
+    adAccountIdType: docData.adAccountId === null ? 'null' : typeof docData.adAccountId,
+    metaCampaignIdType: docData.metaCampaignId === null ? 'null' : typeof docData.metaCampaignId,
+    buyRate: docData.dollarBuyingRate ?? null,
+    sellRate: docData.dollarSellingRate ?? null,
     sourceType: docData.sourceType,
   };
 }
@@ -1394,30 +1463,35 @@ export async function createCampaign(input: {
   diagnosticContext?: Record<string, unknown>;
 }): Promise<string> {
   const id = makeId('cmp');
+  const cleanSpent = Math.max(0, Number.isFinite(Number(input.amountSpent)) ? Number(input.amountSpent) : 0);
+  const cleanImpr = Math.max(0, Number.isFinite(Number(input.impressions)) ? Number(input.impressions) : 0);
+  const cleanClicks = Math.max(0, Number.isFinite(Number(input.clicks)) ? Number(input.clicks) : 0);
+  const cleanLinkClicks = Math.max(0, Number.isFinite(Number(input.linkClicks)) ? Number(input.linkClicks) : 0);
+  const cleanPurchVal = Math.max(0, Number.isFinite(Number(input.purchaseValue)) ? Number(input.purchaseValue) : 0);
   const results =
     input.results !== undefined
-      ? Math.max(0, Number(input.results || 0))
-      : input.messagingConversations + input.leads + input.purchases;
-  const costPerResult = results > 0 ? Number((input.amountSpent / results).toFixed(2)) : 0;
-  const cpm = input.impressions > 0 ? Number(((input.amountSpent / input.impressions) * 1000).toFixed(2)) : 0;
-  const cpc = input.clicks > 0 ? Number((input.amountSpent / input.clicks).toFixed(2)) : 0;
+      ? Math.max(0, Number.isFinite(Number(input.results)) ? Number(input.results) : 0)
+      : Math.max(0, Number(input.messagingConversations || 0) + Number(input.leads || 0) + Number(input.purchases || 0));
+  const costPerResult = results > 0 ? Math.max(0, Number((cleanSpent / results).toFixed(2))) : 0;
+  const cpm = cleanImpr > 0 ? Math.max(0, Number(((cleanSpent / cleanImpr) * 1000).toFixed(2))) : 0;
+  const cpc = cleanClicks > 0 ? Math.max(0, Number((cleanSpent / cleanClicks).toFixed(2))) : 0;
   const ctr =
     input.ctr !== undefined && Number.isFinite(Number(input.ctr))
-      ? Number(Number(input.ctr).toFixed(2))
-      : input.impressions > 0
-        ? Number(((input.clicks / input.impressions) * 100).toFixed(2))
+      ? Math.max(0, Number(Number(input.ctr).toFixed(2)))
+      : cleanImpr > 0
+        ? Math.max(0, Number(((cleanClicks / cleanImpr) * 100).toFixed(2)))
         : 0;
   const linkCtr =
     input.linkCtr !== undefined && Number.isFinite(Number(input.linkCtr))
       ? Math.max(0, Number(Number(input.linkCtr).toFixed(2)))
-      : input.impressions > 0 && input.linkClicks > 0
-        ? Number(((input.linkClicks / input.impressions) * 100).toFixed(2))
+      : cleanImpr > 0 && cleanLinkClicks > 0
+        ? Math.max(0, Number(((cleanLinkClicks / cleanImpr) * 100).toFixed(2)))
         : 0;
   const roas =
-    input.roas !== undefined && Number(input.roas) > 0
-      ? Number(Number(input.roas).toFixed(2))
-      : input.amountSpent > 0 && input.purchaseValue > 0
-        ? Number((input.purchaseValue / input.amountSpent).toFixed(2))
+    input.roas !== undefined && Number.isFinite(Number(input.roas)) && Number(input.roas) > 0
+      ? Math.max(0, Number(Number(input.roas).toFixed(2)))
+      : cleanSpent > 0 && cleanPurchVal > 0
+        ? Math.max(0, Number((cleanPurchVal / cleanSpent).toFixed(2)))
         : 0;
   const video3sViews = Math.max(0, Number(input.video3sViews || 0));
   const videoThruPlays = Math.max(0, Number(input.videoThruPlays || 0));
@@ -3076,6 +3150,15 @@ export async function syncAccountCampaignsToFirestore(params: {
 
     let currentPages = params.existingPages;
     let currentCampaigns = params.existingCampaigns;
+    const rawPageDiagById = new Map<
+      string,
+      {
+        hasId: boolean;
+        hasValidCreatedAt: boolean;
+        hasInvalidImageUrl: boolean;
+        unknownKeys: string[];
+      }
+    >();
     const rawCampaignDiagById = new Map<
       string,
       {
@@ -3094,6 +3177,19 @@ export async function syncAccountCampaignsToFirestore(params: {
       ]);
       currentPages = pagesSnap.docs.map((d) => {
         const v = d.data();
+        const docId = d.id;
+        const rawImg = v.profileImageUrl;
+        rawPageDiagById.set(docId, {
+          hasId: v.id === docId,
+          hasValidCreatedAt: v.createdAt instanceof Timestamp || typeof v.createdAt?.toDate === 'function',
+          hasInvalidImageUrl:
+            rawImg !== undefined &&
+            rawImg !== null &&
+            (typeof rawImg !== 'string' ||
+              rawImg.length > 500 ||
+              (rawImg !== '' && !/^https?:\/\/\S+$/i.test(rawImg))),
+          unknownKeys: Object.keys(v).filter((k) => !FACEBOOK_PAGE_ALLOWED_KEYS.has(k)),
+        });
         return {
           id: v.id || d.id,
           metaPageId: v.metaPageId || '',
@@ -3232,6 +3328,7 @@ export async function syncAccountCampaignsToFirestore(params: {
     };
 
     let touchedTargetPageTimestamp = false;
+    const replacedPageIdMap = new Map<string, string>();
     for (const mp of scopedResPages) {
       const existingPg =
         pageByMetaPageId.get(mp.metaPageId) ||
@@ -3244,6 +3341,7 @@ export async function syncAccountCampaignsToFirestore(params: {
             profileImageUrl: mp.profileImageUrl,
             clientName: mp.pageName,
             designatedAccountId: res.adAccountId,
+            skipAuditLogs: true,
           })
         );
         pageIdByMetaPageId.set(mp.metaPageId, createdId);
@@ -3251,46 +3349,84 @@ export async function syncAccountCampaignsToFirestore(params: {
         dirtyPageIds.add(createdId);
       } else {
         pageIdByMetaPageId.set(mp.metaPageId, existingPg.id);
+        const pgDiag = rawPageDiagById.get(existingPg.id);
+        const needsPageRepair = Boolean(
+          pgDiag && (!pgDiag.hasId || !pgDiag.hasValidCreatedAt || pgDiag.hasInvalidImageUrl)
+        );
         const needsDesignation = existingPg.designatedAccountId !== res.adAccountId;
-        const needsImageUpdate = Boolean(mp.profileImageUrl) && mp.profileImageUrl !== existingPg.profileImageUrl;
+        const cleanRemoteImg = sanitizePageImageUrl(mp.profileImageUrl) || '';
+        const needsImageUpdate = Boolean(cleanRemoteImg) && cleanRemoteImg !== (existingPg.profileImageUrl || '');
         const needsNameUpdate = Boolean(mp.pageName) && !mp.pageName.startsWith('Facebook Page ') && mp.pageName !== existingPg.pageName;
         const isExplicitTargetPage = Boolean(params.targetPage && existingPg.id === params.targetPage.id);
         if (needsNameUpdate) pageNameById.set(existingPg.id, mp.pageName);
-        if (needsDesignation || needsImageUpdate || needsNameUpdate || isExplicitTargetPage) {
-          await withFirestoreWriteTimeout(
-            updateFacebookPage(
-              existingPg.id,
-              {
+        if (needsDesignation || needsImageUpdate || needsNameUpdate || isExplicitTargetPage || needsPageRepair) {
+          try {
+            await withFirestoreWriteTimeout(
+              updateFacebookPage(
+                existingPg.id,
+                {
+                  ...(pgDiag && !pgDiag.hasId ? { id: existingPg.id } : {}),
+                  designatedAccountId: res.adAccountId,
+                  ...(needsImageUpdate || pgDiag?.hasInvalidImageUrl ? { profileImageUrl: cleanRemoteImg } : {}),
+                  ...(needsNameUpdate ? { pageName: mp.pageName } : {}),
+                  syncTimestamp: true,
+                },
+                {
+                  skipSnapshotSync: true,
+                  repairMissingCreatedAt: pgDiag ? !pgDiag.hasValidCreatedAt : false,
+                  suppressPermissionErrorLog: true,
+                }
+              )
+            );
+            if (isExplicitTargetPage) touchedTargetPageTimestamp = true;
+            dirtyPageIds.add(existingPg.id);
+          } catch (pgUpdateErr: any) {
+            const pgCode = String(pgUpdateErr?.code || '');
+            const pgMsg = String(pgUpdateErr?.message || '');
+            const isPgPermErr = pgCode === 'permission-denied' || /Missing or insufficient permissions/i.test(pgMsg);
+            if (!isPgPermErr) throw pgUpdateErr;
+
+            // Replace legacy facebook_pages doc whose existing fields fail rules validation
+            const replacementPageId = await withFirestoreWriteTimeout(
+              createFacebookPage({
+                metaPageId: mp.metaPageId || existingPg.metaPageId,
+                pageName: needsNameUpdate ? mp.pageName : existingPg.pageName || mp.pageName,
+                profileImageUrl: cleanRemoteImg || existingPg.profileImageUrl,
+                clientId: existingPg.clientId || undefined,
+                clientName: existingPg.clientName || mp.pageName,
                 designatedAccountId: res.adAccountId,
-                ...(needsImageUpdate ? { profileImageUrl: mp.profileImageUrl } : {}),
-                ...(needsNameUpdate ? { pageName: mp.pageName } : {}),
-                syncTimestamp: true,
-              },
-              { skipSnapshotSync: true }
-            )
-          );
-          if (isExplicitTargetPage) touchedTargetPageTimestamp = true;
-          dirtyPageIds.add(existingPg.id);
+                notes: existingPg.notes || undefined,
+                skipAuditLogs: true,
+              })
+            );
+            replacedPageIdMap.set(existingPg.id, replacementPageId);
+            pageIdByMetaPageId.set(mp.metaPageId, replacementPageId);
+            pageNameById.set(replacementPageId, needsNameUpdate ? mp.pageName : existingPg.pageName || mp.pageName);
+            dirtyPageIds.add(replacementPageId);
+            if (isExplicitTargetPage) touchedTargetPageTimestamp = true;
+            await withFirestoreWriteTimeout(deleteDoc(doc(db, 'facebook_pages', existingPg.id))).catch(() => {});
+          }
         }
       }
     }
 
-    if (params.targetPage && !touchedTargetPageTimestamp) {
+    if (params.targetPage && !touchedTargetPageTimestamp && !replacedPageIdMap.has(params.targetPage.id)) {
       await withFirestoreWriteTimeout(
         updateFacebookPage(
           params.targetPage.id,
           { syncTimestamp: true },
-          { skipSnapshotSync: true }
+          { skipSnapshotSync: true, suppressPermissionErrorLog: true }
         )
       ).catch(() => {});
     }
 
     const existingCmpByMetaId = new Map<string, Campaign>();
     for (const c of currentCampaigns) {
-      if (c.metaCampaignId) existingCmpByMetaId.set(c.metaCampaignId, c);
+      const mId = (c.metaCampaignId || '').trim();
+      if (mId) existingCmpByMetaId.set(mId, c);
     }
 
-    const brandNewCount = scopedResCampaigns.filter((mc) => !existingCmpByMetaId.has(mc.metaCampaignId)).length;
+    const brandNewCount = scopedResCampaigns.filter((mc) => !existingCmpByMetaId.has((mc.metaCampaignId || '').trim())).length;
     const bulkSkipAuditLogs = brandNewCount > 3;
 
     let updatedCount = 0;
@@ -3300,10 +3436,14 @@ export async function syncAccountCampaignsToFirestore(params: {
 
     for (const mc of scopedResCampaigns) {
       try {
+        const targetPageReplacement = params.targetPage ? replacedPageIdMap.get(params.targetPage.id) || params.targetPage.id : undefined;
         let localPageId =
-          (params.targetPage ? params.targetPage.id : undefined) ||
+          targetPageReplacement ||
           pageIdByMetaPageId.get(mc.metaPageId) ||
-          pageByNormName.get(mc.pageName.trim().toLowerCase())?.id;
+          (() => {
+            const matchedPg = pageByNormName.get(mc.pageName.trim().toLowerCase());
+            return matchedPg ? replacedPageIdMap.get(matchedPg.id) || matchedPg.id : undefined;
+          })();
         if (!localPageId || !/^[a-zA-Z0-9_-]{1,128}$/.test(localPageId)) {
           localPageId = await withFirestoreWriteTimeout(
             createFacebookPage({
@@ -3312,6 +3452,7 @@ export async function syncAccountCampaignsToFirestore(params: {
               profileImageUrl: mc.pageProfileImageUrl,
               clientName: mc.pageName,
               designatedAccountId: res.adAccountId,
+              skipAuditLogs: true,
             })
           );
           pageIdByMetaPageId.set(mc.metaPageId, localPageId);
@@ -3325,7 +3466,7 @@ export async function syncAccountCampaignsToFirestore(params: {
         const exactCostPerResult =
           exactResults > 0 && mc.amountSpent > 0 ? Number((mc.amountSpent / exactResults).toFixed(2)) : 0;
 
-        const existingCmp = existingCmpByMetaId.get(mc.metaCampaignId);
+        const existingCmp = existingCmpByMetaId.get((mc.metaCampaignId || '').trim());
         if (existingCmp) {
           const nextBuyRate =
             existingCmp.dollarBuyingRate !== undefined && existingCmp.dollarBuyingRate !== null

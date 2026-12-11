@@ -153,23 +153,27 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
     setBannerError(null);
     try {
       const res = await importMetaAccountApi(account.metaAccountId);
+      const remote = res?.account;
+      if (!remote) {
+        throw new Error((res as any)?.message || (res as any)?.error || 'Meta access token is not configured on the backend server.');
+      }
       await withFirestoreWriteTimeout(
         updateAdAccountDetails(account, {
-          accountName: res.account.accountName,
-          status: res.account.status,
-          amountSpent: res.account.amountSpent,
-          outstandingBalance: res.account.outstandingBalance,
-          activeCampaignCount: res.account.activeCampaignCount,
-          spentToday: res.account.spentToday,
-          spentThisMonth: res.account.spentThisMonth,
-          monthlySpend: res.account.monthlySpend,
-          metaActualSpendCap: res.account.metaActualSpendCap,
-          ...(res.account.metaActualSpendCap > 0 ? { spendingLimit: res.account.metaActualSpendCap } : {}),
+          accountName: remote.accountName,
+          status: remote.status,
+          amountSpent: remote.amountSpent,
+          outstandingBalance: remote.outstandingBalance,
+          activeCampaignCount: remote.activeCampaignCount,
+          spentToday: remote.spentToday,
+          spentThisMonth: remote.spentThisMonth,
+          monthlySpend: remote.monthlySpend,
+          metaActualSpendCap: remote.metaActualSpendCap,
+          ...(remote.metaActualSpendCap > 0 ? { spendingLimit: remote.metaActualSpendCap } : {}),
           sourceType: 'meta_api',
           syncTimestamp: true,
         })
       );
-      setBannerSuccess(`Synced ${res.account.accountName} from Meta Marketing API.`);
+      setBannerSuccess(`Synced ${remote.accountName} from Meta Marketing API.`);
     } catch (err: any) {
       const msg = formatFirestoreActionError(err, 'Meta sync failed.');
       setBannerError(msg);
@@ -298,52 +302,56 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
     setBannerError(null);
     try {
       const res = await importMetaAccountApi(importMetaId);
-      const clientLabel = importClientName.trim() || res.account.accountName;
-      const incomingKey = normalizeMetaAccountId(res.account.metaAccountId);
+      const remote = res?.account;
+      if (!remote) {
+        throw new Error((res as any)?.message || (res as any)?.error || 'Meta access token is not configured on the backend server.');
+      }
+      const clientLabel = importClientName.trim() || remote.accountName;
+      const incomingKey = normalizeMetaAccountId(remote.metaAccountId);
       const existingAcc = allAccounts.find(
         (a) => normalizeMetaAccountId(a.metaAccountId) === incomingKey
       );
       if (existingAcc) {
         await withFirestoreWriteTimeout(
           updateAdAccountDetails(existingAcc, {
-            accountName: res.account.accountName,
+            accountName: remote.accountName,
             ...(importClientName.trim() ? { clientName: importClientName.trim() } : {}),
-            status: res.account.status,
-            amountSpent: res.account.amountSpent,
-            outstandingBalance: res.account.outstandingBalance,
-            activeCampaignCount: res.account.activeCampaignCount,
-            spentToday: res.account.spentToday,
-            spentThisMonth: res.account.spentThisMonth,
-            monthlySpend: res.account.monthlySpend,
-            metaActualSpendCap: res.account.metaActualSpendCap,
-            ...(res.account.metaActualSpendCap > 0 ? { spendingLimit: res.account.metaActualSpendCap } : {}),
+            status: remote.status,
+            amountSpent: remote.amountSpent,
+            outstandingBalance: remote.outstandingBalance,
+            activeCampaignCount: remote.activeCampaignCount,
+            spentToday: remote.spentToday,
+            spentThisMonth: remote.spentThisMonth,
+            monthlySpend: remote.monthlySpend,
+            metaActualSpendCap: remote.metaActualSpendCap,
+            ...(remote.metaActualSpendCap > 0 ? { spendingLimit: remote.metaActualSpendCap } : {}),
             sourceType: 'meta_api',
             syncTimestamp: true,
           })
         );
-        setBannerSuccess(`Updated existing Ad Account ${res.account.accountName} (${res.account.metaAccountId}) from Meta API.`);
+        setBannerSuccess(`Updated existing Ad Account ${remote.accountName} (${remote.metaAccountId}) from Meta API.`);
       } else {
         await withFirestoreWriteTimeout(
           createAdAccount({
             clientId: importClientId || undefined,
             clientName: clientLabel,
-            accountName: res.account.accountName,
-            metaAccountId: res.account.metaAccountId,
-            spendingLimit: res.account.spendingLimit,
-            amountSpent: res.account.amountSpent,
-            outstandingBalance: res.account.outstandingBalance,
-            activeCampaignCount: res.account.activeCampaignCount,
-            spentToday: res.account.spentToday,
-            spentThisMonth: res.account.spentThisMonth,
-            monthlySpend: res.account.monthlySpend,
-            status: res.account.status,
-            currency: res.account.currency,
-            metaActualSpendCap: res.account.metaActualSpendCap,
-            timezoneName: res.account.timezoneName,
+            accountName: remote.accountName,
+            metaAccountId: remote.metaAccountId,
+            spendingLimit: remote.spendingLimit,
+            amountSpent: remote.amountSpent,
+            outstandingBalance: remote.outstandingBalance,
+            activeCampaignCount: remote.activeCampaignCount,
+            spentToday: remote.spentToday,
+            spentThisMonth: remote.spentThisMonth,
+            monthlySpend: remote.monthlySpend,
+            status: remote.status,
+            currency: remote.currency,
+            metaActualSpendCap: remote.metaActualSpendCap,
+            timezoneName: remote.timezoneName,
             sourceType: 'meta_api',
           })
         );
-        setBannerSuccess(`Imported ${res.account.accountName} (${res.account.metaAccountId}) from Meta API.`);
+        setBannerSuccess(`Imported ${remote.accountName} (${remote.metaAccountId}) from Meta API.`);
       }
       setImportMetaId('');
       setImportClientName('');

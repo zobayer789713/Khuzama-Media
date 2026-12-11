@@ -140,7 +140,10 @@ export const PersonalClientsView: React.FC<PersonalClientsViewProps> = ({
 
     try {
       const res = await importMetaAccountApi(rawId);
-      const m = res.account;
+      const m = res?.account;
+      if (!m) {
+        throw new Error((res as any)?.message || (res as any)?.error || 'Meta access token is not configured on the backend server.');
+      }
       const normalized = normalizeMetaAccountId(m.metaAccountId);
       const existing = allAccounts.find(
         (a) => normalizeMetaAccountId(a.metaAccountId) === normalized

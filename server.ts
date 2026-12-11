@@ -1358,6 +1358,11 @@ async function fetchAccountCampaignsFromMeta(
     });
   }
 
+  const nonNeg = (val: unknown): number => {
+    const n = Number(val ?? 0);
+    return Number.isFinite(n) ? Math.max(0, n) : 0;
+  };
+
   const syncedCampaigns = scopedRawCampaigns.map((c) => {
     const pId = campaignPageMap.get(c.id) || 'unassigned';
     const pageMeta = pagesMap.get(pId) || {
@@ -1379,74 +1384,97 @@ async function fetchAccountCampaignsFromMeta(
           .slice(-90)
       : [];
 
-    const spend = agg
-      ? Number(agg.spend || 0)
-      : dailySeries.reduce((s, d) => s + Number(d.spend || 0), 0);
-    const impressions = agg
-      ? Number(agg.impressions || 0)
-      : dailySeries.reduce((s, d) => s + Number(d.impressions || 0), 0);
-    const reach = agg
-      ? Number(agg.reach || 0)
-      : dailySeries.reduce((s, d) => s + Number(d.reach || 0), 0);
-    const clicks = agg
-      ? Number(agg.clicks || 0)
-      : dailySeries.reduce((s, d) => s + Number(d.clicks || 0), 0);
-    const linkClicks = agg
-      ? Number(agg.inline_link_clicks || 0)
-      : dailySeries.reduce((s, d) => s + Number(d.linkClicks || 0), 0);
-    const outboundClicks = agg
-      ? extractOutboundClicks(agg)
-      : dailySeries.reduce((s, d) => s + Number(d.outboundClicks || 0), 0);
-    const messagingConversations = agg
-      ? pickActionCount(agg.actions, MESSAGE_ACTION_TYPES)
-      : dailySeries.reduce((s, d) => s + Number(d.messagingConversations || 0), 0);
-    const leads = agg
-      ? pickActionCount(agg.actions, LEAD_ACTION_TYPES)
-      : dailySeries.reduce((s, d) => s + Number(d.leads || 0), 0);
-    const purchases = agg
-      ? pickActionCount(agg.actions, PURCHASE_ACTION_TYPES)
-      : dailySeries.reduce((s, d) => s + Number(d.purchases || 0), 0);
-    const purchaseValue = agg
-      ? pickActionCount(agg.action_values, PURCHASE_ACTION_TYPES)
-      : dailySeries.reduce((s, d) => s + Number(d.purchaseValue || 0), 0);
+    const dailySpend = nonNeg(dailySeries.reduce((s, d) => s + nonNeg(d.spend), 0).toFixed(2));
+    const dailyImpr = dailySeries.reduce((s, d) => s + nonNeg(d.impressions), 0);
+    const dailyReach = dailySeries.reduce((s, d) => s + nonNeg(d.reach), 0);
+    const dailyClicks = dailySeries.reduce((s, d) => s + nonNeg(d.clicks), 0);
+    const dailyLinkClicks = dailySeries.reduce((s, d) => s + nonNeg(d.linkClicks), 0);
+    const dailyOutbound = dailySeries.reduce((s, d) => s + nonNeg(d.outboundClicks), 0);
+    const dailyMsgs = dailySeries.reduce((s, d) => s + nonNeg(d.messagingConversations), 0);
+    const dailyLeads = dailySeries.reduce((s, d) => s + nonNeg(d.leads), 0);
+    const dailyPurch = dailySeries.reduce((s, d) => s + nonNeg(d.purchases), 0);
+    const dailyPurchVal = nonNeg(dailySeries.reduce((s, d) => s + nonNeg(d.purchaseValue), 0).toFixed(2));
+    const dailyVideo3s = dailySeries.reduce((s, d) => s + nonNeg(d.video3sViews), 0);
+    const dailyThruPlays = dailySeries.reduce((s, d) => s + nonNeg(d.videoThruPlays), 0);
+
+    const aggSpend = agg ? nonNeg(agg.spend) : 0;
+    const preferFresherDaily = !agg || (datePreset === 'maximum' && !since && !until && dailySpend > aggSpend);
+
+    const spend = preferFresherDaily ? Math.max(aggSpend, dailySpend) : aggSpend;
+    const impressions = preferFresherDaily
+      ? Math.max(agg ? nonNeg(agg.impressions) : 0, dailyImpr)
+      : nonNeg(agg?.impressions);
+    const reach = agg && !preferFresherDaily
+      ? nonNeg(agg.reach)
+      : Math.max(agg ? nonNeg(agg.reach) : 0, dailyReach);
+    const clicks = preferFresherDaily
+      ? Math.max(agg ? nonNeg(agg.clicks) : 0, dailyClicks)
+      : nonNeg(agg?.clicks);
+    const linkClicks = preferFresherDaily
+      ? Math.max(agg ? nonNeg(agg.inline_link_clicks) : 0, dailyLinkClicks)
+      : nonNeg(agg?.inline_link_clicks);
+    const outboundClicks = preferFresherDaily
+      ? Math.max(agg ? nonNeg(extractOutboundClicks(agg)) : 0, dailyOutbound)
+      : nonNeg(extractOutboundClicks(agg));
+    const messagingConversations = preferFresherDaily
+      ? Math.max(agg ? nonNeg(pickActionCount(agg.actions, MESSAGE_ACTION_TYPES)) : 0, dailyMsgs)
+      : nonNeg(pickActionCount(agg?.actions, MESSAGE_ACTION_TYPES));
+    const leads = preferFresherDaily
+      ? Math.max(agg ? nonNeg(pickActionCount(agg.actions, LEAD_ACTION_TYPES)) : 0, dailyLeads)
+      : nonNeg(pickActionCount(agg?.actions, LEAD_ACTION_TYPES));
+    const purchases = preferFresherDaily
+      ? Math.max(agg ? nonNeg(pickActionCount(agg.actions, PURCHASE_ACTION_TYPES)) : 0, dailyPurch)
+      : nonNeg(pickActionCount(agg?.actions, PURCHASE_ACTION_TYPES));
+    const purchaseValue = preferFresherDaily
+      ? Math.max(agg ? nonNeg(pickActionCount(agg.action_values, PURCHASE_ACTION_TYPES)) : 0, dailyPurchVal)
+      : nonNeg(pickActionCount(agg?.action_values, PURCHASE_ACTION_TYPES));
 
     const { destinationType, optimizationGoal } = resolveAdSetRouting(c);
-    const results = resolveAccurateCampaignResultCount({
-      objective: c.objective || 'OUTCOME_ENGAGEMENT',
-      destinationType,
-      optimizationGoal,
-      campaignName: c.name,
-      purchases,
-      messagingConversations,
-      leads,
-      linkClicks,
-      clicks,
-    });
-    const costPerResult = results > 0 && spend > 0 ? Number((spend / results).toFixed(2)) : 0;
-    const cpm = Number(agg?.cpm || (impressions > 0 ? (spend / impressions) * 1000 : 0));
-    const cpc = Number(agg?.cpc || (clicks > 0 ? spend / clicks : 0));
-    const ctr = Number(agg?.ctr || (impressions > 0 ? (clicks / impressions) * 100 : 0));
-    const linkCtr = Number(
-      agg?.inline_link_click_ctr || (impressions > 0 && linkClicks > 0 ? (linkClicks / impressions) * 100 : 0)
+    const results = nonNeg(
+      resolveAccurateCampaignResultCount({
+        objective: c.objective || 'OUTCOME_ENGAGEMENT',
+        destinationType,
+        optimizationGoal,
+        campaignName: c.name,
+        purchases,
+        messagingConversations,
+        leads,
+        linkClicks,
+        clicks,
+      })
     );
-    const roas = agg
-      ? extractPurchaseRoas(agg, spend, purchaseValue)
-      : spend > 0 && purchaseValue > 0
-        ? Number((purchaseValue / spend).toFixed(2))
-        : 0;
-    const video3sViews = agg
-      ? extractVideo3sViews(agg)
-      : dailySeries.reduce((s, d) => s + Number(d.video3sViews || 0), 0);
-    const videoThruPlays = agg
-      ? extractVideoThruPlays(agg)
-      : dailySeries.reduce((s, d) => s + Number(d.videoThruPlays || 0), 0);
-    const hookRate = computeRatePct(video3sViews, impressions);
-    const holdRate = computeRatePct(videoThruPlays, video3sViews);
+    const costPerResult = results > 0 && spend > 0 ? nonNeg((spend / results).toFixed(2)) : 0;
+    const cpm = nonNeg(!preferFresherDaily && agg?.cpm ? agg.cpm : impressions > 0 ? (spend / impressions) * 1000 : 0);
+    const cpc = nonNeg(!preferFresherDaily && agg?.cpc ? agg.cpc : clicks > 0 ? spend / clicks : 0);
+    const ctr = nonNeg(!preferFresherDaily && agg?.ctr ? agg.ctr : impressions > 0 ? (clicks / impressions) * 100 : 0);
+    const linkCtr = nonNeg(
+      !preferFresherDaily && agg?.inline_link_click_ctr
+        ? agg.inline_link_click_ctr
+        : impressions > 0 && linkClicks > 0
+          ? (linkClicks / impressions) * 100
+          : 0
+    );
+    const roas =
+      !preferFresherDaily && agg
+        ? nonNeg(extractPurchaseRoas(agg, spend, purchaseValue))
+        : spend > 0 && purchaseValue > 0
+          ? nonNeg((purchaseValue / spend).toFixed(2))
+          : 0;
+    const video3sViews = preferFresherDaily
+      ? Math.max(agg ? nonNeg(extractVideo3sViews(agg)) : 0, dailyVideo3s)
+      : nonNeg(extractVideo3sViews(agg));
+    const videoThruPlays = preferFresherDaily
+      ? Math.max(agg ? nonNeg(extractVideoThruPlays(agg)) : 0, dailyThruPlays)
+      : nonNeg(extractVideoThruPlays(agg));
+    const hookRate = nonNeg(computeRatePct(video3sViews, impressions));
+    const holdRate = nonNeg(computeRatePct(videoThruPlays, video3sViews));
 
     const hasDaily = Number(c.daily_budget || 0) > 0;
-    const budget = hasDaily
-      ? minorUnitsToMajor(c.daily_budget, currency)
-      : minorUnitsToMajor(c.lifetime_budget, currency);
+    const budget = nonNeg(
+      hasDaily
+        ? minorUnitsToMajor(c.daily_budget, currency)
+        : minorUnitsToMajor(c.lifetime_budget, currency)
+    );
 
     return {
       id: c.id,
@@ -1455,7 +1483,7 @@ async function fetchAccountCampaignsFromMeta(
       metaPageId: pageMeta.metaPageId,
       pageName: pageMeta.pageName,
       pageProfileImageUrl: pageMeta.profileImageUrl,
-      campaignName: c.name,
+      campaignName: (c.name || '').trim() || `Campaign ${c.id}`,
       thumbnailUrl: thumbByCampaignId.get(c.id) || '',
       status: sched.mappedStatus,
       objective: c.objective || 'OUTCOME_ENGAGEMENT',
@@ -1475,10 +1503,10 @@ async function fetchAccountCampaignsFromMeta(
       purchaseValue,
       results,
       costPerResult,
-      cpm: Number(cpm.toFixed(2)),
-      cpc: Number(cpc.toFixed(2)),
-      ctr: Number(ctr.toFixed(2)),
-      linkCtr: Number(linkCtr.toFixed(2)),
+      cpm: nonNeg(cpm.toFixed(2)),
+      cpc: nonNeg(cpc.toFixed(2)),
+      ctr: nonNeg(ctr.toFixed(2)),
+      linkCtr: nonNeg(linkCtr.toFixed(2)),
       roas,
       video3sViews,
       videoThruPlays,
@@ -1499,6 +1527,11 @@ async function fetchAccountCampaignsFromMeta(
     const pa = statusPriority[a.status] ?? 1;
     const pb = statusPriority[b.status] ?? 1;
     if (pa !== pb) return pa - pb;
+    const aLastDaily = a.dailySeries.length > 0 ? a.dailySeries[a.dailySeries.length - 1].date : '';
+    const bLastDaily = b.dailySeries.length > 0 ? b.dailySeries[b.dailySeries.length - 1].date : '';
+    const aRecent = aLastDaily > (a.startDate || '').slice(0, 10) ? aLastDaily : (a.startDate || '').slice(0, 10);
+    const bRecent = bLastDaily > (b.startDate || '').slice(0, 10) ? bLastDaily : (b.startDate || '').slice(0, 10);
+    if (bRecent !== aRecent) return bRecent.localeCompare(aRecent);
     return (b.startDate || '').localeCompare(a.startDate || '');
   });
 
