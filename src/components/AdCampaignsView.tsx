@@ -377,6 +377,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
         existingCampaigns: rawCampaignsList,
         pricing,
         datePreset: 'maximum',
+        forceRefreshSnapshots: true,
         ...(targetPage
           ? {
               targetPage: {

@@ -61,6 +61,7 @@ import {
   findNonKhuzamaCampaigns,
   findNonKhuzamaPages,
   isKhuzamaCampaignAccount,
+  KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID,
   normalizeMetaAccountId,
   resolveCampaignRates,
   resolveCampaignResultMetric,
@@ -2029,6 +2030,7 @@ async function buildCampaignReportPayload(
   );
   if (orderedIds.length === 0) return null;
 
+  const perGroupLimit = orderedIds.length > 1 ? Math.max(25, Math.floor(100 / orderedIds.length)) : 80;
   const pageGroups: SharedPageGroup[] = [];
   let primaryAdAccountId = '';
   let latestSyncIso: string | null = null;
@@ -2049,8 +2051,11 @@ async function buildCampaignReportPayload(
     const cmpQ = query(collection(db, 'campaigns'), where('pageId', '==', pid));
     const cmpSnap = await getDocs(cmpQ);
 
-    const rawList: SharedCampaignItem[] = cmpSnap.docs.slice(0, 60).map((d) => {
+    const rawList: SharedCampaignItem[] = cmpSnap.docs.map((d) => {
       const v = d.data();
+      if (!primaryAdAccountId && typeof v.adAccountId === 'string' && v.adAccountId.trim()) {
+        primaryAdAccountId = v.adAccountId.trim();
+      }
       return {
         id: v.id || d.id,
         campaignName: v.campaignName,
@@ -2089,12 +2094,14 @@ async function buildCampaignReportPayload(
       };
     });
 
+    const sortedGroupCampaigns = sortCampaignsByPriority(rawList).slice(0, perGroupLimit);
+
     pageGroups.push({
       pageId: pid,
       metaPageId: p.metaPageId || '',
       pageName: p.pageName || '',
       profileImageUrl: p.profileImageUrl || '',
-      campaigns: sortCampaignsByPriority(rawList),
+      campaigns: sortedGroupCampaigns,
     });
   }
 
@@ -2106,11 +2113,13 @@ async function buildCampaignReportPayload(
   return {
     pageName: isMerged ? joinedNames.slice(0, 160) : first.pageName,
     metaPageId: first.metaPageId || '',
-    adAccountId: primaryAdAccountId,
+    adAccountId: primaryAdAccountId || KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID,
     profileImageUrl: first.profileImageUrl || '',
     clientName: resolvedClientName || first.pageName,
     lastSyncedAt: latestSyncIso,
-    campaigns: pageGroups.flatMap((g) => g.campaigns).slice(0, 120),
+    campaigns: isMerged
+      ? sortCampaignsByPriority(pageGroups.flatMap((g) => g.campaigns)).slice(0, 120)
+      : first.campaigns,
     isMerged,
     pageGroups,
   };
@@ -2191,21 +2200,23 @@ async function syncSnapshotsForPagesOnce(pageIds: Iterable<string>) {
 
     if (linksByToken.size === 0) return;
 
-    for (const l of linksByToken.values()) {
-      const mergedIds =
-        Array.isArray(l.mergedPageIds) && l.mergedPageIds.length > 0 ? l.mergedPageIds : undefined;
-      const payload = await buildCampaignReportPayload(l.targetId, mergedIds, l.clientName || undefined);
-      if (!payload) continue;
-      await setDoc(doc(db, 'shared_snapshots', l.token), {
-        token: l.token,
-        linkType: 'campaign_report',
-        targetId: l.targetId,
-        isActive: Boolean(l.isActive),
-        expiresAt: l.expiresAt || null,
-        payload,
-        updatedAt: serverTimestamp(),
-      });
-    }
+    await Promise.allSettled(
+      Array.from(linksByToken.values()).map(async (l) => {
+        const mergedIds =
+          Array.isArray(l.mergedPageIds) && l.mergedPageIds.length > 0 ? l.mergedPageIds : undefined;
+        const payload = await buildCampaignReportPayload(l.targetId, mergedIds, l.clientName || undefined);
+        if (!payload) return;
+        await setDoc(doc(db, 'shared_snapshots', l.token), {
+          token: l.token,
+          linkType: 'campaign_report',
+          targetId: l.targetId,
+          isActive: Boolean(l.isActive),
+          expiresAt: l.expiresAt || null,
+          payload,
+          updatedAt: serverTimestamp(),
+        });
+      })
+    );
   } catch (err) {
     if (isFirestoreQuotaError(err)) throw err;
     console.error('Failed to batch-sync campaign report snapshots:', err);
@@ -2988,16 +2999,20 @@ export async function syncSequentialMetaAdAccounts(
 export async function syncPublicShareSnapshotApi(token: string, force = false): Promise<{
   ok: boolean;
   configured: boolean;
+  campaignsSynced?: boolean;
+  campaignsError?: string;
   linkType?: ShareLinkType;
   syncedAt?: string;
   message?: string;
+  error?: string;
   account?: Partial<AdAccountSharePayload>;
   campaigns?: SharedCampaignItem[];
   pageGroups?: SharedPageGroup[];
 } | null> {
   if (!token || token.length < 24) return null;
   const targetUrl = buildApiUrl('/api/share/sync');
-  for (let attempt = 1; attempt <= 2; attempt++) {
+  const retryDelays = [2500, 4500];
+  for (let attempt = 1; attempt <= 3; attempt++) {
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     const timer =
       controller && typeof window !== 'undefined'
@@ -3010,17 +3025,36 @@ export async function syncPublicShareSnapshotApi(token: string, force = false): 
         body: JSON.stringify({ token, force }),
         ...(controller ? { signal: controller.signal } : {}),
       });
-      if ((res.status === 502 || res.status === 503 || res.status === 504) && attempt < 2) {
-        await new Promise((resolve) => setTimeout(resolve, 3500));
+      if ((res.status === 502 || res.status === 503 || res.status === 504) && attempt < 3) {
+        await new Promise((resolve) => setTimeout(resolve, retryDelays[attempt - 1] || 3500));
         continue;
       }
-      if (!res.ok) return null;
       const contentType = res.headers.get('content-type') || '';
       const rawText = await res.text().catch(() => '');
+      if (!res.ok) {
+        try {
+          const parsedErr = parseJsonResponseSafely<{ error?: string; message?: string }>(
+            rawText,
+            contentType,
+            res.status
+          );
+          return {
+            ok: false,
+            configured: true,
+            message: parsedErr?.error || parsedErr?.message || `Live sync failed (HTTP ${res.status}).`,
+          };
+        } catch {
+          return {
+            ok: false,
+            configured: true,
+            message: `Live sync failed (HTTP ${res.status}).`,
+          };
+        }
+      }
       return parseJsonResponseSafely(rawText, contentType, res.status);
     } catch {
-      if (attempt < 2) {
-        await new Promise((resolve) => setTimeout(resolve, 3000));
+      if (attempt < 3) {
+        await new Promise((resolve) => setTimeout(resolve, retryDelays[attempt - 1] || 3000));
         continue;
       }
       return null;
@@ -3095,6 +3129,7 @@ export async function syncAccountCampaignsToFirestore(params: {
   pricing?: WorkspacePricing | null;
   datePreset?: string;
   targetPage?: { id: string; metaPageId?: string; pageName: string };
+  forceRefreshSnapshots?: boolean;
 }): Promise<{
   campaignsCount: number;
   pagesCount: number;
@@ -3750,9 +3785,18 @@ export async function syncAccountCampaignsToFirestore(params: {
       }
     }
 
-    // Batch-refresh only affected active share snapshots ONCE (eliminates O(N^2) snapshot rewrites!)
+    // Batch-refresh affected active share snapshots ONCE (or all synced pages on manual sync)
+    if (params.forceRefreshSnapshots) {
+      if (params.targetPage?.id) {
+        dirtyPageIds.add(replacedPageIdMap.get(params.targetPage.id) || params.targetPage.id);
+      } else {
+        for (const pId of pageIdByMetaPageId.values()) {
+          if (pId) dirtyPageIds.add(pId);
+        }
+      }
+    }
     if (dirtyPageIds.size > 0) {
-      await withFirestoreWriteTimeout(syncSnapshotsForPagesOnce(dirtyPageIds), 20_000).catch(() => {});
+      await withFirestoreWriteTimeout(syncSnapshotsForPagesOnce(dirtyPageIds), 35_000).catch(() => {});
     }
 
     if (failedCount > 0 && updatedCount === 0 && createdCount === 0 && scopedResCampaigns.length > 0) {

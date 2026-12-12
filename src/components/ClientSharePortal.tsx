@@ -156,6 +156,8 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
   const [snapshot, setSnapshot] = useState<SharedSnapshot | null>(null);
   const [loading, setLoading] = useState(true);
   const [syncingLive, setSyncingLive] = useState(false);
+  const [hasLiveSyncedOnce, setHasLiveSyncedOnce] = useState(false);
+  const [liveSyncError, setLiveSyncError] = useState<string | null>(null);
   const [liveAccountPatch, setLiveAccountPatch] = useState<Partial<AdAccountSharePayload> | null>(null);
   const [liveCampaigns, setLiveCampaigns] = useState<SharedCampaignItem[] | null>(null);
   const [livePageGroups, setLivePageGroups] = useState<SharedPageGroup[] | null>(null);
@@ -171,6 +173,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
   const [selectedCampaignId, setSelectedCampaignId] = useState<string | null>(null);
 
   const mountedRef = useRef(true);
+  const userPickedStatusRef = useRef(false);
   const retryTimerRef = useRef<number | null>(null);
   useEffect(() => {
     mountedRef.current = true;
@@ -190,6 +193,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
         retryTimerRef.current = null;
       }
       setSyncingLive(true);
+      setLiveSyncError(null);
       try {
         const res = await syncPublicShareSnapshotApi(token, force);
         if (!mountedRef.current) return;
@@ -197,13 +201,30 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
           if (res.account) setLiveAccountPatch(res.account);
           if (Array.isArray(res.pageGroups)) setLivePageGroups(res.pageGroups);
           if (Array.isArray(res.campaigns)) setLiveCampaigns(res.campaigns);
-          if (res.syncedAt) setLastLiveSyncAt(res.syncedAt);
-        } else if (allowRetryOnFail) {
-          retryTimerRef.current = window.setTimeout(() => {
-            if (mountedRef.current) {
-              void performLiveSync(false, false);
-            }
-          }, 4_500);
+          if (res.campaignsSynced === false || (res.linkType === 'ad_account' && !Array.isArray(res.campaigns))) {
+            setLiveSyncError(
+              res.campaignsError || 'Showing saved campaign list — live Meta campaign refresh is temporarily busy.'
+            );
+          } else {
+            if (res.syncedAt) setLastLiveSyncAt(res.syncedAt);
+            setLiveSyncError(null);
+          }
+          setHasLiveSyncedOnce(true);
+        } else {
+          const errText =
+            res?.message ||
+            res?.error ||
+            'Could not reach live Meta sync server right now. Showing saved snapshot.';
+          if (allowRetryOnFail) {
+            retryTimerRef.current = window.setTimeout(() => {
+              if (mountedRef.current) {
+                void performLiveSync(false, false);
+              }
+            }, 4_500);
+          } else {
+            setLiveSyncError(errText);
+            setHasLiveSyncedOnce(true);
+          }
         }
       } finally {
         if (mountedRef.current) {
@@ -218,7 +239,11 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
   // Initial load + initial live sync + automatic 15-minute background sync
   useEffect(() => {
     let active = true;
+    userPickedStatusRef.current = false;
+    setStatusFilter('Active');
     setLoading(true);
+    setHasLiveSyncedOnce(false);
+    setLiveSyncError(null);
     setLiveAccountPatch(null);
     setLiveCampaigns(null);
     setLivePageGroups(null);
@@ -232,10 +257,15 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
         const isExpired = res?.expiresAt ? res.expiresAt.getTime() < Date.now() : false;
         if (res && res.isActive && !isExpired) {
           void performLiveSync(false, true);
+        } else {
+          setHasLiveSyncedOnce(true);
         }
       })
       .catch(() => {
-        if (active) setLoading(false);
+        if (active) {
+          setLoading(false);
+          setHasLiveSyncedOnce(true);
+        }
       });
 
     const intervalId = window.setInterval(() => {
@@ -276,10 +306,14 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
   const effectiveCampaignPayload = useMemo<CampaignReportSharePayload | null>(() => {
     if (snapshot?.linkType !== 'campaign_report') return null;
     const base = snapshot.payload as CampaignReportSharePayload;
-    const pageGroups = livePageGroups ?? base.pageGroups;
-    const campaigns = pageGroups
-      ? pageGroups.flatMap((g) => g.campaigns)
-      : (liveCampaigns ?? base.campaigns ?? []);
+    const hasLiveGroups = Array.isArray(livePageGroups) && livePageGroups.length > 0;
+    const hasBaseGroups = Array.isArray(base.pageGroups) && base.pageGroups.length > 0;
+    const pageGroups = hasLiveGroups ? livePageGroups : hasBaseGroups ? base.pageGroups : undefined;
+    const campaigns = liveCampaigns
+      ? liveCampaigns
+      : pageGroups
+        ? pageGroups.flatMap((g) => g.campaigns)
+        : (base.campaigns ?? []);
     return {
       ...base,
       pageGroups,
@@ -337,16 +371,18 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
     return [];
   }, [effectiveAccount, effectiveCampaignPayload]);
 
-  // Auto-switch from default "Active" to "All" if no campaigns are currently active
+  // Auto-switch between "Active" and "All" cleanly without letting a stale pre-sync
+  // snapshot lock out newly synced Active campaigns when live Meta data arrives
   useEffect(() => {
-    if (
-      statusFilter === 'Active' &&
-      activeCampaignList.length > 0 &&
-      !activeCampaignList.some((c) => c.status === 'Active')
-    ) {
+    if (userPickedStatusRef.current) return;
+    if (activeCampaignList.length === 0) return;
+    const hasActive = activeCampaignList.some((c) => c.status === 'Active');
+    if (hasActive && statusFilter !== 'Active') {
+      setStatusFilter('Active');
+    } else if (!hasActive && !syncingLive && hasLiveSyncedOnce && statusFilter === 'Active') {
       setStatusFilter('All');
     }
-  }, [statusFilter, activeCampaignList]);
+  }, [statusFilter, activeCampaignList, syncingLive, hasLiveSyncedOnce]);
 
   const filterAndSortCampaigns = useCallback(
     (source: SharedCampaignItem[]) => {
@@ -415,13 +451,23 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
   const syncControlStrip = (
     <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900 px-3.5 py-2.5 text-xs shadow-xs">
       <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-slate-600 dark:text-slate-300 min-w-0">
-        <span className="font-medium text-emerald-700 dark:text-emerald-400">
-          {(effectiveAccount?.lastSyncedAt || effectiveCampaignPayload?.lastSyncedAt)
-            ? `Synced ${formatDateTime(
-                (effectiveAccount?.lastSyncedAt || effectiveCampaignPayload?.lastSyncedAt)!
-              )}`
-            : 'Live Meta Snapshot'}
-        </span>
+        {syncingLive ? (
+          <span className="font-medium text-blue-700 dark:text-blue-400">
+            Syncing live campaigns from Meta…
+          </span>
+        ) : liveSyncError ? (
+          <span className="font-medium text-amber-700 dark:text-amber-400">
+            {liveSyncError}
+          </span>
+        ) : (
+          <span className="font-medium text-emerald-700 dark:text-emerald-400">
+            {(effectiveAccount?.lastSyncedAt || effectiveCampaignPayload?.lastSyncedAt)
+              ? `Synced ${formatDateTime(
+                  (effectiveAccount?.lastSyncedAt || effectiveCampaignPayload?.lastSyncedAt)!
+                )}`
+              : 'Live Meta Snapshot'}
+          </span>
+        )}
         <span className="text-slate-300 dark:text-slate-700" aria-hidden="true">·</span>
         <span className="font-mono text-slate-500 dark:text-slate-400 tabular-nums">
           Auto-sync in {countdownText}
@@ -434,7 +480,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
         className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 dark:border-blue-800/70 bg-blue-50 dark:bg-blue-950/60 px-2.5 py-1 font-semibold text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/70 disabled:opacity-50 transition-colors"
       >
         <RefreshCw className={`h-3 w-3 ${syncingLive ? 'animate-spin' : ''}`} />
-        {syncingLive ? 'Syncing…' : 'Sync Now'}
+        {syncingLive ? 'Syncing…' : liveSyncError ? 'Retry Sync' : 'Sync Now'}
       </button>
     </div>
   );
@@ -482,7 +528,10 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
             <button
               key={st.id}
               type="button"
-              onClick={() => setStatusFilter(st.id)}
+              onClick={() => {
+                userPickedStatusRef.current = true;
+                setStatusFilter(st.id);
+              }}
               className={`rounded-xl border px-3 py-1.5 text-xs font-semibold whitespace-nowrap transition-colors ${
                 statusFilter === st.id
                   ? 'border-blue-600 dark:border-blue-500 bg-blue-600 text-white'

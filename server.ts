@@ -240,13 +240,17 @@ function mapMetaAccountStatus(statusCode: number): 'Active' | 'Disabled' | 'In R
   return 'Disabled';
 }
 
-function mapMetaCampaignStatus(effectiveStatus?: string, stopTime?: string): 'Active' | 'Paused' | 'Completed' {
+function mapMetaCampaignStatus(
+  effectiveStatus?: string,
+  stopTime?: string,
+  hasOngoingAdset = false
+): 'Active' | 'Paused' | 'Completed' {
   const s = (effectiveStatus || '').toUpperCase();
   if (s === 'COMPLETED' || s === 'ENDED' || s === 'ARCHIVED' || s === 'DELETED') {
     return 'Completed';
   }
   const stopMs = stopTime ? Date.parse(stopTime) : NaN;
-  const hasEnded = Number.isFinite(stopMs) && stopMs < Date.now();
+  const hasEnded = !hasOngoingAdset && Number.isFinite(stopMs) && stopMs < Date.now();
   if (s === 'ACTIVE' || s === 'IN_PROCESS' || s === 'WITH_ISSUES') {
     return hasEnded ? 'Completed' : 'Active';
   }
@@ -561,6 +565,8 @@ type RawMetaCampaign = {
   promoted_object?: { page_id?: string };
   adsets?: {
     data?: Array<{
+      status?: string;
+      effective_status?: string;
       promoted_object?: { page_id?: string };
       start_time?: string;
       end_time?: string;
@@ -683,18 +689,48 @@ function resolvePageIdFromCampaign(c: RawMetaCampaign): string {
   return 'unassigned';
 }
 
-function resolveCampaignSchedule(c: RawMetaCampaign): { startTime: string; stopTime: string } {
-  const adsetStarts = (c.adsets?.data || [])
+function resolveCampaignSchedule(c: RawMetaCampaign): {
+  startTime: string;
+  stopTime: string;
+  hasOngoingAdset: boolean;
+} {
+  const adsets = c.adsets?.data || [];
+  const adsetStarts = adsets
     .map((a) => a.start_time)
     .filter((v): v is string => Boolean(v))
     .sort((a, b) => Date.parse(a) - Date.parse(b));
-  const adsetEnds = (c.adsets?.data || [])
+
+  const now = Date.now();
+  const futureAdsetEnds = adsets
+    .map((a) => a.end_time)
+    .filter((v): v is string => Boolean(v))
+    .filter((v) => {
+      const endMs = Date.parse(v);
+      return Number.isFinite(endMs) && endMs >= now;
+    })
+    .sort((a, b) => Date.parse(b) - Date.parse(a));
+  const allAdsetEnds = adsets
     .map((a) => a.end_time)
     .filter((v): v is string => Boolean(v))
     .sort((a, b) => Date.parse(b) - Date.parse(a));
+
+  const hasOngoingAdset = adsets.some((a) => {
+    const adsetEff = (a.effective_status || a.status || '').toUpperCase();
+    if (adsetEff === 'ACTIVE' || adsetEff === 'IN_PROCESS' || adsetEff === 'WITH_ISSUES') {
+      return true;
+    }
+    if (!a.end_time) return true;
+    const endMs = Date.parse(a.end_time);
+    return Number.isFinite(endMs) && endMs >= now;
+  });
+
+  const resolvedAdsetStop =
+    futureAdsetEnds[0] || (hasOngoingAdset ? '' : allAdsetEnds[0] || '');
+
   return {
     startTime: c.start_time || adsetStarts[0] || '',
-    stopTime: c.stop_time || adsetEnds[0] || '',
+    stopTime: c.stop_time || resolvedAdsetStop,
+    hasOngoingAdset,
   };
 }
 
@@ -922,17 +958,22 @@ async function fetchAccountCampaignsFromMeta(
     {
       limit: '75',
       fields:
-        'id,name,status,effective_status,objective,daily_budget,lifetime_budget,start_time,stop_time,promoted_object,adsets.limit(5){promoted_object,start_time,end_time,optimization_goal,destination_type},ads.limit(2){status,effective_status,creative{id,actor_id,image_url,thumbnail_url,object_story_spec,effective_object_story_id}}',
+        'id,name,status,effective_status,objective,daily_budget,lifetime_budget,start_time,stop_time,promoted_object,adsets.limit(10){status,effective_status,promoted_object,start_time,end_time,optimization_goal,destination_type},ads.limit(2){status,effective_status,creative{id,actor_id,image_url,thumbnail_url,object_story_spec,effective_object_story_id}}',
     },
     {
-      limit: '75',
+      limit: '60',
       fields:
-        'id,name,status,effective_status,objective,daily_budget,lifetime_budget,start_time,stop_time,promoted_object,adsets.limit(5){promoted_object,start_time,end_time,optimization_goal,destination_type},ads.limit(2){status,effective_status,creative{id,actor_id,image_url,thumbnail_url,effective_object_story_id}}',
+        'id,name,status,effective_status,objective,daily_budget,lifetime_budget,start_time,stop_time,promoted_object,adsets.limit(10){status,effective_status,promoted_object,start_time,end_time,optimization_goal,destination_type},ads.limit(2){status,effective_status,creative{id,actor_id,image_url,thumbnail_url,effective_object_story_id}}',
+    },
+    {
+      limit: '40',
+      fields:
+        'id,name,status,effective_status,objective,daily_budget,lifetime_budget,start_time,stop_time,promoted_object,adsets.limit(5){status,effective_status,promoted_object,start_time,end_time,optimization_goal,destination_type},ads.limit(1){status,effective_status,creative{id,actor_id,effective_object_story_id,object_story_spec{page_id}}}',
     },
     {
       limit: '100',
       fields:
-        'id,name,status,effective_status,objective,daily_budget,lifetime_budget,start_time,stop_time,promoted_object,adsets.limit(5){promoted_object,start_time,end_time,optimization_goal,destination_type}',
+        'id,name,status,effective_status,objective,daily_budget,lifetime_budget,start_time,stop_time,promoted_object,adsets.limit(5){status,effective_status,promoted_object,start_time,end_time,optimization_goal,destination_type}',
     },
   ];
 
@@ -949,7 +990,7 @@ async function fetchAccountCampaignsFromMeta(
     try {
       // 1. Always fetch all Active / delivering campaigns first so they are never omitted on huge accounts
       let activeCursor: string | undefined;
-      for (let pageIdx = 0; pageIdx < 4; pageIdx++) {
+      for (let pageIdx = 0; pageIdx < 6; pageIdx++) {
         const activeRes = await metaGraphFetch<{
           data?: RawMetaCampaign[];
           paging?: { cursors?: { after?: string }; next?: string };
@@ -1193,8 +1234,11 @@ async function fetchAccountCampaignsFromMeta(
       }
     }
 
-    if (matchedPageIds.size === 0 && targetPageName) {
-      await fetchPagesMetadata(Array.from(pageIdSet));
+    if (targetPageName) {
+      const uncachedPageIds = Array.from(pageIdSet).filter((id) => !pagesMap.has(id));
+      if (uncachedPageIds.length > 0) {
+        await fetchPagesMetadata(uncachedPageIds);
+      }
       const normTarget = targetPageName.toLowerCase();
       for (const [pId, meta] of pagesMap.entries()) {
         if (meta.pageName.trim().toLowerCase() === normTarget) {
@@ -1278,8 +1322,8 @@ async function fetchAccountCampaignsFromMeta(
   for (const c of scopedRawCampaigns) {
     const media = extractCampaignCreativeMedia(c);
     creativeMediaById.set(c.id, media);
-    const { startTime, stopTime } = resolveCampaignSchedule(c);
-    const mappedStatus = mapMetaCampaignStatus(c.effective_status || c.status, stopTime);
+    const { startTime, stopTime, hasOngoingAdset } = resolveCampaignSchedule(c);
+    const mappedStatus = mapMetaCampaignStatus(c.effective_status || c.status, stopTime, hasOngoingAdset);
     scheduleById.set(c.id, { startTime, stopTime, mappedStatus });
 
     const initialThumb = media.highResUrl || media.fallbackThumbUrl;
@@ -2054,11 +2098,15 @@ async function startServer() {
 
         const snapshotLimit = readFsNumber(payloadFields.spendingLimit);
         const account = await fetchAccountOverviewFromMeta(cleanId);
+        let cmpErrorMsg = '';
         const cmpRes = await fetchAccountCampaignsFromMeta(cleanId, {
           datePreset: 'maximum',
           currency: account.currency,
           timezoneName: account.timezoneName,
-        }).catch(() => null);
+        }).catch((err: any) => {
+          cmpErrorMsg = err?.message || 'Could not refresh live campaigns from Meta.';
+          return null;
+        });
 
         const effectiveLimit =
           account.metaActualSpendCap > 0
@@ -2076,6 +2124,8 @@ async function startServer() {
           configured: true,
           linkType: 'ad_account',
           syncedAt,
+          campaignsSynced: Boolean(cmpRes),
+          ...(cmpErrorMsg ? { campaignsError: cmpErrorMsg } : {}),
           account: {
             accountName: account.accountName,
             metaAccountId: account.metaAccountId,
@@ -2087,11 +2137,11 @@ async function startServer() {
             spentToday: account.spentToday,
             spentThisMonth: account.spentThisMonth,
             activeCampaignCount,
-            lastSyncedAt: syncedAt,
+            ...(cmpRes ? { lastSyncedAt: syncedAt } : {}),
           },
           ...(cmpRes
             ? {
-                campaigns: cmpRes.campaigns.slice(0, 60).map((c) => ({
+                campaigns: cmpRes.campaigns.slice(0, 80).map((c) => ({
                   ...c,
                   dailySeries: c.dailySeries.slice(-60),
                 })),
@@ -2107,10 +2157,12 @@ async function startServer() {
       }
 
       if (linkType === 'campaign_report') {
-        const adAccountId = readFsString(payloadFields.adAccountId);
+        const rawAdAccountId = readFsString(payloadFields.adAccountId);
         const metaPageId = readFsString(payloadFields.metaPageId);
         const rootPageName = readFsString(payloadFields.pageName);
-        const cleanId = sanitizeAdAccountId(adAccountId);
+        const cleanId = sanitizeAdAccountId(
+          rawAdAccountId || process.env.META_DEFAULT_AD_ACCOUNT_ID || '1033298969800645'
+        );
         if (!cleanId) {
           res.json({ ok: false, configured: true, syncedAt, message: 'No Meta Ad Account ID linked.' });
           return;
@@ -2147,8 +2199,9 @@ async function startServer() {
             const normGroupName = groupPageName.trim().toLowerCase();
 
             const matched = cmpRes.campaigns.filter((c) => {
-              if (groupMetaPageId && c.metaPageId) return c.metaPageId === groupMetaPageId;
-              return Boolean(normGroupName) && c.pageName.trim().toLowerCase() === normGroupName;
+              const idMatch = Boolean(groupMetaPageId && c.metaPageId && c.metaPageId === groupMetaPageId);
+              const nameMatch = Boolean(normGroupName && c.pageName.trim().toLowerCase() === normGroupName);
+              return idMatch || nameMatch;
             });
 
             return {
@@ -2156,17 +2209,18 @@ async function startServer() {
               metaPageId: groupMetaPageId,
               pageName: groupPageName,
               profileImageUrl: groupProfileImg,
-              campaigns: matched.slice(0, 60).map((c) => ({
+              campaigns: matched.slice(0, 80).map((c) => ({
                 ...c,
                 dailySeries: c.dailySeries.slice(-60),
               })),
             };
           });
 
-          const flattened = pageGroups.flatMap((g) => g.campaigns).slice(0, 120);
+          const flattened = pageGroups.flatMap((g) => g.campaigns).slice(0, 150);
           const resultPayload = {
             ok: true,
             configured: true,
+            campaignsSynced: true,
             linkType: 'campaign_report',
             syncedAt,
             pageGroups,
@@ -2179,18 +2233,22 @@ async function startServer() {
         }
 
         const normRootPageName = rootPageName.trim().toLowerCase();
-        const pageCampaigns = metaPageId
-          ? cmpRes.campaigns.filter((c) => c.metaPageId === metaPageId)
-          : normRootPageName
-            ? cmpRes.campaigns.filter((c) => c.pageName.trim().toLowerCase() === normRootPageName)
+        const pageCampaigns =
+          metaPageId || normRootPageName
+            ? cmpRes.campaigns.filter((c) => {
+                const idMatch = Boolean(metaPageId && c.metaPageId === metaPageId);
+                const nameMatch = Boolean(normRootPageName && c.pageName.trim().toLowerCase() === normRootPageName);
+                return idMatch || nameMatch;
+              })
             : cmpRes.campaigns;
 
         const resultPayload = {
           ok: true,
           configured: true,
+          campaignsSynced: true,
           linkType: 'campaign_report',
           syncedAt,
-          campaigns: pageCampaigns.slice(0, 60).map((c) => ({
+          campaigns: pageCampaigns.slice(0, 80).map((c) => ({
             ...c,
             dailySeries: c.dailySeries.slice(-60),
           })),

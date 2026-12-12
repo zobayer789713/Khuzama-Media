@@ -1,9 +1,10 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Calendar, Check, Copy, ExternalLink, Layers, Link2, RefreshCw, ShieldAlert, Trash2, X } from 'lucide-react';
 import {
   deleteShareLink,
   generateShareLink,
   regenerateShareLink,
+  syncSnapshotsForTarget,
   toggleShareLink,
   updateShareLinkExpiration,
 } from '../services/firestoreService';
@@ -35,10 +36,10 @@ export const ShareLinkModal: React.FC<ShareLinkModalProps> = ({
 }) => {
   const [expiryDate, setExpiryDate] = useState('');
   const [busy, setBusy] = useState(false);
+  const [refreshingSnapshots, setRefreshingSnapshots] = useState(false);
+  const [snapshotSyncedToast, setSnapshotSyncedToast] = useState(false);
   const [copiedToken, setCopiedToken] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-
-  if (!open) return null;
 
   const isMergedRequest = linkType === 'campaign_report' && Array.isArray(mergedPageIds) && mergedPageIds.length > 1;
   const pageNameById = new Map(pages.map((p) => [p.id, p.pageName]));
@@ -54,6 +55,41 @@ export const ShareLinkModal: React.FC<ShareLinkModalProps> = ({
     }
     return l.targetId === targetId || (Array.isArray(l.mergedPageIds) && l.mergedPageIds.includes(targetId));
   });
+
+  const targetLinkCount = targetLinks.length;
+  useEffect(() => {
+    if (!open || targetLinkCount === 0) return;
+    let active = true;
+    setRefreshingSnapshots(true);
+    syncSnapshotsForTarget(linkType, targetId)
+      .then(() => {
+        if (active) setSnapshotSyncedToast(true);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (active) setRefreshingSnapshots(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [open, linkType, targetId, targetLinkCount]);
+
+  if (!open) return null;
+
+  const handleRefreshSnapshots = async () => {
+    setRefreshingSnapshots(true);
+    setError(null);
+    setSnapshotSyncedToast(false);
+    try {
+      await syncSnapshotsForTarget(linkType, targetId);
+      setSnapshotSyncedToast(true);
+      setTimeout(() => setSnapshotSyncedToast(false), 3000);
+    } catch (err: any) {
+      setError(err?.message || 'Failed to refresh link snapshot data.');
+    } finally {
+      setRefreshingSnapshots(false);
+    }
+  };
 
   const handleCreate = async () => {
     setBusy(true);
@@ -219,9 +255,26 @@ export const ShareLinkModal: React.FC<ShareLinkModalProps> = ({
           </div>
 
           <div className="space-y-3">
-            <h4 className="text-sm font-semibold text-slate-800 dark:text-slate-200">
-              Active &amp; Saved Links ({targetLinks.length})
-            </h4>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h4 className="text-sm font-semibold text-slate-800 dark:text-slate-200">
+                Active &amp; Saved Links ({targetLinks.length})
+              </h4>
+              {targetLinks.length > 0 && (
+                <button
+                  type="button"
+                  disabled={refreshingSnapshots || busy}
+                  onClick={handleRefreshSnapshots}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-60"
+                >
+                  <RefreshCw className={`h-3 w-3 ${refreshingSnapshots ? 'animate-spin' : ''}`} />
+                  {refreshingSnapshots
+                    ? 'Syncing Link Data…'
+                    : snapshotSyncedToast
+                      ? 'Snapshot Updated'
+                      : 'Refresh Link Data'}
+                </button>
+              )}
+            </div>
 
             {targetLinks.length === 0 ? (
               <div className="rounded-xl border border-dashed border-slate-200 dark:border-slate-700 p-6 text-center text-sm text-slate-500 dark:text-slate-400">
