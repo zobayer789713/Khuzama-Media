@@ -2042,6 +2042,7 @@ async function buildCampaignReportPayload(
 
   const perGroupLimit = orderedIds.length > 1 ? Math.max(25, Math.floor(100 / orderedIds.length)) : 80;
   const pageGroups: SharedPageGroup[] = [];
+  const adAccountIdSet = new Set<string>();
   let primaryAdAccountId = '';
   let latestSyncIso: string | null = null;
   let resolvedClientName = clientNameOverride || '';
@@ -2051,7 +2052,9 @@ async function buildCampaignReportPayload(
     if (!pageSnap.exists()) continue;
     const p = pageSnap.data();
 
-    if (!primaryAdAccountId && p.designatedAccountId) primaryAdAccountId = p.designatedAccountId;
+    let groupAdAccountId = typeof p.designatedAccountId === 'string' ? p.designatedAccountId.trim() : '';
+    if (groupAdAccountId) adAccountIdSet.add(groupAdAccountId);
+    if (!primaryAdAccountId && groupAdAccountId) primaryAdAccountId = groupAdAccountId;
     if (!resolvedClientName && p.clientName) resolvedClientName = p.clientName;
     if (p.lastSyncedAt) {
       const iso = toDate(p.lastSyncedAt).toISOString();
@@ -2063,8 +2066,11 @@ async function buildCampaignReportPayload(
 
     const rawList: SharedCampaignItem[] = cmpSnap.docs.map((d) => {
       const v = d.data();
-      if (!primaryAdAccountId && typeof v.adAccountId === 'string' && v.adAccountId.trim()) {
-        primaryAdAccountId = v.adAccountId.trim();
+      if (typeof v.adAccountId === 'string' && v.adAccountId.trim()) {
+        const cmpAccId = v.adAccountId.trim();
+        adAccountIdSet.add(cmpAccId);
+        if (!groupAdAccountId) groupAdAccountId = cmpAccId;
+        if (!primaryAdAccountId) primaryAdAccountId = cmpAccId;
       }
       return {
         id: v.id || d.id,
@@ -2112,6 +2118,7 @@ async function buildCampaignReportPayload(
     pageGroups.push({
       pageId: pid,
       metaPageId: p.metaPageId || '',
+      adAccountId: groupAdAccountId || primaryAdAccountId || KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID,
       pageName: p.pageName || '',
       profileImageUrl: p.profileImageUrl || '',
       campaigns: sortedGroupCampaigns,
@@ -2122,16 +2129,19 @@ async function buildCampaignReportPayload(
   const first = pageGroups[0];
   const isMerged = pageGroups.length > 1;
   const joinedNames = pageGroups.map((g) => g.pageName).join(' + ');
+  const resolvedPrimaryAccount = primaryAdAccountId || KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID;
+  if (adAccountIdSet.size === 0) adAccountIdSet.add(resolvedPrimaryAccount);
 
   return {
     pageName: isMerged ? joinedNames.slice(0, 160) : first.pageName,
     metaPageId: first.metaPageId || '',
-    adAccountId: primaryAdAccountId || KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID,
+    adAccountId: resolvedPrimaryAccount,
+    adAccountIds: Array.from(adAccountIdSet).slice(0, 10),
     profileImageUrl: first.profileImageUrl || '',
     clientName: resolvedClientName || first.pageName,
     lastSyncedAt: latestSyncIso,
     campaigns: isMerged
-      ? sortCampaignsByPriority(pageGroups.flatMap((g) => g.campaigns)).slice(0, 120)
+      ? sortCampaignsByPriority(pageGroups.flatMap((g) => g.campaigns)).slice(0, 150)
       : first.campaigns,
     isMerged,
     pageGroups,

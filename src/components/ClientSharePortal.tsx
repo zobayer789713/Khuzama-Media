@@ -34,6 +34,7 @@ import {
   getCurrentMonthKey,
   resolveCampaignResultMetric,
   resolveDailyPointResults,
+  resolveEffectiveCampaignStatus,
   sortCampaignsByPriority,
   summarizeCampaignCostMetric,
 } from '../lib/accountFilters';
@@ -148,6 +149,13 @@ function computePeriodStats(campaigns: SharedCampaignItem[], period: PeriodFilte
   };
 }
 
+function normalizeSharedCampaigns(campaigns: SharedCampaignItem[]): SharedCampaignItem[] {
+  return campaigns.map((c) => {
+    const effectiveStatus = resolveEffectiveCampaignStatus(c);
+    return effectiveStatus === c.status ? c : { ...c, status: effectiveStatus };
+  });
+}
+
 export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
   token,
   restoredFromInstall = false,
@@ -178,6 +186,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
     pageName?: string;
     metaPageId?: string;
     profileImageUrl?: string;
+    isPageScoped?: boolean;
     currencyCode: string;
     campaigns: SharedCampaignItem[];
   } | null>(null);
@@ -314,10 +323,16 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
   const effectiveAccount = useMemo<AdAccountSharePayload | null>(() => {
     if (snapshot?.linkType !== 'ad_account') return null;
     const base = snapshot.payload as AdAccountSharePayload;
+    const normalizedCampaigns = normalizeSharedCampaigns(liveCampaigns ?? base.campaigns ?? []);
+    const activeCount = normalizedCampaigns.filter((c) => c.status === 'Active').length;
     const merged: AdAccountSharePayload = {
       ...base,
       ...(liveAccountPatch || {}),
-      campaigns: liveCampaigns ?? base.campaigns ?? [],
+      campaigns: normalizedCampaigns,
+      activeCampaignCount:
+        normalizedCampaigns.length > 0
+          ? activeCount
+          : (liveAccountPatch?.activeCampaignCount ?? base.activeCampaignCount),
       lastSyncedAt: lastLiveSyncAt || liveAccountPatch?.lastSyncedAt || base.lastSyncedAt,
     };
     if (merged.spendingLimit > 0 || merged.amountSpent > 0) {
@@ -331,12 +346,21 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
     const base = snapshot.payload as CampaignReportSharePayload;
     const hasLiveGroups = Array.isArray(livePageGroups) && livePageGroups.length > 0;
     const hasBaseGroups = Array.isArray(base.pageGroups) && base.pageGroups.length > 0;
-    const pageGroups = hasLiveGroups ? livePageGroups : hasBaseGroups ? base.pageGroups : undefined;
-    const campaigns = liveCampaigns
-      ? liveCampaigns
-      : pageGroups
-        ? pageGroups.flatMap((g) => g.campaigns)
-        : (base.campaigns ?? []);
+    const rawPageGroups = hasLiveGroups ? livePageGroups : hasBaseGroups ? base.pageGroups : undefined;
+    const pageGroups = rawPageGroups
+      ? rawPageGroups.map((g) => ({
+          ...g,
+          campaigns: normalizeSharedCampaigns(g.campaigns || []),
+        }))
+      : undefined;
+    const campaigns =
+      pageGroups && pageGroups.length > 0
+        ? Array.from(
+            new Map(pageGroups.flatMap((g) => g.campaigns).map((c) => [c.id, c])).values()
+          )
+        : liveCampaigns
+          ? normalizeSharedCampaigns(liveCampaigns)
+          : normalizeSharedCampaigns(base.campaigns ?? []);
     return {
       ...base,
       pageGroups,
@@ -877,12 +901,21 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
   const renderDetailsReportModal = () => {
     if (!detailsReportTarget) return null;
 
-    const liveGroupCampaigns = detailsReportTarget.pageId
-      ? effectiveCampaignPayload?.pageGroups?.find((g) => g.pageId === detailsReportTarget.pageId)?.campaigns
+    const liveGroupCampaigns = detailsReportTarget.isPageScoped
+      ? effectiveCampaignPayload?.pageGroups?.find(
+          (g) =>
+            (detailsReportTarget.pageId && g.pageId === detailsReportTarget.pageId) ||
+            (detailsReportTarget.metaPageId && g.metaPageId === detailsReportTarget.metaPageId) ||
+            (detailsReportTarget.pageName && g.pageName === detailsReportTarget.pageName)
+        )?.campaigns
       : undefined;
     const targetCampaigns =
       liveGroupCampaigns ??
-      (detailsReportTarget.pageId ? detailsReportTarget.campaigns : activeCampaignList.length > 0 ? activeCampaignList : detailsReportTarget.campaigns);
+      (detailsReportTarget.isPageScoped
+        ? detailsReportTarget.campaigns
+        : activeCampaignList.length > 0
+          ? activeCampaignList
+          : detailsReportTarget.campaigns);
     const currencyCode = detailsReportTarget.currencyCode || 'USD';
     const stats = computePeriodStats(targetCampaigns, period);
     const cs = stats.costSummary;
@@ -1664,7 +1697,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
             {pageGroups!.map((group, idx) => {
               const activeInGroup = group.campaigns.filter((c) => c.status === 'Active').length;
               return (
-                <section key={group.pageId} className="space-y-4">
+                <section key={group.pageId || group.metaPageId || `${group.pageName}-${idx}`} className="space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3 shadow-xs">
                     <div className="flex items-center gap-3 min-w-0 flex-1">
                       <PageAvatar
@@ -1698,6 +1731,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
                           pageName: group.pageName,
                           metaPageId: group.metaPageId,
                           profileImageUrl: group.profileImageUrl,
+                          isPageScoped: true,
                           currencyCode: 'USD',
                           campaigns: group.campaigns,
                         })

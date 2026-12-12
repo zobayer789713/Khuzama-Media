@@ -288,6 +288,7 @@ export interface AdAccountSharePayload {
 export interface SharedPageGroup {
   pageId: string;
   metaPageId?: string;
+  adAccountId?: string;
   pageName: string;
   profileImageUrl: string;
   campaigns: SharedCampaignItem[];
@@ -297,6 +298,7 @@ export interface CampaignReportSharePayload {
   pageName: string;
   metaPageId?: string;
   adAccountId?: string;
+  adAccountIds?: string[];
   profileImageUrl: string;
   clientName: string;
   lastSyncedAt: string | null;

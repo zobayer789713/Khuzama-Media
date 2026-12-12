@@ -2350,15 +2350,36 @@ async function startServer() {
         const rawAdAccountId = readFsString(payloadFields.adAccountId);
         const metaPageId = readFsString(payloadFields.metaPageId);
         const rootPageName = readFsString(payloadFields.pageName);
-        const cleanId = sanitizeAdAccountId(
-          rawAdAccountId || process.env.META_DEFAULT_AD_ACCOUNT_ID || '1033298969800645'
-        );
-        if (!cleanId) {
+        const rawGroups = payloadFields.pageGroups?.arrayValue?.values || [];
+
+        const accountIdCandidates: string[] = [];
+        if (rawAdAccountId) accountIdCandidates.push(rawAdAccountId);
+        for (const item of payloadFields.adAccountIds?.arrayValue?.values || []) {
+          const val = typeof item?.stringValue === 'string' ? item.stringValue.trim() : '';
+          if (val) accountIdCandidates.push(val);
+        }
+        for (const gv of rawGroups) {
+          const gf = gv?.mapValue?.fields || {};
+          const gAcc = readFsString(gf.adAccountId);
+          if (gAcc) accountIdCandidates.push(gAcc);
+        }
+        if (accountIdCandidates.length === 0) {
+          accountIdCandidates.push(process.env.META_DEFAULT_AD_ACCOUNT_ID || '1033298969800645');
+        }
+
+        const uniqueCleanIds = Array.from(
+          new Set(
+            accountIdCandidates
+              .map((id) => sanitizeAdAccountId(id))
+              .filter((id): id is string => Boolean(id))
+          )
+        ).slice(0, 6);
+
+        if (uniqueCleanIds.length === 0) {
           res.json({ ok: false, configured: true, syncedAt, message: 'No Meta Ad Account ID linked.' });
           return;
         }
 
-        const rawGroups = payloadFields.pageGroups?.arrayValue?.values || [];
         let singleTargetMetaPageId = '';
         let singleTargetPageName = '';
         if (rawGroups.length === 1) {
@@ -2370,25 +2391,65 @@ async function startServer() {
           singleTargetPageName = rootPageName;
         }
 
-        const accountSnapshot = await fetchAccountBillingSnapshot(cleanId).catch(() => null);
-        const cmpRes = await fetchAccountCampaignsFromMeta(cleanId, {
-          datePreset: 'maximum',
-          currency: accountSnapshot?.currency,
-          timezoneName: accountSnapshot?.timezoneName,
-          ...(singleTargetMetaPageId ? { targetMetaPageId: singleTargetMetaPageId } : {}),
-          ...(singleTargetPageName ? { targetPageName: singleTargetPageName } : {}),
-        });
+        let allCampaigns: Awaited<ReturnType<typeof fetchAccountCampaignsFromMeta>>['campaigns'] = [];
+        if (uniqueCleanIds.length === 1) {
+          const cleanId = uniqueCleanIds[0];
+          const accountSnapshot = await fetchAccountBillingSnapshot(cleanId).catch(() => null);
+          const cmpRes = await fetchAccountCampaignsFromMeta(cleanId, {
+            datePreset: 'maximum',
+            currency: accountSnapshot?.currency || undefined,
+            timezoneName: accountSnapshot?.timezoneName || undefined,
+            ...(singleTargetMetaPageId ? { targetMetaPageId: singleTargetMetaPageId } : {}),
+            ...(singleTargetPageName ? { targetPageName: singleTargetPageName } : {}),
+          });
+          allCampaigns = cmpRes.campaigns;
+        } else {
+          let firstErr: any = null;
+          let anySucceeded = false;
+          const byId = new Map<string, (typeof allCampaigns)[number]>();
+          await mapWithConcurrency(uniqueCleanIds, 2, async (cleanId) => {
+            try {
+              const accountSnapshot = await fetchAccountBillingSnapshot(cleanId).catch(() => null);
+              const cmpRes = await fetchAccountCampaignsFromMeta(cleanId, {
+                datePreset: 'maximum',
+                currency: accountSnapshot?.currency || undefined,
+                timezoneName: accountSnapshot?.timezoneName || undefined,
+              });
+              anySucceeded = true;
+              for (const c of cmpRes.campaigns) {
+                if (!byId.has(c.id)) byId.set(c.id, c);
+              }
+            } catch (err: any) {
+              if (!firstErr) firstErr = err;
+            }
+          });
+          if (!anySucceeded && firstErr) {
+            throw firstErr;
+          }
+          const prio: Record<'Active' | 'Paused' | 'Completed', number> = {
+            Active: 0,
+            Paused: 1,
+            Completed: 2,
+          };
+          allCampaigns = Array.from(byId.values()).sort((a, b) => {
+            const pa = prio[a.status] ?? 1;
+            const pb = prio[b.status] ?? 1;
+            if (pa !== pb) return pa - pb;
+            return (b.startDate || '').localeCompare(a.startDate || '');
+          });
+        }
 
         if (rawGroups.length > 0) {
           const pageGroups = rawGroups.map((gv) => {
             const gf = gv.mapValue?.fields || {};
             const groupPageId = readFsString(gf.pageId);
             const groupMetaPageId = readFsString(gf.metaPageId);
+            const groupAdAccountId = readFsString(gf.adAccountId);
             const groupPageName = readFsString(gf.pageName);
             const groupProfileImg = readFsString(gf.profileImageUrl);
             const normGroupName = groupPageName.trim().toLowerCase();
 
-            const matched = cmpRes.campaigns.filter((c) => {
+            const matched = allCampaigns.filter((c) => {
               const idMatch = Boolean(groupMetaPageId && c.metaPageId && c.metaPageId === groupMetaPageId);
               const nameMatch = Boolean(normGroupName && c.pageName.trim().toLowerCase() === normGroupName);
               return idMatch || nameMatch;
@@ -2397,6 +2458,7 @@ async function startServer() {
             return {
               pageId: groupPageId,
               metaPageId: groupMetaPageId,
+              ...(groupAdAccountId ? { adAccountId: groupAdAccountId } : {}),
               pageName: groupPageName,
               profileImageUrl: groupProfileImg,
               campaigns: matched.slice(0, 80).map((c) => ({
@@ -2406,7 +2468,7 @@ async function startServer() {
             };
           });
 
-          const flattened = pageGroups.flatMap((g) => g.campaigns).slice(0, 150);
+          const flattened = pageGroups.flatMap((g) => g.campaigns).slice(0, 200);
           const resultPayload = {
             ok: true,
             configured: true,
@@ -2425,12 +2487,12 @@ async function startServer() {
         const normRootPageName = rootPageName.trim().toLowerCase();
         const pageCampaigns =
           metaPageId || normRootPageName
-            ? cmpRes.campaigns.filter((c) => {
+            ? allCampaigns.filter((c) => {
                 const idMatch = Boolean(metaPageId && c.metaPageId === metaPageId);
                 const nameMatch = Boolean(normRootPageName && c.pageName.trim().toLowerCase() === normRootPageName);
                 return idMatch || nameMatch;
               })
-            : cmpRes.campaigns;
+            : allCampaigns;
 
         const resultPayload = {
           ok: true,
