@@ -65,6 +65,7 @@ import {
   normalizeMetaAccountId,
   resolveCampaignRates,
   resolveCampaignResultMetric,
+  resolveEffectiveCampaignStatus,
   sortCampaignsByPriority,
 } from '../lib/accountFilters';
 
@@ -245,7 +246,10 @@ export function subscribeCampaigns(onData: (items: Campaign[]) => void) {
             metaCampaignId: v.metaCampaignId || '',
             campaignName: v.campaignName,
             thumbnailUrl: typeof v.thumbnailUrl === 'string' ? v.thumbnailUrl : '',
-            status: (v.status as CampaignStatus) || 'Active',
+            status: resolveEffectiveCampaignStatus({
+              status: (v.status as CampaignStatus) || 'Active',
+              endDate: v.endDate || '',
+            }),
             objective: v.objective || 'Engagement',
             destinationType: v.destinationType || '',
             optimizationGoal: v.optimizationGoal || '',
@@ -1886,7 +1890,10 @@ async function buildAccountSnapshotPayload(accountId: string): Promise<AdAccount
             campaignName: c.campaignName,
             thumbnailUrl: sanitizeThumbnailUrl(c.thumbnailUrl) || '',
             pageName: c.pageName || '',
-            status: c.status,
+            status: resolveEffectiveCampaignStatus({
+              status: c.status,
+              endDate: c.endDate || '',
+            }),
             objective: c.objective,
             destinationType: c.destinationType || '',
             optimizationGoal: c.optimizationGoal || '',
@@ -1938,7 +1945,10 @@ async function buildAccountSnapshotPayload(accountId: string): Promise<AdAccount
             campaignName: v.campaignName,
             thumbnailUrl: sanitizeThumbnailUrl(v.thumbnailUrl) || '',
             pageName: v.pageName || '',
-            status: (v.status as CampaignStatus) || 'Active',
+            status: resolveEffectiveCampaignStatus({
+              status: (v.status as CampaignStatus) || 'Active',
+              endDate: v.endDate || '',
+            }),
             objective: v.objective || 'Engagement',
             destinationType: v.destinationType || '',
             optimizationGoal: v.optimizationGoal || '',
@@ -2061,7 +2071,10 @@ async function buildCampaignReportPayload(
         campaignName: v.campaignName,
         thumbnailUrl: sanitizeThumbnailUrl(v.thumbnailUrl) || '',
         pageName: v.pageName || p.pageName || '',
-        status: (v.status as CampaignStatus) || 'Active',
+        status: resolveEffectiveCampaignStatus({
+          status: (v.status as CampaignStatus) || 'Active',
+          endDate: v.endDate || '',
+        }),
         objective: v.objective || 'Engagement',
         destinationType: v.destinationType || '',
         optimizationGoal: v.optimizationGoal || '',

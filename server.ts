@@ -240,19 +240,56 @@ function mapMetaAccountStatus(statusCode: number): 'Active' | 'Disabled' | 'In R
   return 'Disabled';
 }
 
+function isMetaLiveEntityStatus(status?: string): boolean {
+  const s = (status || '').toUpperCase();
+  return s === 'ACTIVE' || s === 'IN_PROCESS';
+}
+
+function isMetaEndedEntityStatus(status?: string): boolean {
+  const s = (status || '').toUpperCase();
+  return s === 'COMPLETED' || s === 'ENDED' || s === 'ARCHIVED' || s === 'DELETED';
+}
+
 function mapMetaCampaignStatus(
   effectiveStatus?: string,
   stopTime?: string,
-  hasOngoingAdset = false
+  hasOngoingAdset = false,
+  options: {
+    campaignStopTime?: string;
+    hasExplicitFutureActiveAdset?: boolean;
+    hasAdsets?: boolean;
+    allAdsetsEnded?: boolean;
+    hasAnyPastAdsetEnd?: boolean;
+    allAdsInactive?: boolean;
+  } = {}
 ): 'Active' | 'Paused' | 'Completed' {
   const s = (effectiveStatus || '').toUpperCase();
-  if (s === 'COMPLETED' || s === 'ENDED' || s === 'ARCHIVED' || s === 'DELETED') {
+  if (isMetaEndedEntityStatus(s)) {
     return 'Completed';
   }
+  const now = Date.now();
+  const campaignStopMs = options.campaignStopTime ? Date.parse(options.campaignStopTime) : NaN;
+  const campaignStopPassed =
+    Number.isFinite(campaignStopMs) && campaignStopMs < now && !options.hasExplicitFutureActiveAdset;
+
   const stopMs = stopTime ? Date.parse(stopTime) : NaN;
-  const hasEnded = !hasOngoingAdset && Number.isFinite(stopMs) && stopMs < Date.now();
-  if (s === 'ACTIVE' || s === 'IN_PROCESS' || s === 'WITH_ISSUES') {
-    return hasEnded ? 'Completed' : 'Active';
+  const hasEnded =
+    campaignStopPassed ||
+    Boolean(options.allAdsetsEnded) ||
+    (!hasOngoingAdset && Number.isFinite(stopMs) && stopMs < now);
+
+  if (s === 'WITH_ISSUES') {
+    return hasEnded || options.hasAnyPastAdsetEnd ? 'Completed' : 'Paused';
+  }
+  if (isMetaLiveEntityStatus(s)) {
+    if (hasEnded) return 'Completed';
+    if (options.hasAdsets && !hasOngoingAdset) {
+      return options.hasAnyPastAdsetEnd ? 'Completed' : 'Paused';
+    }
+    if (options.allAdsInactive) {
+      return options.hasAnyPastAdsetEnd ? 'Completed' : 'Paused';
+    }
+    return 'Active';
   }
   if (hasEnded) return 'Completed';
   return 'Paused';
@@ -336,23 +373,24 @@ async function fetchActiveCampaignCount(cleanId: string): Promise<number> {
     let activeCount = 0;
     let afterCursor: string | undefined;
     const filtering = JSON.stringify([
-      { field: 'effective_status', operator: 'IN', value: ['ACTIVE', 'IN_PROCESS', 'WITH_ISSUES'] },
+      { field: 'effective_status', operator: 'IN', value: ['ACTIVE', 'IN_PROCESS'] },
     ]);
     for (let pageIdx = 0; pageIdx < 3; pageIdx++) {
       const res = await metaGraphFetch<{
-        data?: Array<{ id: string; effective_status?: string; stop_time?: string }>;
+        data?: RawMetaCampaign[];
         paging?: { cursors?: { after?: string }; next?: string };
       }>(`/act_${cleanId}/campaigns`, {
         params: {
-          fields: 'id,effective_status,stop_time',
+          fields:
+            'id,status,effective_status,start_time,stop_time,updated_time,adsets.limit(15){status,effective_status,start_time,end_time},ads.limit(6){status,effective_status}',
           filtering,
-          limit: '200',
+          limit: '150',
           ...(afterCursor ? { after: afterCursor } : {}),
         },
       });
       if (Array.isArray(res.data)) {
         for (const c of res.data) {
-          if (mapMetaCampaignStatus(c.effective_status, c.stop_time) === 'Active') {
+          if (resolveFinalCampaignStatus(c, { adsLimit: 6 }) === 'Active') {
             activeCount++;
           }
         }
@@ -562,6 +600,7 @@ type RawMetaCampaign = {
   lifetime_budget?: string;
   start_time?: string;
   stop_time?: string;
+  updated_time?: string;
   promoted_object?: { page_id?: string };
   adsets?: {
     data?: Array<{
@@ -599,6 +638,7 @@ type RawMetaCampaign = {
         effective_object_story_id?: string;
       };
     }>;
+    paging?: { next?: string };
   };
 };
 
@@ -693,6 +733,10 @@ function resolveCampaignSchedule(c: RawMetaCampaign): {
   startTime: string;
   stopTime: string;
   hasOngoingAdset: boolean;
+  hasExplicitFutureActiveAdset: boolean;
+  hasAdsets: boolean;
+  allAdsetsEnded: boolean;
+  hasAnyPastAdsetEnd: boolean;
 } {
   const adsets = c.adsets?.data || [];
   const adsetStarts = adsets
@@ -715,14 +759,41 @@ function resolveCampaignSchedule(c: RawMetaCampaign): {
     .sort((a, b) => Date.parse(b) - Date.parse(a));
 
   const hasOngoingAdset = adsets.some((a) => {
-    const adsetEff = (a.effective_status || a.status || '').toUpperCase();
-    if (adsetEff === 'ACTIVE' || adsetEff === 'IN_PROCESS' || adsetEff === 'WITH_ISSUES') {
-      return true;
+    const adsetEff = a.effective_status || a.status;
+    if (!isMetaLiveEntityStatus(adsetEff)) {
+      return false;
     }
     if (!a.end_time) return true;
     const endMs = Date.parse(a.end_time);
     return Number.isFinite(endMs) && endMs >= now;
   });
+
+  const hasExplicitFutureActiveAdset = adsets.some((a) => {
+    const adsetEff = a.effective_status || a.status;
+    if (!isMetaLiveEntityStatus(adsetEff) || !a.end_time) {
+      return false;
+    }
+    const endMs = Date.parse(a.end_time);
+    return Number.isFinite(endMs) && endMs >= now;
+  });
+
+  const hasAnyPastAdsetEnd = adsets.some((a) => {
+    if (!a.end_time) return false;
+    const endMs = Date.parse(a.end_time);
+    return Number.isFinite(endMs) && endMs < now;
+  });
+
+  const allAdsetsEnded =
+    adsets.length > 0 &&
+    adsets.every((a) => {
+      const adsetEff = a.effective_status || a.status;
+      if (isMetaEndedEntityStatus(adsetEff)) return true;
+      if (a.end_time) {
+        const endMs = Date.parse(a.end_time);
+        if (Number.isFinite(endMs) && endMs < now) return true;
+      }
+      return false;
+    });
 
   const resolvedAdsetStop =
     futureAdsetEnds[0] || (hasOngoingAdset ? '' : allAdsetEnds[0] || '');
@@ -731,7 +802,86 @@ function resolveCampaignSchedule(c: RawMetaCampaign): {
     startTime: c.start_time || adsetStarts[0] || '',
     stopTime: c.stop_time || resolvedAdsetStop,
     hasOngoingAdset,
+    hasExplicitFutureActiveAdset,
+    hasAdsets: adsets.length > 0,
+    allAdsetsEnded,
+    hasAnyPastAdsetEnd,
   };
+}
+
+function resolveFinalCampaignStatus(
+  c: RawMetaCampaign,
+  options: {
+    spend?: number;
+    budget?: number;
+    budgetType?: 'daily' | 'lifetime';
+    dailySeries?: Array<{ date: string; spend: number; impressions: number }>;
+    allowSpendDormancyCheck?: boolean;
+    adsLimit?: number;
+  } = {}
+): 'Active' | 'Paused' | 'Completed' {
+  const sched = resolveCampaignSchedule(c);
+  const ads = c.ads?.data || [];
+  const adsCheckedAll =
+    ads.length > 0 && !c.ads?.paging?.next && (options.adsLimit ? ads.length < options.adsLimit : true);
+  const hasLiveAd = ads.some((ad) => isMetaLiveEntityStatus(ad.effective_status || ad.status));
+  const allAdsInactive = adsCheckedAll && !hasLiveAd;
+
+  const baseStatus = mapMetaCampaignStatus(
+    c.effective_status || c.status,
+    sched.stopTime,
+    sched.hasOngoingAdset,
+    {
+      campaignStopTime: c.stop_time,
+      hasExplicitFutureActiveAdset: sched.hasExplicitFutureActiveAdset,
+      hasAdsets: sched.hasAdsets,
+      allAdsetsEnded: sched.allAdsetsEnded,
+      hasAnyPastAdsetEnd: sched.hasAnyPastAdsetEnd,
+      allAdsInactive,
+    }
+  );
+
+  if (baseStatus !== 'Active' || !options.allowSpendDormancyCheck) {
+    return baseStatus;
+  }
+
+  const now = Date.now();
+  const s = (c.effective_status || c.status || '').toUpperCase();
+  const startMs = sched.startTime ? Date.parse(sched.startTime) : NaN;
+  const updatedMs = c.updated_time ? Date.parse(c.updated_time) : NaN;
+  const daysSinceStart = Number.isFinite(startMs) ? (now - startMs) / 86_400_000 : 0;
+  const daysSinceUpdated = Number.isFinite(updatedMs) ? (now - updatedMs) / 86_400_000 : daysSinceStart;
+
+  let lastActiveMs = NaN;
+  for (const pt of options.dailySeries || []) {
+    if ((pt.spend || 0) > 0 || (pt.impressions || 0) > 0) {
+      const ptMs = Date.parse(pt.date);
+      if (Number.isFinite(ptMs) && (!Number.isFinite(lastActiveMs) || ptMs > lastActiveMs)) {
+        lastActiveMs = ptMs;
+      }
+    }
+  }
+  const daysSinceLastActivity = Number.isFinite(lastActiveMs) ? (now - lastActiveMs) / 86_400_000 : Infinity;
+
+  if (s === 'IN_PROCESS' && daysSinceStart > 30 && daysSinceLastActivity > 30) {
+    return 'Paused';
+  }
+
+  if (
+    options.budgetType === 'lifetime' &&
+    (options.budget || 0) > 0 &&
+    (options.spend || 0) >= (options.budget || 0) * 0.98 &&
+    daysSinceStart > 14 &&
+    daysSinceLastActivity > 14
+  ) {
+    return 'Completed';
+  }
+
+  if ((options.spend || 0) > 0 && daysSinceStart > 30 && daysSinceUpdated > 30 && daysSinceLastActivity > 30) {
+    return options.budgetType === 'lifetime' ? 'Completed' : 'Paused';
+  }
+
+  return baseStatus;
 }
 
 function resolveAdSetRouting(c: RawMetaCampaign): { destinationType: string; optimizationGoal: string } {
@@ -956,32 +1106,37 @@ async function fetchAccountCampaignsFromMeta(
   // Try full creative payload first; automatically downgrade nested fields if Meta hits payload-size error (code 1)
   const campaignFieldTiers = [
     {
-      limit: '75',
+      limit: '60',
+      adsLimit: 6,
       fields:
-        'id,name,status,effective_status,objective,daily_budget,lifetime_budget,start_time,stop_time,promoted_object,adsets.limit(10){status,effective_status,promoted_object,start_time,end_time,optimization_goal,destination_type},ads.limit(2){status,effective_status,creative{id,actor_id,image_url,thumbnail_url,object_story_spec,effective_object_story_id}}',
+        'id,name,status,effective_status,objective,daily_budget,lifetime_budget,start_time,stop_time,updated_time,promoted_object,adsets.limit(20){status,effective_status,promoted_object,start_time,end_time,optimization_goal,destination_type},ads.limit(6){status,effective_status,creative{id,actor_id,image_url,thumbnail_url,object_story_spec,effective_object_story_id}}',
     },
     {
       limit: '60',
+      adsLimit: 6,
       fields:
-        'id,name,status,effective_status,objective,daily_budget,lifetime_budget,start_time,stop_time,promoted_object,adsets.limit(10){status,effective_status,promoted_object,start_time,end_time,optimization_goal,destination_type},ads.limit(2){status,effective_status,creative{id,actor_id,image_url,thumbnail_url,effective_object_story_id}}',
+        'id,name,status,effective_status,objective,daily_budget,lifetime_budget,start_time,stop_time,updated_time,promoted_object,adsets.limit(20){status,effective_status,promoted_object,start_time,end_time,optimization_goal,destination_type},ads.limit(6){status,effective_status,creative{id,actor_id,image_url,thumbnail_url,effective_object_story_id}}',
     },
     {
       limit: '40',
+      adsLimit: 4,
       fields:
-        'id,name,status,effective_status,objective,daily_budget,lifetime_budget,start_time,stop_time,promoted_object,adsets.limit(5){status,effective_status,promoted_object,start_time,end_time,optimization_goal,destination_type},ads.limit(1){status,effective_status,creative{id,actor_id,effective_object_story_id,object_story_spec{page_id}}}',
+        'id,name,status,effective_status,objective,daily_budget,lifetime_budget,start_time,stop_time,updated_time,promoted_object,adsets.limit(15){status,effective_status,promoted_object,start_time,end_time,optimization_goal,destination_type},ads.limit(4){status,effective_status,creative{id,actor_id,effective_object_story_id,object_story_spec{page_id}}}',
     },
     {
       limit: '100',
+      adsLimit: 0,
       fields:
-        'id,name,status,effective_status,objective,daily_budget,lifetime_budget,start_time,stop_time,promoted_object,adsets.limit(5){status,effective_status,promoted_object,start_time,end_time,optimization_goal,destination_type}',
+        'id,name,status,effective_status,objective,daily_budget,lifetime_budget,start_time,stop_time,updated_time,promoted_object,adsets.limit(15){status,effective_status,promoted_object,start_time,end_time,optimization_goal,destination_type}',
     },
   ];
 
   const rawCampaigns: RawMetaCampaign[] = [];
   let campaignsLoaded = false;
+  let usedAdsLimit = 6;
   let lastCampaignErr: any = null;
   const activeFilter = JSON.stringify([
-    { field: 'effective_status', operator: 'IN', value: ['ACTIVE', 'IN_PROCESS', 'WITH_ISSUES'] },
+    { field: 'effective_status', operator: 'IN', value: ['ACTIVE', 'IN_PROCESS'] },
   ]);
 
   for (const tier of campaignFieldTiers) {
@@ -1037,6 +1192,7 @@ async function fetchAccountCampaignsFromMeta(
         afterCursor = nextAfter;
       }
       campaignsLoaded = true;
+      usedAdsLimit = tier.adsLimit;
       break;
     } catch (err: any) {
       if (isFatalMetaError(err) || isRateLimitMetaError(err)) {
@@ -1319,12 +1475,37 @@ async function fetchAccountCampaignsFromMeta(
   const thumbByCampaignId = new Map<string, string>();
   const upgradeQueue: Array<{ campaignId: string; creativeId: string; storyId: string; hasThumb: boolean }> = [];
 
+  const allowSpendDormancyCheck = datePreset === 'maximum' && !since && !until;
   for (const c of scopedRawCampaigns) {
     const media = extractCampaignCreativeMedia(c);
     creativeMediaById.set(c.id, media);
-    const { startTime, stopTime, hasOngoingAdset } = resolveCampaignSchedule(c);
-    const mappedStatus = mapMetaCampaignStatus(c.effective_status || c.status, stopTime, hasOngoingAdset);
-    scheduleById.set(c.id, { startTime, stopTime, mappedStatus });
+    const sched = resolveCampaignSchedule(c);
+    const preliminaryAgg = aggByCampaignId.get(c.id);
+    const preliminaryPerDate = dailyMapByCampaignId.get(c.id);
+    const preliminaryDaily = preliminaryPerDate
+      ? Array.from(preliminaryPerDate.values()).sort((a, b) => a.date.localeCompare(b.date))
+      : [];
+    const preliminarySpend = Math.max(
+      Number(preliminaryAgg?.spend || 0),
+      preliminaryDaily.reduce((s, d) => s + Number(d.spend || 0), 0)
+    );
+    const hasDailyBudget = Number(c.daily_budget || 0) > 0;
+    const preliminaryBudget = hasDailyBudget
+      ? minorUnitsToMajor(c.daily_budget, currency)
+      : minorUnitsToMajor(c.lifetime_budget, currency);
+    const mappedStatus = resolveFinalCampaignStatus(c, {
+      spend: preliminarySpend,
+      budget: preliminaryBudget,
+      budgetType: hasDailyBudget ? 'daily' : 'lifetime',
+      dailySeries: preliminaryDaily,
+      allowSpendDormancyCheck,
+      adsLimit: usedAdsLimit,
+    });
+    scheduleById.set(c.id, {
+      startTime: sched.startTime,
+      stopTime: sched.stopTime,
+      mappedStatus,
+    });
 
     const initialThumb = media.highResUrl || media.fallbackThumbUrl;
     if (initialThumb) thumbByCampaignId.set(c.id, initialThumb);
@@ -1519,6 +1700,15 @@ async function fetchAccountCampaignsFromMeta(
         ? minorUnitsToMajor(c.daily_budget, currency)
         : minorUnitsToMajor(c.lifetime_budget, currency)
     );
+    const budgetType = (hasDaily ? 'daily' : 'lifetime') as 'daily' | 'lifetime';
+    const finalStatus = resolveFinalCampaignStatus(c, {
+      spend,
+      budget,
+      budgetType,
+      dailySeries,
+      allowSpendDormancyCheck,
+      adsLimit: usedAdsLimit,
+    });
 
     return {
       id: c.id,
@@ -1529,12 +1719,12 @@ async function fetchAccountCampaignsFromMeta(
       pageProfileImageUrl: pageMeta.profileImageUrl,
       campaignName: (c.name || '').trim() || `Campaign ${c.id}`,
       thumbnailUrl: thumbByCampaignId.get(c.id) || '',
-      status: sched.mappedStatus,
+      status: finalStatus,
       objective: c.objective || 'OUTCOME_ENGAGEMENT',
       destinationType,
       optimizationGoal,
       budget,
-      budgetType: (hasDaily ? 'daily' : 'lifetime') as 'daily' | 'lifetime',
+      budgetType,
       amountSpent: spend,
       impressions,
       reach,

@@ -178,6 +178,18 @@ export function filterCampaignsForTargetAccounts(campaigns: Campaign[], _allAcco
   return filterCampaignsForKhuzama(campaigns);
 }
 
+export function resolveEffectiveCampaignStatus(
+  campaign: Pick<Campaign, 'status' | 'endDate'>
+): CampaignStatus {
+  if (campaign.status === 'Active' && campaign.endDate) {
+    const endMs = Date.parse(campaign.endDate);
+    if (Number.isFinite(endMs) && endMs < Date.now()) {
+      return 'Completed';
+    }
+  }
+  return campaign.status;
+}
+
 const CAMPAIGN_STATUS_PRIORITY: Record<CampaignStatus, number> = {
   Active: 0,
   Paused: 1,
