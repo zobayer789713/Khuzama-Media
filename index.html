@@ -49,6 +49,21 @@
             window.__khuzamaInstallPrompt = null;
           });
         } catch (e) {}
+        try {
+          window.addEventListener(
+            'error',
+            function (e) {
+              var src = (e && e.filename) || '';
+              if (typeof src === 'string' && src.indexOf('chrome-extension://') === 0) {
+                e.preventDefault();
+                if (typeof e.stopImmediatePropagation === 'function') {
+                  e.stopImmediatePropagation();
+                }
+              }
+            },
+            true
+          );
+        } catch (e) {}
       })();
     </script>
   </head>
