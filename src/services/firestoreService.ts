@@ -57,11 +57,12 @@ import {
   DEFAULT_CAMPAIGN_BUYING_RATE,
   DEFAULT_CAMPAIGN_SELLING_RATE,
   DEFAULT_SELLING_RATE,
+  filterCampaignsForDesignatedAccounts,
   findExtraNonTargetAccounts,
   findNonKhuzamaCampaigns,
   findNonKhuzamaPages,
-  isKhuzamaCampaignAccount,
   KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID,
+  KHUZAMA_CAMPAIGN_ACCOUNT_ID,
   normalizeMetaAccountId,
   resolveCampaignRates,
   resolveCampaignResultMetric,
@@ -218,6 +219,9 @@ export function subscribeFacebookPages(onData: (items: FacebookPage[]) => void) 
             clientId: v.clientId || '',
             clientName: v.clientName || '',
             designatedAccountId: v.designatedAccountId || '',
+            spendingLimit:
+              v.spendingLimit !== undefined && v.spendingLimit !== null ? Number(v.spendingLimit) : null,
+            spendingLimitNotes: typeof v.spendingLimitNotes === 'string' ? v.spendingLimitNotes : '',
             notes: v.notes || '',
             lastSyncedAt: toOptionalDate(v.lastSyncedAt),
             createdAt: toDate(v.createdAt),
@@ -1036,6 +1040,8 @@ const FACEBOOK_PAGE_ALLOWED_KEYS = new Set<string>([
   'clientId',
   'clientName',
   'designatedAccountId',
+  'spendingLimit',
+  'spendingLimitNotes',
   'notes',
   'lastSyncedAt',
   'createdAt',
@@ -1148,6 +1154,8 @@ export async function updateFacebookPage(
     clientId: string;
     clientName: string;
     designatedAccountId: string;
+    spendingLimit: number | null;
+    spendingLimitNotes: string;
     notes: string;
     syncTimestamp: boolean;
   }>,
@@ -1162,6 +1170,15 @@ export async function updateFacebookPage(
   if (updates.clientName !== undefined) payload.clientName = updates.clientName.trim().slice(0, 140) || 'Client';
   if (updates.designatedAccountId !== undefined) {
     payload.designatedAccountId = updates.designatedAccountId ? String(updates.designatedAccountId).trim().slice(0, 128) || null : null;
+  }
+  if (updates.spendingLimit !== undefined) {
+    payload.spendingLimit =
+      updates.spendingLimit === null || !Number.isFinite(Number(updates.spendingLimit))
+        ? null
+        : Math.max(0, Number(Number(updates.spendingLimit).toFixed(2)));
+  }
+  if (updates.spendingLimitNotes !== undefined) {
+    payload.spendingLimitNotes = updates.spendingLimitNotes.trim().slice(0, 500) || null;
   }
   if (updates.notes !== undefined) payload.notes = updates.notes.trim().slice(0, 1000) || null;
   if (updates.syncTimestamp) payload.lastSyncedAt = serverTimestamp();
@@ -1181,6 +1198,35 @@ export async function updateFacebookPage(
     }
     handleFirestoreError(err, OperationType.UPDATE, `facebook_pages/${id}`);
   }
+}
+
+export async function updateFacebookPageSpendingLimit(input: {
+  page: FacebookPage;
+  spendingLimit: number | null;
+  notes?: string;
+}) {
+  const { page, spendingLimit, notes } = input;
+  const previousLimit = page.spendingLimit ?? null;
+  const cleanLimit =
+    spendingLimit === null || !Number.isFinite(Number(spendingLimit))
+      ? null
+      : Math.max(0, Number(Number(spendingLimit).toFixed(2)));
+
+  await updateFacebookPage(page.id, {
+    spendingLimit: cleanLimit,
+    ...(notes !== undefined ? { spendingLimitNotes: notes } : {}),
+  });
+
+  await recordActivityLog({
+    action: cleanLimit === null ? 'Page Spending Limit Removed' : 'Page Spending Limit Updated',
+    targetType: 'facebook_page',
+    targetId: page.id,
+    targetName: page.pageName,
+    details:
+      cleanLimit === null
+        ? `Removed spending limit from ${page.pageName} (was ${previousLimit !== null ? `$${previousLimit.toFixed(2)}` : 'none'})`
+        : `Updated ${page.pageName} spending limit: ${previousLimit !== null ? `$${previousLimit.toFixed(2)}` : 'none'} -> $${cleanLimit.toFixed(2)}${notes?.trim() ? ` (${notes.trim()})` : ''}`,
+  }).catch(() => {});
 }
 
 export async function deleteFacebookPage(id: string, name: string) {
@@ -2115,12 +2161,18 @@ async function buildCampaignReportPayload(
 
     const sortedGroupCampaigns = sortCampaignsByPriority(rawList).slice(0, perGroupLimit);
 
+    const rawPageLimit =
+      p.spendingLimit !== undefined && p.spendingLimit !== null && Number.isFinite(Number(p.spendingLimit))
+        ? Math.max(0, Number(p.spendingLimit))
+        : null;
+
     pageGroups.push({
       pageId: pid,
       metaPageId: p.metaPageId || '',
       adAccountId: groupAdAccountId || primaryAdAccountId || KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID,
       pageName: p.pageName || '',
       profileImageUrl: p.profileImageUrl || '',
+      ...(rawPageLimit !== null && rawPageLimit > 0 ? { spendingLimit: rawPageLimit } : {}),
       campaigns: sortedGroupCampaigns,
     });
   }
@@ -2139,6 +2191,7 @@ async function buildCampaignReportPayload(
     adAccountIds: Array.from(adAccountIdSet).slice(0, 10),
     profileImageUrl: first.profileImageUrl || '',
     clientName: resolvedClientName || first.pageName,
+    ...(!isMerged && first.spendingLimit ? { spendingLimit: first.spendingLimit } : {}),
     lastSyncedAt: latestSyncIso,
     campaigns: isMerged
       ? sortCampaignsByPriority(pageGroups.flatMap((g) => g.campaigns)).slice(0, 150)
@@ -3092,11 +3145,12 @@ export async function syncPublicShareSnapshotApi(token: string, force = false): 
 
 export async function pruneNonKhuzamaCampaignData(
   campaigns: Campaign[],
-  pages: FacebookPage[]
+  pages: FacebookPage[],
+  allowedAccountIds: string[] = [KHUZAMA_CAMPAIGN_ACCOUNT_ID]
 ): Promise<{ removedCampaigns: number; removedPages: number }> {
-  const extraCampaigns = findNonKhuzamaCampaigns(campaigns, pages);
-  const keptCampaigns = campaigns.filter((c) => isKhuzamaCampaignAccount(c.adAccountId));
-  const extraPages = findNonKhuzamaPages(pages, keptCampaigns);
+  const extraCampaigns = findNonKhuzamaCampaigns(campaigns, pages, allowedAccountIds);
+  const keptCampaigns = filterCampaignsForDesignatedAccounts(campaigns, pages, allowedAccountIds);
+  const extraPages = findNonKhuzamaPages(pages, keptCampaigns, allowedAccountIds);
 
   let removedCampaigns = 0;
   for (const cmp of extraCampaigns) {
@@ -3120,10 +3174,10 @@ export async function pruneNonKhuzamaCampaignData(
 
   if (removedCampaigns > 0 || removedPages > 0) {
     await recordActivityLog({
-      action: 'Cleaned Non-Khuzama Campaign Data',
+      action: 'Cleaned Extra Campaign Data',
       targetType: 'campaign',
       targetName: `${removedCampaigns} campaign(s), ${removedPages} page(s)`,
-      details: `Kept only Khuzama Media (1033298969800645) campaigns & pages in Ad Campaign Service; removed ${removedCampaigns} campaign(s) and ${removedPages} page(s).`,
+      details: `Kept only designated Campaign Account(s) (${allowedAccountIds.join(', ')}); removed ${removedCampaigns} campaign(s) and ${removedPages} page(s).`,
     });
   }
 
@@ -3256,6 +3310,9 @@ export async function syncAccountCampaignsToFirestore(params: {
           clientId: v.clientId || '',
           clientName: v.clientName || '',
           designatedAccountId: v.designatedAccountId || '',
+          spendingLimit:
+            v.spendingLimit !== undefined && v.spendingLimit !== null ? Number(v.spendingLimit) : null,
+          spendingLimitNotes: typeof v.spendingLimitNotes === 'string' ? v.spendingLimitNotes : '',
           notes: v.notes || '',
           lastSyncedAt: toOptionalDate(v.lastSyncedAt),
           createdAt: toDate(v.createdAt),
@@ -3411,7 +3468,7 @@ export async function syncAccountCampaignsToFirestore(params: {
         const needsPageRepair = Boolean(
           pgDiag && (!pgDiag.hasId || !pgDiag.hasValidCreatedAt || pgDiag.hasInvalidImageUrl)
         );
-        const needsDesignation = existingPg.designatedAccountId !== res.adAccountId;
+        const needsDesignation = !existingPg.designatedAccountId || !existingPg.designatedAccountId.trim();
         const cleanRemoteImg = sanitizePageImageUrl(mp.profileImageUrl) || '';
         const needsImageUpdate = Boolean(cleanRemoteImg) && cleanRemoteImg !== (existingPg.profileImageUrl || '');
         const needsNameUpdate = Boolean(mp.pageName) && !mp.pageName.startsWith('Facebook Page ') && mp.pageName !== existingPg.pageName;
@@ -3424,7 +3481,7 @@ export async function syncAccountCampaignsToFirestore(params: {
                 existingPg.id,
                 {
                   ...(pgDiag && !pgDiag.hasId ? { id: existingPg.id } : {}),
-                  designatedAccountId: res.adAccountId,
+                  ...(needsDesignation ? { designatedAccountId: res.adAccountId } : {}),
                   ...(needsImageUpdate || pgDiag?.hasInvalidImageUrl ? { profileImageUrl: cleanRemoteImg } : {}),
                   ...(needsNameUpdate ? { pageName: mp.pageName } : {}),
                   syncTimestamp: true,

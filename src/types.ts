@@ -129,6 +129,8 @@ export interface FacebookPage {
   clientId?: string;
   clientName: string;
   designatedAccountId?: string;
+  spendingLimit?: number | null;
+  spendingLimitNotes?: string;
   notes?: string;
   lastSyncedAt?: Date | null;
   createdAt: Date;
@@ -291,6 +293,7 @@ export interface SharedPageGroup {
   adAccountId?: string;
   pageName: string;
   profileImageUrl: string;
+  spendingLimit?: number | null;
   campaigns: SharedCampaignItem[];
 }
 
@@ -301,6 +304,7 @@ export interface CampaignReportSharePayload {
   adAccountIds?: string[];
   profileImageUrl: string;
   clientName: string;
+  spendingLimit?: number | null;
   lastSyncedAt: string | null;
   campaigns: SharedCampaignItem[];
   isMerged?: boolean;

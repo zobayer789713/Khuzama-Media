@@ -64,6 +64,29 @@ export function isKhuzamaCampaignAccount(adAccountId?: string | null): boolean {
   return normalizeMetaAccountId(adAccountId) === KHUZAMA_CAMPAIGN_ACCOUNT_ID;
 }
 
+export function getDesignatedCampaignAccountIds(accounts: AdAccount[] = []): string[] {
+  const ids = new Set<string>([KHUZAMA_CAMPAIGN_ACCOUNT_ID]);
+  for (const acc of accounts) {
+    if (acc?.isDesignatedCampaignAccount) {
+      const norm = normalizeMetaAccountId(acc.metaAccountId);
+      if (norm) ids.add(norm);
+    }
+  }
+  return Array.from(ids);
+}
+
+export function isDesignatedCampaignAccountId(
+  adAccountId?: string | null,
+  allowedAccountIds?: string[]
+): boolean {
+  const norm = normalizeMetaAccountId(adAccountId);
+  if (!norm) return false;
+  if (!allowedAccountIds || allowedAccountIds.length === 0) {
+    return norm === KHUZAMA_CAMPAIGN_ACCOUNT_ID;
+  }
+  return allowedAccountIds.some((id) => normalizeMetaAccountId(id) === norm);
+}
+
 export const EXCLUDED_ACCOUNT_NAME_TOKENS = ['zarvistudio', 'b036marhabafood', 'b036marhaba'];
 
 export function isTargetAdAccount(acc: { accountName?: string | null; metaAccountId?: string | null }): boolean {
@@ -140,37 +163,86 @@ export function findExtraNonTargetAccounts(accounts: AdAccount[]): AdAccount[] {
  * (Marhaba Food, Style Bazar, etc.) stay out of the admin dashboard and only render
  * inside each client's private share link.
  */
-export function filterCampaignsForKhuzama(campaigns: Campaign[], pages: FacebookPage[] = []): Campaign[] {
+export function filterCampaignsForDesignatedAccounts(
+  campaigns: Campaign[],
+  pages: FacebookPage[] = [],
+  allowedAccountIds: string[] = [KHUZAMA_CAMPAIGN_ACCOUNT_ID]
+): Campaign[] {
+  const allowedSet = new Set(allowedAccountIds.map((id) => normalizeMetaAccountId(id)).filter(Boolean));
+  if (allowedSet.size === 0) allowedSet.add(KHUZAMA_CAMPAIGN_ACCOUNT_ID);
   const pageById = new Map(pages.map((p) => [p.id, p]));
   return campaigns.filter((c) => {
     if (c.adAccountId && c.adAccountId.trim()) {
-      return isKhuzamaCampaignAccount(c.adAccountId);
+      return allowedSet.has(normalizeMetaAccountId(c.adAccountId));
     }
     const page = pageById.get(c.pageId);
     if (page?.designatedAccountId) {
-      return isKhuzamaCampaignAccount(page.designatedAccountId);
+      return allowedSet.has(normalizeMetaAccountId(page.designatedAccountId));
     }
     return false;
   });
 }
 
-export function filterPagesForKhuzama(pages: FacebookPage[], khuzamaCampaigns: Campaign[]): FacebookPage[] {
-  const khuzamaPageIds = new Set(khuzamaCampaigns.map((c) => c.pageId));
+export function filterPagesForDesignatedAccounts(
+  pages: FacebookPage[],
+  allowedCampaigns: Campaign[],
+  allowedAccountIds: string[] = [KHUZAMA_CAMPAIGN_ACCOUNT_ID]
+): FacebookPage[] {
+  const allowedSet = new Set(allowedAccountIds.map((id) => normalizeMetaAccountId(id)).filter(Boolean));
+  if (allowedSet.size === 0) allowedSet.add(KHUZAMA_CAMPAIGN_ACCOUNT_ID);
+  const allowedPageIds = new Set(allowedCampaigns.map((c) => c.pageId));
   return pages.filter((p) => {
+    if (allowedPageIds.has(p.id)) return true;
     if (p.designatedAccountId && p.designatedAccountId.trim()) {
-      return isKhuzamaCampaignAccount(p.designatedAccountId);
+      return allowedSet.has(normalizeMetaAccountId(p.designatedAccountId));
     }
-    return khuzamaPageIds.has(p.id);
+    return false;
   });
 }
 
-export function findNonKhuzamaCampaigns(campaigns: Campaign[], pages: FacebookPage[] = []): Campaign[] {
-  const keptIds = new Set(filterCampaignsForKhuzama(campaigns, pages).map((c) => c.id));
+export function filterCampaignsForAccount(
+  campaigns: Campaign[],
+  pages: FacebookPage[] = [],
+  targetAccountId: string
+): Campaign[] {
+  return filterCampaignsForDesignatedAccounts(campaigns, pages, [targetAccountId]);
+}
+
+export function filterPagesForAccount(
+  pages: FacebookPage[],
+  accountCampaigns: Campaign[],
+  targetAccountId: string
+): FacebookPage[] {
+  return filterPagesForDesignatedAccounts(pages, accountCampaigns, [targetAccountId]);
+}
+
+export function filterCampaignsForKhuzama(campaigns: Campaign[], pages: FacebookPage[] = []): Campaign[] {
+  return filterCampaignsForDesignatedAccounts(campaigns, pages, [KHUZAMA_CAMPAIGN_ACCOUNT_ID]);
+}
+
+export function filterPagesForKhuzama(pages: FacebookPage[], khuzamaCampaigns: Campaign[]): FacebookPage[] {
+  return filterPagesForDesignatedAccounts(pages, khuzamaCampaigns, [KHUZAMA_CAMPAIGN_ACCOUNT_ID]);
+}
+
+export function findNonKhuzamaCampaigns(
+  campaigns: Campaign[],
+  pages: FacebookPage[] = [],
+  allowedAccountIds: string[] = [KHUZAMA_CAMPAIGN_ACCOUNT_ID]
+): Campaign[] {
+  const keptIds = new Set(
+    filterCampaignsForDesignatedAccounts(campaigns, pages, allowedAccountIds).map((c) => c.id)
+  );
   return campaigns.filter((c) => !keptIds.has(c.id));
 }
 
-export function findNonKhuzamaPages(pages: FacebookPage[], khuzamaCampaigns: Campaign[]): FacebookPage[] {
-  const keptIds = new Set(filterPagesForKhuzama(pages, khuzamaCampaigns).map((p) => p.id));
+export function findNonKhuzamaPages(
+  pages: FacebookPage[],
+  keptCampaigns: Campaign[],
+  allowedAccountIds: string[] = [KHUZAMA_CAMPAIGN_ACCOUNT_ID]
+): FacebookPage[] {
+  const keptIds = new Set(
+    filterPagesForDesignatedAccounts(pages, keptCampaigns, allowedAccountIds).map((p) => p.id)
+  );
   return pages.filter((p) => !keptIds.has(p.id));
 }
 
@@ -556,8 +628,16 @@ export function filterDailySeriesByPeriod(
     const ym = todayStr.slice(0, 7);
     return series.filter((d) => d.date.startsWith(ym));
   }
-  if (period === 'custom' && customStart && customEnd) {
-    return series.filter((d) => d.date >= customStart && d.date <= customEnd);
+  if (period === 'custom') {
+    if (customStart && customEnd) {
+      return series.filter((d) => d.date >= customStart && d.date <= customEnd);
+    }
+    if (customStart && !customEnd) {
+      return series.filter((d) => d.date === customStart);
+    }
+    if (!customStart && customEnd) {
+      return series.filter((d) => d.date === customEnd);
+    }
   }
   return series;
 }

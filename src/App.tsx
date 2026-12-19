@@ -56,8 +56,9 @@ import {
 } from './lib/requestAlerts';
 import {
   filterAndDeduplicateTargetAccounts,
-  filterCampaignsForKhuzama,
-  filterPagesForKhuzama,
+  filterCampaignsForDesignatedAccounts,
+  filterPagesForDesignatedAccounts,
+  getDesignatedCampaignAccountIds,
   KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID,
   sortCampaignsByPriority,
 } from './lib/accountFilters';
@@ -304,13 +305,20 @@ const AdminWorkspace: React.FC = () => {
     () => visibleAccounts.filter((a) => Boolean(a.isPersonalClient)),
     [visibleAccounts]
   );
+  const designatedCampaignAccountIds = useMemo(
+    () => getDesignatedCampaignAccountIds(accounts),
+    [accounts]
+  );
   const visibleCampaigns = useMemo(
-    () => sortCampaignsByPriority(filterCampaignsForKhuzama(campaigns, pages)),
-    [campaigns, pages]
+    () =>
+      sortCampaignsByPriority(
+        filterCampaignsForDesignatedAccounts(campaigns, pages, designatedCampaignAccountIds)
+      ),
+    [campaigns, pages, designatedCampaignAccountIds]
   );
   const visiblePages = useMemo(
-    () => filterPagesForKhuzama(pages, visibleCampaigns),
-    [pages, visibleCampaigns]
+    () => filterPagesForDesignatedAccounts(pages, visibleCampaigns, designatedCampaignAccountIds),
+    [pages, visibleCampaigns, designatedCampaignAccountIds]
   );
 
   const visibleClientRequests = useMemo(() => {
@@ -419,7 +427,7 @@ const AdminWorkspace: React.FC = () => {
       setPageLastAutoPullAt(targetPage.id, now);
       try {
         await syncAccountCampaignsToFirestore({
-          adAccountId: KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID,
+          adAccountId: targetPage.designatedAccountId || KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID,
           existingPages: snap.pages,
           existingCampaigns: snap.campaigns,
           pricing: snap.pricing,
@@ -1218,6 +1226,7 @@ const AdminWorkspace: React.FC = () => {
                 {section === 'campaigns' && canAccessSection('campaigns') && (
                   <AdCampaignsView
                     accounts={agencyAccounts}
+                    allAccounts={accounts}
                     pages={visiblePages}
                     allPages={pages}
                     campaigns={visibleCampaigns}

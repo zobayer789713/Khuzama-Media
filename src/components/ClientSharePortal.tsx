@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   BarChart3,
+  Calendar,
   CheckCircle2,
   ChevronRight,
   Clock,
@@ -30,6 +31,7 @@ import { ThemeToggleButton } from '../lib/themeContext';
 import {
   computeWebsiteSalesMetrics,
   filterDailySeriesByPeriod,
+  formatDateInTimeZone,
   getCampaignMonthlySpend,
   getCurrentMonthKey,
   resolveCampaignResultMetric,
@@ -62,7 +64,7 @@ interface ClientSharePortalProps {
   onSwitchToStaffLogin?: () => void;
 }
 
-type PeriodFilter = 'all' | 'today' | 'yesterday' | 'last_7d' | 'last_30d' | 'this_month';
+type PeriodFilter = 'all' | 'today' | 'yesterday' | 'last_7d' | 'last_30d' | 'this_month' | 'single_day';
 type AdAccountTab = 'campaigns' | 'spending' | 'topup';
 type CampaignReportTab = 'report' | 'request';
 
@@ -91,7 +93,7 @@ function formatCountdown(ms: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
-function computePeriodStats(campaigns: SharedCampaignItem[], period: PeriodFilter) {
+function computePeriodStats(campaigns: SharedCampaignItem[], period: PeriodFilter, singleDayDate = '') {
   let spent = 0;
   let impressions = 0;
   let reach = 0;
@@ -109,7 +111,12 @@ function computePeriodStats(campaigns: SharedCampaignItem[], period: PeriodFilte
       return c;
     }
 
-    const filtered = filterDailySeriesByPeriod(c.dailySeries || [], period, SHARE_TIMEZONE);
+    const filtered =
+      period === 'single_day'
+        ? singleDayDate
+          ? filterDailySeriesByPeriod(c.dailySeries || [], 'custom', SHARE_TIMEZONE, singleDayDate, singleDayDate)
+          : []
+        : filterDailySeriesByPeriod(c.dailySeries || [], period, SHARE_TIMEZONE);
     const pSpent = filtered.reduce((s, d) => s + Number(d.spend || 0), 0);
     const pImpr = filtered.reduce((s, d) => s + Number(d.impressions || 0), 0);
     const pReach = filtered.reduce((s, d) => s + Number(d.reach || 0), 0);
@@ -176,6 +183,9 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
   const [accountTab, setAccountTab] = useState<AdAccountTab>('campaigns');
   const [campaignTab, setCampaignTab] = useState<CampaignReportTab>('report');
   const [period, setPeriod] = useState<PeriodFilter>('all');
+  const [singleDayDate, setSingleDayDate] = useState<string>(() =>
+    formatDateInTimeZone(new Date(), SHARE_TIMEZONE)
+  );
   const [statusFilter, setStatusFilter] = useState<'All' | CampaignStatus>('Active');
   const [campaignQuery, setCampaignQuery] = useState('');
   const [selectedCampaignId, setSelectedCampaignId] = useState<string | null>(null);
@@ -187,6 +197,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
     metaPageId?: string;
     profileImageUrl?: string;
     isPageScoped?: boolean;
+    spendingLimit?: number | null;
     currencyCode: string;
     campaigns: SharedCampaignItem[];
   } | null>(null);
@@ -348,10 +359,19 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
     const hasBaseGroups = Array.isArray(base.pageGroups) && base.pageGroups.length > 0;
     const rawPageGroups = hasLiveGroups ? livePageGroups : hasBaseGroups ? base.pageGroups : undefined;
     const pageGroups = rawPageGroups
-      ? rawPageGroups.map((g) => ({
-          ...g,
-          campaigns: normalizeSharedCampaigns(g.campaigns || []),
-        }))
+      ? rawPageGroups.map((g) => {
+          const baseMatch = base.pageGroups?.find(
+            (bg) =>
+              (g.pageId && bg.pageId === g.pageId) ||
+              (g.metaPageId && bg.metaPageId === g.metaPageId) ||
+              (g.pageName && bg.pageName === g.pageName)
+          );
+          return {
+            ...g,
+            spendingLimit: g.spendingLimit ?? baseMatch?.spendingLimit,
+            campaigns: normalizeSharedCampaigns(g.campaigns || []),
+          };
+        })
       : undefined;
     const campaigns =
       pageGroups && pageGroups.length > 0
@@ -532,6 +552,26 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
     </div>
   );
 
+  const getPeriodLabel = () => {
+    if (period === 'today') return 'Today';
+    if (period === 'yesterday') return 'Yesterday';
+    if (period === 'this_month') return 'This Month';
+    if (period === 'last_7d') return 'Last 7d';
+    if (period === 'last_30d') return 'Last 30d';
+    if (period === 'single_day' && singleDayDate) return formatDateShort(singleDayDate);
+    return '';
+  };
+
+  const filterSeriesForActivePeriod = (series?: DailyPoint[]) => {
+    if (period === 'all') return series || [];
+    if (period === 'single_day') {
+      return singleDayDate
+        ? filterDailySeriesByPeriod(series || [], 'custom', SHARE_TIMEZONE, singleDayDate, singleDayDate)
+        : [];
+    }
+    return filterDailySeriesByPeriod(series || [], period, SHARE_TIMEZONE);
+  };
+
   const renderCampaignFilterToolbar = () => {
     const activeCount = activeCampaignList.filter((c) => c.status === 'Active').length;
     const pausedCount = activeCampaignList.filter((c) => c.status === 'Paused').length;
@@ -551,7 +591,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
             />
           </div>
           <select
-            value={period}
+            value={period === 'single_day' ? 'single_day' : period}
             onChange={(e) => setPeriod(e.target.value as PeriodFilter)}
             aria-label="Reporting period"
             className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 focus:border-blue-500 focus:outline-none"
@@ -562,32 +602,74 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
             <option value="last_7d">Last 7 Days</option>
             <option value="last_30d">Last 30 Days</option>
             <option value="this_month">This Month</option>
+            <option value="single_day">Pick Any Day</option>
           </select>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
-          {[
-            { id: 'Active' as const, label: `Active (${activeCount})` },
-            { id: 'All' as const, label: `All (${activeCampaignList.length})` },
-            { id: 'Paused' as const, label: `Paused (${pausedCount})` },
-            { id: 'Completed' as const, label: `Completed (${completedCount})` },
-          ].map((st) => (
-            <button
-              key={st.id}
-              type="button"
-              onClick={() => {
-                userPickedStatusRef.current = true;
-                setStatusFilter(st.id);
-              }}
-              className={`rounded-xl border px-3 py-1.5 text-xs font-semibold whitespace-nowrap transition-colors ${
-                statusFilter === st.id
-                  ? 'border-blue-600 dark:border-blue-500 bg-blue-600 text-white'
-                  : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {[
+              { id: 'Active' as const, label: `Active (${activeCount})` },
+              { id: 'All' as const, label: `All (${activeCampaignList.length})` },
+              { id: 'Paused' as const, label: `Paused (${pausedCount})` },
+              { id: 'Completed' as const, label: `Completed (${completedCount})` },
+            ].map((st) => (
+              <button
+                key={st.id}
+                type="button"
+                onClick={() => {
+                  userPickedStatusRef.current = true;
+                  setStatusFilter(st.id);
+                }}
+                className={`rounded-xl border px-3 py-1.5 text-xs font-semibold whitespace-nowrap transition-colors ${
+                  statusFilter === st.id
+                    ? 'border-blue-600 dark:border-blue-500 bg-blue-600 text-white'
+                    : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                }`}
+              >
+                {st.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            {([
+              { id: 'today', label: 'Today' },
+              { id: 'yesterday', label: 'Yesterday' },
+            ] as const).map((dOpt) => (
+              <button
+                key={dOpt.id}
+                type="button"
+                onClick={() => setPeriod(dOpt.id)}
+                className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold whitespace-nowrap transition-colors ${
+                  period === dOpt.id
+                    ? 'border-blue-600 dark:border-blue-500 bg-blue-600 text-white'
+                    : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                }`}
+              >
+                {dOpt.label}
+              </button>
+            ))}
+            <div
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-0.5 transition-colors ${
+                period === 'single_day'
+                  ? 'border-blue-600 dark:border-blue-500 bg-blue-50 dark:bg-blue-950/60'
+                  : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900'
               }`}
             >
-              {st.label}
-            </button>
-          ))}
+              <Calendar className="h-3.5 w-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
+              <input
+                type="date"
+                value={singleDayDate}
+                onChange={(e) => {
+                  setSingleDayDate(e.target.value);
+                  setPeriod(e.target.value ? 'single_day' : 'all');
+                }}
+                aria-label="Pick a specific date for campaign spend"
+                className="bg-transparent text-[11px] font-semibold text-slate-800 dark:text-slate-100 focus:outline-none py-0.5"
+              />
+            </div>
+          </div>
         </div>
       </div>
     );
@@ -654,9 +736,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
               {filteredList.map((cmp) => {
                 const metric = resolveCampaignResultMetric(cmp);
                 const periodSeries =
-                  period !== 'all'
-                    ? filterDailySeriesByPeriod(cmp.dailySeries || [], period, SHARE_TIMEZONE)
-                    : null;
+                  period !== 'all' ? filterSeriesForActivePeriod(cmp.dailySeries) : null;
                 const rowSpent =
                   period === 'all'
                     ? cmp.amountSpent
@@ -744,8 +824,8 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
 
                     <div className="mt-3.5 grid grid-cols-2 sm:grid-cols-4 gap-2.5 sm:gap-3 border-t border-slate-100 dark:border-slate-800 pt-3">
                       <div>
-                        <div className="text-[10px] uppercase tracking-wide text-slate-400 dark:text-slate-500">
-                          Spent
+                        <div className="text-[10px] uppercase tracking-wide text-slate-400 dark:text-slate-500 truncate">
+                          {period !== 'all' ? getPeriodLabel() || 'Spent' : 'Spent'}
                         </div>
                         <div className="mt-0.5 text-xs sm:text-sm font-bold text-slate-900 dark:text-white tabular-nums">
                           {formatCurrency(rowSpent, currencyCode)}
@@ -917,13 +997,21 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
           ? activeCampaignList
           : detailsReportTarget.campaigns);
     const currencyCode = detailsReportTarget.currencyCode || 'USD';
-    const stats = computePeriodStats(targetCampaigns, period);
+    const stats = computePeriodStats(targetCampaigns, period, singleDayDate);
     const cs = stats.costSummary;
     const currentMonthKey = getCurrentMonthKey();
     const spentThisMonth = targetCampaigns.reduce(
       (sum, c) => sum + getCampaignMonthlySpend(c, currentMonthKey),
       0
     );
+    const lifetimeSpentTotal = targetCampaigns.reduce(
+      (sum, c) => sum + Math.max(0, Number(c.amountSpent || 0)),
+      0
+    );
+    const limitValue =
+      detailsReportTarget.spendingLimit && detailsReportTarget.spendingLimit > 0
+        ? detailsReportTarget.spendingLimit
+        : 0;
 
     const kpiCards = [
       { label: 'Spent This Month', value: formatCurrency(spentThisMonth, currencyCode), icon: Wallet },
@@ -963,9 +1051,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
     for (const cmp of targetCampaigns) {
       const metric = resolveCampaignResultMetric(cmp);
       const series =
-        period === 'all'
-          ? cmp.dailySeries || []
-          : filterDailySeriesByPeriod(cmp.dailySeries || [], period, SHARE_TIMEZONE);
+        period === 'all' ? cmp.dailySeries || [] : filterSeriesForActivePeriod(cmp.dailySeries);
       for (const pt of series) {
         if (!pt.date) continue;
         const prev = dailyAgg.get(pt.date) || { spend: 0, results: 0 };
@@ -1029,20 +1115,86 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
             <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
               Showing metrics across {targetCampaigns.length} campaigns
             </span>
-            <select
-              value={period}
-              onChange={(e) => setPeriod(e.target.value as PeriodFilter)}
-              aria-label="Details report period"
-              className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs font-semibold text-slate-800 dark:text-slate-100 focus:border-blue-500 focus:outline-none"
-            >
-              <option value="all">All Time (Maximum)</option>
-              <option value="today">Today</option>
-              <option value="yesterday">Yesterday</option>
-              <option value="last_7d">Last 7 Days</option>
-              <option value="last_30d">Last 30 Days</option>
-              <option value="this_month">This Month</option>
-            </select>
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                value={period}
+                onChange={(e) => setPeriod(e.target.value as PeriodFilter)}
+                aria-label="Details report period"
+                className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs font-semibold text-slate-800 dark:text-slate-100 focus:border-blue-500 focus:outline-none"
+              >
+                <option value="all">All Time (Maximum)</option>
+                <option value="today">Today</option>
+                <option value="yesterday">Yesterday</option>
+                <option value="last_7d">Last 7 Days</option>
+                <option value="last_30d">Last 30 Days</option>
+                <option value="this_month">This Month</option>
+                <option value="single_day">Pick Any Day</option>
+              </select>
+              {period === 'single_day' && (
+                <input
+                  type="date"
+                  value={singleDayDate}
+                  onChange={(e) => setSingleDayDate(e.target.value)}
+                  aria-label="Details report date"
+                  className="rounded-lg border border-blue-500 bg-white dark:bg-slate-900 px-2 py-1 text-xs font-semibold text-slate-800 dark:text-slate-100 focus:outline-none"
+                />
+              )}
+            </div>
           </div>
+
+          {limitValue > 0 && (() => {
+            const rem = limitValue - lifetimeSpentTotal;
+            const pct = Math.min(100, Math.max(0, (lifetimeSpentTotal / limitValue) * 100));
+            return (
+              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 p-4 space-y-2.5">
+                <div className="flex items-center justify-between text-xs font-bold text-slate-900 dark:text-white">
+                  <span className="inline-flex items-center gap-1.5">
+                    <Wallet className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+                    Page Spending Limit
+                  </span>
+                  <span className="text-slate-500 dark:text-slate-400 font-medium tabular-nums">
+                    {pct.toFixed(1)}% used
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 gap-2 text-xs">
+                  <div>
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400">Limit</div>
+                    <div className="font-mono font-bold text-slate-900 dark:text-white tabular-nums">
+                      {formatCurrency(limitValue, currencyCode)}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400">Spent</div>
+                    <div className="font-mono font-bold text-slate-900 dark:text-white tabular-nums">
+                      {formatCurrency(lifetimeSpentTotal, currencyCode)}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400">Remaining</div>
+                    <div
+                      className={`font-mono font-bold tabular-nums ${
+                        rem <= 0
+                          ? 'text-red-600 dark:text-red-400'
+                          : rem / limitValue <= 0.2
+                            ? 'text-amber-600 dark:text-amber-400'
+                            : 'text-emerald-700 dark:text-emerald-400'
+                      }`}
+                    >
+                      {formatCurrency(rem, currencyCode)}
+                    </div>
+                  </div>
+                </div>
+                <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-700">
+                  <div
+                    className={`h-full rounded-full transition-all ${
+                      rem <= 0 ? 'bg-red-500' : rem / limitValue <= 0.2 ? 'bg-amber-500' : 'bg-blue-600'
+                    }`}
+                    style={{ width: `${pct}%` }}
+                  />
+                </div>
+              </div>
+            );
+          })()}
 
           <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
             {kpiCards.map((card) => (
@@ -1090,7 +1242,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
     const metric = resolveCampaignResultMetric(inspectedCampaign);
     const inspectedPeriodSeries =
       period !== 'all'
-        ? filterDailySeriesByPeriod(inspectedCampaign.dailySeries || [], period, SHARE_TIMEZONE)
+        ? filterSeriesForActivePeriod(inspectedCampaign.dailySeries)
         : inspectedCampaign.dailySeries || [];
     const dispSpent =
       period === 'all'
@@ -1696,6 +1848,24 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
 
             {pageGroups!.map((group, idx) => {
               const activeInGroup = group.campaigns.filter((c) => c.status === 'Active').length;
+              const groupLimit = group.spendingLimit && group.spendingLimit > 0 ? group.spendingLimit : 0;
+              const groupSpent =
+                groupLimit > 0
+                  ? group.campaigns.reduce((s, c) => s + Math.max(0, Number(c.amountSpent || 0)), 0)
+                  : 0;
+              const groupLeft = groupLimit - groupSpent;
+              const groupPeriodSpend =
+                period !== 'all'
+                  ? group.campaigns.reduce(
+                      (s, c) =>
+                        s +
+                        filterSeriesForActivePeriod(c.dailySeries).reduce(
+                          (ds, d) => ds + Number(d.spend || 0),
+                          0
+                        ),
+                      0
+                    )
+                  : 0;
               return (
                 <section key={group.pageId || group.metaPageId || `${group.pageName}-${idx}`} className="space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3 shadow-xs">
@@ -1717,6 +1887,24 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
                           <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 tabular-nums">
                             {activeInGroup} Active · {group.campaigns.length} Total
                           </span>
+                          {period !== 'all' && (
+                            <span className="text-xs font-mono font-bold text-blue-700 dark:text-blue-400 tabular-nums">
+                              · {getPeriodLabel()}: {formatCurrency(groupPeriodSpend, 'USD')}
+                            </span>
+                          )}
+                          {groupLimit > 0 && (
+                            <span
+                              className={`text-xs font-mono font-semibold tabular-nums ${
+                                groupLeft <= 0
+                                  ? 'text-red-600 dark:text-red-400'
+                                  : groupLeft / groupLimit <= 0.2
+                                    ? 'text-amber-600 dark:text-amber-400'
+                                    : 'text-slate-600 dark:text-slate-300'
+                              }`}
+                            >
+                              · Limit {formatCurrency(groupLimit, 'USD')} · Left {formatCurrency(groupLeft, 'USD')}
+                            </span>
+                          )}
                         </div>
                       </div>
                     </div>
@@ -1732,6 +1920,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
                           metaPageId: group.metaPageId,
                           profileImageUrl: group.profileImageUrl,
                           isPageScoped: true,
+                          spendingLimit: group.spendingLimit,
                           currencyCode: 'USD',
                           campaigns: group.campaigns,
                         })
@@ -1767,12 +1956,37 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
                   <h2 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white truncate">
                     {effectiveCampaignPayload.pageName}
                   </h2>
-                  <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
                     <span className="font-semibold text-emerald-700 dark:text-emerald-400">
                       {activeCampaignList.filter((c) => c.status === 'Active').length} Active
                     </span>
                     <span aria-hidden="true">·</span>
                     <span>{activeCampaignList.length} Total Campaigns</span>
+                    {(() => {
+                      const singleLimit =
+                        effectiveCampaignPayload.spendingLimit && effectiveCampaignPayload.spendingLimit > 0
+                          ? effectiveCampaignPayload.spendingLimit
+                          : 0;
+                      if (singleLimit <= 0) return null;
+                      const singleSpent = activeCampaignList.reduce(
+                        (s, c) => s + Math.max(0, Number(c.amountSpent || 0)),
+                        0
+                      );
+                      const singleLeft = singleLimit - singleSpent;
+                      return (
+                        <span
+                          className={`font-mono font-semibold ${
+                            singleLeft <= 0
+                              ? 'text-red-600 dark:text-red-400'
+                              : singleLeft / singleLimit <= 0.2
+                                ? 'text-amber-600 dark:text-amber-400'
+                                : 'text-slate-700 dark:text-slate-300'
+                          }`}
+                        >
+                          · Limit {formatCurrency(singleLimit, 'USD')} · Left {formatCurrency(singleLeft, 'USD')}
+                        </span>
+                      );
+                    })()}
                   </div>
                 </div>
               </div>
@@ -1786,6 +2000,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
                     pageName: effectiveCampaignPayload.pageName,
                     metaPageId: effectiveCampaignPayload.metaPageId,
                     profileImageUrl: effectiveCampaignPayload.profileImageUrl,
+                    spendingLimit: effectiveCampaignPayload.spendingLimit,
                     currencyCode: 'USD',
                     campaigns: activeCampaignList,
                   })

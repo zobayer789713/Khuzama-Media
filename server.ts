@@ -2447,6 +2447,13 @@ async function startServer() {
             const groupAdAccountId = readFsString(gf.adAccountId);
             const groupPageName = readFsString(gf.pageName);
             const groupProfileImg = readFsString(gf.profileImageUrl);
+            const rawGroupLimit =
+              gf.spendingLimit?.doubleValue ??
+              (gf.spendingLimit?.integerValue !== undefined ? Number(gf.spendingLimit.integerValue) : undefined);
+            const groupSpendingLimit =
+              typeof rawGroupLimit === 'number' && Number.isFinite(rawGroupLimit) && rawGroupLimit > 0
+                ? rawGroupLimit
+                : undefined;
             const normGroupName = groupPageName.trim().toLowerCase();
 
             const matched = allCampaigns.filter((c) => {
@@ -2461,6 +2468,7 @@ async function startServer() {
               ...(groupAdAccountId ? { adAccountId: groupAdAccountId } : {}),
               pageName: groupPageName,
               profileImageUrl: groupProfileImg,
+              ...(groupSpendingLimit !== undefined ? { spendingLimit: groupSpendingLimit } : {}),
               campaigns: matched.slice(0, 80).map((c) => ({
                 ...c,
                 dailySeries: c.dailySeries.slice(-60),

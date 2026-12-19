@@ -8,13 +8,18 @@ import {
   Facebook,
   Layers,
   Link2,
+  Loader2,
   Plus,
   RefreshCw,
   ShieldAlert,
+  SlidersHorizontal,
   Trash2,
+  Unlink,
+  Wallet,
   X,
 } from 'lucide-react';
 import {
+  createAdAccount,
   createCampaign,
   createFacebookPage,
   deleteCampaign,
@@ -23,9 +28,12 @@ import {
   formatFirestoreActionError,
   isFirestoreQuotaError,
   pruneNonKhuzamaCampaignData,
+  recordActivityLog,
   recordNotification,
   syncAccountCampaignsToFirestore,
+  updateAdAccountDetails,
   updateCampaignStatus,
+  updateFacebookPageSpendingLimit,
   type MetaAccountBillingSummary,
 } from '../services/firestoreService';
 import { PageAvatar } from './PageAvatar';
@@ -35,15 +43,19 @@ import { ShareLinkModal } from './ShareLinkModal';
 import { useAuth } from '../lib/authContext';
 import {
   computeWebsiteSalesMetrics,
+  filterCampaignsForAccount,
   filterDailySeriesByPeriod,
+  filterPagesForAccount,
   findNonKhuzamaCampaigns,
   findNonKhuzamaPages,
+  formatDateInTimeZone,
   getCampaignMonthlySpend,
   getCurrentMonthKey,
-  isKhuzamaCampaignAccount,
+  getDesignatedCampaignAccountIds,
   KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID,
   KHUZAMA_CAMPAIGN_ACCOUNT_ID,
   KHUZAMA_CAMPAIGN_ACCOUNT_NAME,
+  normalizeMetaAccountId,
   resolveCampaignResultMetric,
   resolveDailyPointResults,
   sortCampaignsByPriority,
@@ -58,6 +70,7 @@ import {
 import {
   formatCompact,
   formatCurrency,
+  formatDateShort,
   formatDateTime,
   formatNumber,
   formatScheduleDateTime,
@@ -75,6 +88,7 @@ import type {
 
 interface AdCampaignsViewProps {
   accounts: AdAccount[];
+  allAccounts?: AdAccount[];
   pages: FacebookPage[];
   allPages?: FacebookPage[];
   campaigns: Campaign[];
@@ -87,26 +101,56 @@ interface AdCampaignsViewProps {
 }
 
 type DateFilterPreset = 'all' | 'today' | 'yesterday' | 'last_7d' | 'last_30d' | 'this_month' | 'custom';
+type ListPeriodFilter = 'all' | 'today' | 'yesterday' | 'this_month' | 'single_day';
+
+interface CampaignAccountOption {
+  actId: string;
+  numericId: string;
+  accountName: string;
+  isDefault: boolean;
+  accountDoc?: AdAccount;
+}
 
 const KHUZAMA_SUMMARY_CACHE_KEY = 'khuzama_account_summary_v1';
+const CAMPAIGN_SUMMARIES_MAP_CACHE_KEY = 'khuzama_campaign_account_summaries_v2';
 
-function readCachedKhuzamaSummary(): MetaAccountBillingSummary | null {
+function readCachedSummariesMap(): Record<string, MetaAccountBillingSummary> {
+  const map: Record<string, MetaAccountBillingSummary> = {};
   try {
-    const raw = window.localStorage.getItem(KHUZAMA_SUMMARY_CACHE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed.outstandingBalance === 'number') {
-      return parsed as MetaAccountBillingSummary;
+    const rawMap = window.localStorage.getItem(CAMPAIGN_SUMMARIES_MAP_CACHE_KEY);
+    if (rawMap) {
+      const parsed = JSON.parse(rawMap);
+      if (parsed && typeof parsed === 'object') {
+        for (const [k, v] of Object.entries(parsed)) {
+          if (v && typeof (v as any).outstandingBalance === 'number') {
+            map[k] = v as MetaAccountBillingSummary;
+          }
+        }
+      }
+    }
+    const legacy = window.localStorage.getItem(KHUZAMA_SUMMARY_CACHE_KEY);
+    if (legacy && !map[KHUZAMA_CAMPAIGN_ACCOUNT_ID]) {
+      const parsed = JSON.parse(legacy);
+      if (parsed && typeof parsed.outstandingBalance === 'number') {
+        map[KHUZAMA_CAMPAIGN_ACCOUNT_ID] = parsed as MetaAccountBillingSummary;
+      }
     }
   } catch {
     // Ignore storage read errors
   }
-  return null;
+  return map;
 }
 
-function writeCachedKhuzamaSummary(summary: MetaAccountBillingSummary) {
+function writeCachedSummaryForAccount(actOrId: string, summary: MetaAccountBillingSummary) {
+  const norm = normalizeMetaAccountId(actOrId);
+  if (!norm) return;
   try {
-    window.localStorage.setItem(KHUZAMA_SUMMARY_CACHE_KEY, JSON.stringify(summary));
+    const current = readCachedSummariesMap();
+    current[norm] = summary;
+    window.localStorage.setItem(CAMPAIGN_SUMMARIES_MAP_CACHE_KEY, JSON.stringify(current));
+    if (norm === KHUZAMA_CAMPAIGN_ACCOUNT_ID) {
+      window.localStorage.setItem(KHUZAMA_SUMMARY_CACHE_KEY, JSON.stringify(summary));
+    }
   } catch {
     // Ignore storage write errors
   }
@@ -118,10 +162,11 @@ const inputCls =
 // Uses timezone-aware filterDailySeriesByPeriod from ../lib/accountFilters
 
 export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
-  accounts: _accounts,
-  pages,
+  accounts,
+  allAccounts,
+  pages: allDesignatedPages,
   allPages,
-  campaigns,
+  campaigns: allDesignatedCampaigns,
   allCampaigns,
   clients,
   sharedLinks,
@@ -133,15 +178,67 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
   const canManageCampaigns = can('manageCampaigns');
   const canShareLinks = can('manageShareLinks');
 
+  const canManageAdAccounts = can('manageAdAccounts');
+  const rawAccountsList = allAccounts ?? accounts;
+
+  const campaignAccounts = useMemo<CampaignAccountOption[]>(() => {
+    const seen = new Set<string>();
+    const list: CampaignAccountOption[] = [];
+
+    const khuzamaDoc = rawAccountsList.find(
+      (a) => normalizeMetaAccountId(a.metaAccountId) === KHUZAMA_CAMPAIGN_ACCOUNT_ID
+    );
+    seen.add(KHUZAMA_CAMPAIGN_ACCOUNT_ID);
+    list.push({
+      actId: KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID,
+      numericId: KHUZAMA_CAMPAIGN_ACCOUNT_ID,
+      accountName: khuzamaDoc?.accountName || KHUZAMA_CAMPAIGN_ACCOUNT_NAME,
+      isDefault: true,
+      accountDoc: khuzamaDoc,
+    });
+
+    for (const acc of rawAccountsList) {
+      if (!acc.isDesignatedCampaignAccount) continue;
+      const norm = normalizeMetaAccountId(acc.metaAccountId);
+      if (!norm || seen.has(norm)) continue;
+      seen.add(norm);
+      list.push({
+        actId: acc.metaAccountId.startsWith('act_') ? acc.metaAccountId : `act_${norm}`,
+        numericId: norm,
+        accountName: acc.accountName || `Ad Account ${norm}`,
+        isDefault: false,
+        accountDoc: acc,
+      });
+    }
+    return list;
+  }, [rawAccountsList]);
+
+  const designatedAccountIds = useMemo(
+    () => getDesignatedCampaignAccountIds(rawAccountsList),
+    [rawAccountsList]
+  );
+
+  const [selectedAccountActId, setSelectedAccountActId] = useState<string>(KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID);
+  const selectedCampaignAccount = useMemo<CampaignAccountOption>(() => {
+    const found = campaignAccounts.find(
+      (a) => normalizeMetaAccountId(a.actId) === normalizeMetaAccountId(selectedAccountActId)
+    );
+    return found || campaignAccounts[0];
+  }, [campaignAccounts, selectedAccountActId]);
+
   const [selectedPageId, setSelectedPageId] = useState<string>(initialPageId || '__ALL__');
   const [statusFilter, setStatusFilter] = useState<'All' | CampaignStatus>('Active');
+  const [listPeriod, setListPeriod] = useState<ListPeriodFilter>('all');
+  const [selectedDayDate, setSelectedDayDate] = useState<string>(() =>
+    formatDateInTimeZone(new Date(), 'Asia/Dhaka')
+  );
   const [syncingScope, setSyncingScope] = useState<'ALL' | string | null>(null);
   const isSyncingAny = syncingScope !== null;
   const [cleaning, setCleaning] = useState(false);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [bannerSuccess, setBannerSuccess] = useState<string | null>(null);
-  const [khuzamaSummary, setKhuzamaSummary] = useState<MetaAccountBillingSummary | null>(() =>
-    readCachedKhuzamaSummary()
+  const [summariesMap, setSummariesMap] = useState<Record<string, MetaAccountBillingSummary>>(() =>
+    readCachedSummariesMap()
   );
   const [loadingBalance, setLoadingBalance] = useState(false);
   const [staggerAutoPull, setStaggerAutoPull] = useState<boolean>(() =>
@@ -149,6 +246,20 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
   );
 
   // Modals
+  const [showAddAccount, setShowAddAccount] = useState(false);
+  const [addAccountIdInput, setAddAccountIdInput] = useState('');
+  const [addAccountPreview, setAddAccountPreview] = useState<MetaAccountBillingSummary | null>(null);
+  const [addAccountLoading, setAddAccountLoading] = useState(false);
+  const [addAccountError, setAddAccountError] = useState<string | null>(null);
+  const [addAccountSaving, setAddAccountSaving] = useState(false);
+
+  const [limitModalPage, setLimitModalPage] = useState<FacebookPage | null>(null);
+  const [limitMode, setLimitMode] = useState<'absolute' | 'delta'>('absolute');
+  const [limitAction, setLimitAction] = useState<'Increase' | 'Decrease'>('Increase');
+  const [limitAmountInput, setLimitAmountInput] = useState('');
+  const [limitNoteInput, setLimitNoteInput] = useState('');
+  const [limitBusy, setLimitBusy] = useState(false);
+
   const [showAddPage, setShowAddPage] = useState(false);
   const [showAddCampaign, setShowAddCampaign] = useState(false);
   const [shareConfig, setShareConfig] = useState<{
@@ -198,11 +309,37 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
   const [cmpStartDate, setCmpStartDate] = useState(new Date().toISOString().slice(0, 10));
   const [cmpEndDate, setCmpEndDate] = useState('');
 
+  const rawCampaignsList = allCampaigns ?? allDesignatedCampaigns;
+  const rawPagesList = allPages ?? allDesignatedPages;
+
+  // Scope campaigns & pages strictly to the currently selected Campaign Account
+  const campaigns = useMemo(
+    () =>
+      sortCampaignsByPriority(
+        filterCampaignsForAccount(rawCampaignsList, rawPagesList, selectedCampaignAccount.actId)
+      ),
+    [rawCampaignsList, rawPagesList, selectedCampaignAccount.actId]
+  );
+
+  const pages = useMemo(
+    () => filterPagesForAccount(rawPagesList, campaigns, selectedCampaignAccount.actId),
+    [rawPagesList, campaigns, selectedCampaignAccount.actId]
+  );
+
+  const activeAccountSummary = summariesMap[selectedCampaignAccount.numericId] || null;
+
   useEffect(() => {
     if (initialPageId) {
       setSelectedPageId(initialPageId);
+      const pg = rawPagesList.find((p) => p.id === initialPageId);
+      if (pg?.designatedAccountId) {
+        const match = campaignAccounts.find(
+          (a) => normalizeMetaAccountId(a.actId) === normalizeMetaAccountId(pg.designatedAccountId)
+        );
+        if (match) setSelectedAccountActId(match.actId);
+      }
     }
-  }, [initialPageId]);
+  }, [initialPageId, rawPagesList, campaignAccounts]);
 
   useEffect(() => {
     if (selectedPageId !== '__ALL__' && !pages.some((p) => p.id === selectedPageId)) {
@@ -210,17 +347,16 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
     }
   }, [pages, selectedPageId]);
 
-  const rawCampaignsList = allCampaigns ?? campaigns;
-  const rawPagesList = allPages ?? pages;
-
-  const refreshKhuzamaBalance = async () => {
+  const refreshAccountBalance = async (targetActId = selectedCampaignAccount.actId) => {
     if (!isAdmin) return;
+    const normId = normalizeMetaAccountId(targetActId);
+    if (!normId) return;
     setLoadingBalance(true);
     try {
-      const res = await fetchMetaAccountSummaryApi(KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID);
+      const res = await fetchMetaAccountSummaryApi(targetActId);
       if (res.account) {
-        setKhuzamaSummary(res.account);
-        writeCachedKhuzamaSummary(res.account);
+        setSummariesMap((prev) => ({ ...prev, [normId]: res.account }));
+        writeCachedSummaryForAccount(normId, res.account);
       }
     } catch {
       // Non-fatal fallback; cached summary stays visible if available
@@ -231,17 +367,59 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
 
   useEffect(() => {
     if (!isAdmin) return;
-    if (!readCachedKhuzamaSummary()) {
-      void refreshKhuzamaBalance();
+    if (!summariesMap[selectedCampaignAccount.numericId]) {
+      void refreshAccountBalance(selectedCampaignAccount.actId);
     }
-  }, [isAdmin]);
+  }, [isAdmin, selectedCampaignAccount.actId, selectedCampaignAccount.numericId]);
+
+  // Auto-load Meta account details as soon as a valid numeric Ad Account ID is typed in Add Account modal
+  useEffect(() => {
+    if (!showAddAccount) return;
+    const norm = normalizeMetaAccountId(addAccountIdInput);
+    if (!/^\d{6,24}$/.test(norm)) {
+      setAddAccountPreview(null);
+      setAddAccountError(null);
+      setAddAccountLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    setAddAccountLoading(true);
+    setAddAccountError(null);
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await fetchMetaAccountSummaryApi(`act_${norm}`);
+        if (cancelled) return;
+        if (res?.account) {
+          setAddAccountPreview(res.account);
+          setAddAccountError(null);
+        } else {
+          setAddAccountPreview(null);
+          setAddAccountError('Could not load details for this Ad Account ID.');
+        }
+      } catch (err: any) {
+        if (cancelled) return;
+        setAddAccountPreview(null);
+        setAddAccountError(err?.message || 'Failed to load Ad Account details from Meta API.');
+      } finally {
+        if (!cancelled) setAddAccountLoading(false);
+      }
+    }, 550);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [showAddAccount, addAccountIdInput]);
 
   const nonKhuzamaStats = useMemo(() => {
-    const extraCampaigns = findNonKhuzamaCampaigns(rawCampaignsList, rawPagesList);
-    const khuzamaCampaigns = rawCampaignsList.filter((c) => isKhuzamaCampaignAccount(c.adAccountId));
-    const extraPages = findNonKhuzamaPages(rawPagesList, khuzamaCampaigns);
+    const extraCampaigns = findNonKhuzamaCampaigns(rawCampaignsList, rawPagesList, designatedAccountIds);
+    const keptCampaigns = rawCampaignsList.filter((c) =>
+      designatedAccountIds.includes(normalizeMetaAccountId(c.adAccountId))
+    );
+    const extraPages = findNonKhuzamaPages(rawPagesList, keptCampaigns, designatedAccountIds);
     return { extraCampaigns, extraPages };
-  }, [rawCampaignsList, rawPagesList]);
+  }, [rawCampaignsList, rawPagesList, designatedAccountIds]);
 
   const isAllPagesView = selectedPageId === '__ALL__' || pages.length === 0;
   const activePage = isAllPagesView ? null : pages.find((p) => p.id === selectedPageId) || null;
@@ -257,9 +435,10 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
   };
 
   const openMergeModal = () => {
+    const pool = allDesignatedPages.length > 0 ? allDesignatedPages : pages;
     const initial = activePage
-      ? [activePage.id, ...pages.filter((p) => p.id !== activePage.id).slice(0, 1).map((p) => p.id)]
-      : pages.slice(0, 2).map((p) => p.id);
+      ? [activePage.id, ...pool.filter((p) => p.id !== activePage.id).slice(0, 1).map((p) => p.id)]
+      : pool.slice(0, 2).map((p) => p.id);
     setMergeSelectedIds(initial);
     setMergeClientLabel(activePage?.clientName || '');
     setShowMergeModal(true);
@@ -285,7 +464,8 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
 
   const handleConfirmMergeShare = () => {
     if (mergeSelectedIds.length < 2) return;
-    const pageMap = new Map(pages.map((p) => [p.id, p]));
+    const pool = allDesignatedPages.length > 0 ? allDesignatedPages : pages;
+    const pageMap = new Map(pool.map((p) => [p.id, p]));
     const orderedPages = mergeSelectedIds.map((id) => pageMap.get(id)).filter((p): p is FacebookPage => Boolean(p));
     const joinedNames = orderedPages.map((p) => p.pageName).join(' + ');
     const resolvedClient = mergeClientLabel.trim() || orderedPages[0]?.clientName || joinedNames;
@@ -321,7 +501,10 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
     return sortCampaignsByPriority(filtered);
   }, [pageAllCampaigns, statusFilter, searchQuery]);
 
-  const pageById = useMemo(() => new Map(pages.map((p) => [p.id, p])), [pages]);
+  const pageById = useMemo(
+    () => new Map((allDesignatedPages.length > 0 ? allDesignatedPages : pages).map((p) => [p.id, p])),
+    [allDesignatedPages, pages]
+  );
   const currentMonthKey = getCurrentMonthKey();
 
   const statusCounts = useMemo(
@@ -341,38 +524,105 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
     }
   }, [statusFilter, pageAllCampaigns.length, statusCounts.Active]);
 
+  const getFilteredSeriesForList = (cmp: Campaign): DailyPoint[] | null => {
+    if (listPeriod === 'all') return null;
+    if (listPeriod === 'single_day') {
+      return selectedDayDate
+        ? filterDailySeriesByPeriod(cmp.dailySeries || [], 'custom', 'Asia/Dhaka', selectedDayDate, selectedDayDate)
+        : [];
+    }
+    return filterDailySeriesByPeriod(cmp.dailySeries || [], listPeriod, 'Asia/Dhaka');
+  };
+
+  const listPeriodLabel =
+    listPeriod === 'today'
+      ? 'Today'
+      : listPeriod === 'yesterday'
+        ? 'Yesterday'
+        : listPeriod === 'this_month'
+          ? 'This Month'
+          : listPeriod === 'single_day' && selectedDayDate
+            ? formatDateShort(selectedDayDate)
+            : '';
+
   const metrics = useMemo(() => {
-    const spent = pageCampaigns.reduce((s, c) => s + c.amountSpent, 0);
+    let spent = 0;
+    let impressions = 0;
+    let reach = 0;
+    let results = 0;
+
+    const summaryInputs = pageCampaigns.map((c) => {
+      const m = resolveCampaignResultMetric(c);
+      if (listPeriod === 'all') {
+        spent += c.amountSpent;
+        impressions += c.impressions;
+        reach += c.reach;
+        results += m.resultCount;
+        return c;
+      }
+      const ser = getFilteredSeriesForList(c) || [];
+      const pSpent = ser.reduce((s, d) => s + Number(d.spend || 0), 0);
+      const pImpr = ser.reduce((s, d) => s + Number(d.impressions || 0), 0);
+      const pReach = ser.reduce((s, d) => s + Number(d.reach || 0), 0);
+      const pResults = ser.reduce((s, d) => s + resolveDailyPointResults(d, m.mode), 0);
+      spent += pSpent;
+      impressions += pImpr;
+      reach += pReach;
+      results += pResults;
+      return {
+        ...c,
+        amountSpent: pSpent,
+        results: pResults,
+        purchases: m.mode === 'order' ? pResults : c.purchases,
+        messagingConversations: m.mode === 'message' ? pResults : c.messagingConversations,
+        leads: m.mode === 'lead' ? pResults : c.leads,
+        costPerResult: pResults > 0 && pSpent > 0 ? pSpent / pResults : 0,
+      };
+    });
+
     const spentThisMonth = pageAllCampaigns.reduce(
       (s, c) => s + getCampaignMonthlySpend(c, currentMonthKey),
       0
     );
-    const impressions = pageCampaigns.reduce((s, c) => s + c.impressions, 0);
-    const reach = pageCampaigns.reduce((s, c) => s + c.reach, 0);
-    const results = pageCampaigns.reduce((s, c) => s + resolveCampaignResultMetric(c).resultCount, 0);
-    const costSummary = summarizeCampaignCostMetric(pageCampaigns);
+    const totalLifetimePageSpend = pageAllCampaigns.reduce(
+      (s, c) => s + Math.max(0, Number(c.amountSpent || 0)),
+      0
+    );
+    const costSummary = summarizeCampaignCostMetric(summaryInputs);
 
     return {
       spent,
       spentThisMonth,
+      totalLifetimePageSpend,
       impressions,
       reach,
       results,
-      costPerResult: results > 0 ? spent / results : 0,
+      costPerResult: results > 0 && spent > 0 ? spent / results : 0,
       costSummary,
       activeCampaigns: pageCampaigns.filter((c) => c.status === 'Active').length,
     };
-  }, [pageCampaigns, pageAllCampaigns, currentMonthKey]);
+  }, [pageCampaigns, pageAllCampaigns, currentMonthKey, listPeriod, selectedDayDate]);
 
-  const handleSyncFromMeta = async (targetPage?: FacebookPage | null) => {
+  const handleSyncFromMeta = async (
+    targetPage?: FacebookPage | null,
+    overrideActId?: string,
+    overrideAccountName?: string
+  ) => {
     if (syncingScope !== null) return;
+    const targetActId = overrideActId || selectedCampaignAccount.actId;
+    const targetNormId = normalizeMetaAccountId(targetActId);
+    const targetAccName =
+      overrideAccountName ||
+      campaignAccounts.find((a) => normalizeMetaAccountId(a.actId) === targetNormId)?.accountName ||
+      targetActId;
+
     setSyncingScope(targetPage ? targetPage.id : 'ALL');
     setBannerError(null);
     setBannerSuccess(null);
 
     try {
       const res = await syncAccountCampaignsToFirestore({
-        adAccountId: KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID,
+        adAccountId: targetActId,
         existingPages: rawPagesList,
         existingCampaigns: rawCampaignsList,
         pricing,
@@ -390,10 +640,10 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
       });
 
       if (res.accountSummary) {
-        setKhuzamaSummary(res.accountSummary);
-        writeCachedKhuzamaSummary(res.accountSummary);
+        setSummariesMap((prev) => ({ ...prev, [targetNormId]: res.accountSummary! }));
+        writeCachedSummaryForAccount(targetNormId, res.accountSummary);
       } else if (isAdmin && !targetPage) {
-        void refreshKhuzamaBalance();
+        void refreshAccountBalance(targetActId);
       }
 
       if (targetPage) {
@@ -404,7 +654,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
       } else {
         markAllPagesPulledAt(rawPagesList, Date.now());
         setBannerSuccess(
-          `Pulled ${res.campaignsCount} ${KHUZAMA_CAMPAIGN_ACCOUNT_NAME} (${KHUZAMA_CAMPAIGN_ACCOUNT_ID}) campaign(s) across ${res.pagesCount} Page(s) — ${res.createdCount} new, ${res.updatedCount} updated.`
+          `Pulled ${res.campaignsCount} ${targetAccName} (${targetNormId}) campaign(s) across ${res.pagesCount} Page(s) — ${res.createdCount} new, ${res.updatedCount} updated.`
         );
       }
       if (res.failedCount > 0) {
@@ -417,7 +667,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
         err,
         targetPage
           ? `Failed to pull campaigns for ${targetPage.pageName} from Meta API.`
-          : 'Failed to sync Khuzama Media campaigns from Meta Marketing API.'
+          : `Failed to sync ${targetAccName} campaigns from Meta Marketing API.`
       );
       setBannerError(friendly);
       if (!isFirestoreQuotaError(err)) {
@@ -426,11 +676,178 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
           title: 'Campaign Sync Failed',
           message: friendly,
           targetType: 'ad_account',
-          targetId: KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID,
+          targetId: targetActId,
         }).catch(() => null);
       }
     } finally {
       setSyncingScope(null);
+    }
+  };
+
+  const handleConfirmAddAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const norm = normalizeMetaAccountId(addAccountIdInput);
+    if (!/^\d{6,24}$/.test(norm)) {
+      setAddAccountError('Enter a valid numeric Meta Ad Account ID (e.g. 1234567890).');
+      return;
+    }
+
+    setAddAccountSaving(true);
+    setAddAccountError(null);
+    try {
+      let summary = addAccountPreview;
+      if (!summary || normalizeMetaAccountId(summary.metaAccountId) !== norm) {
+        const res = await fetchMetaAccountSummaryApi(`act_${norm}`);
+        summary = res?.account || null;
+      }
+      if (!summary) {
+        setAddAccountError('Could not load Ad Account details from Meta API.');
+        setAddAccountSaving(false);
+        return;
+      }
+
+      const actId = summary.metaAccountId.startsWith('act_') ? summary.metaAccountId : `act_${norm}`;
+      const existing = rawAccountsList.find((a) => normalizeMetaAccountId(a.metaAccountId) === norm);
+
+      if (existing) {
+        await updateAdAccountDetails(existing, {
+          accountName: summary.accountName || existing.accountName,
+          status: summary.status || existing.status,
+          amountSpent: summary.amountSpent ?? existing.amountSpent,
+          outstandingBalance: summary.outstandingBalance ?? existing.outstandingBalance,
+          ...(summary.spendingLimit > 0 ? { spendingLimit: summary.spendingLimit } : {}),
+          isDesignatedCampaignAccount: true,
+          sourceType: 'meta_api',
+          syncTimestamp: true,
+        });
+        await recordActivityLog({
+          action: 'Campaign Account Added',
+          targetType: 'ad_account',
+          targetId: existing.id,
+          targetName: summary.accountName || existing.accountName,
+          details: `Enabled ${summary.accountName} (${actId}) as a Campaign Service Ad Account.`,
+        }).catch(() => {});
+      } else {
+        await createAdAccount({
+          clientName: summary.accountName || `Account ${norm}`,
+          accountName: summary.accountName || `Account ${norm}`,
+          metaAccountId: actId,
+          spendingLimit: summary.spendingLimit || 0,
+          amountSpent: summary.amountSpent || 0,
+          outstandingBalance: summary.outstandingBalance || 0,
+          status: summary.status || 'Active',
+          currency: summary.currency || 'USD',
+          sourceType: 'meta_api',
+          isDesignatedCampaignAccount: true,
+        });
+      }
+
+      setSummariesMap((prev) => ({ ...prev, [norm]: summary! }));
+      writeCachedSummaryForAccount(norm, summary);
+      setSelectedAccountActId(actId);
+      setSelectedPageId('__ALL__');
+      setShowAddAccount(false);
+      setAddAccountIdInput('');
+      setAddAccountPreview(null);
+      setBannerSuccess(
+        `Added Campaign Account "${summary.accountName}" (${norm}). Pulling campaigns from Meta…`
+      );
+      void handleSyncFromMeta(null, actId, summary.accountName);
+    } catch (err: any) {
+      setAddAccountError(formatFirestoreActionError(err, 'Failed to add Campaign Account.'));
+    } finally {
+      setAddAccountSaving(false);
+    }
+  };
+
+  const handleRemoveCampaignAccount = async (opt: CampaignAccountOption) => {
+    if (opt.isDefault || !opt.accountDoc) return;
+    if (
+      !window.confirm(
+        `Remove "${opt.accountName}" (${opt.numericId}) from the Campaign Account switcher?\nIts historical pages and campaigns will stay saved in the database.`
+      )
+    ) {
+      return;
+    }
+    try {
+      await updateAdAccountDetails(opt.accountDoc, { isDesignatedCampaignAccount: false });
+      await recordActivityLog({
+        action: 'Campaign Account Removed',
+        targetType: 'ad_account',
+        targetId: opt.accountDoc.id,
+        targetName: opt.accountName,
+        details: `Removed ${opt.accountName} (${opt.actId}) from Campaign Service switcher.`,
+      }).catch(() => {});
+      setSelectedAccountActId(KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID);
+      setSelectedPageId('__ALL__');
+      setBannerSuccess(`Removed "${opt.accountName}" from Campaign Account switcher.`);
+    } catch (err: any) {
+      setBannerError(formatFirestoreActionError(err, 'Failed to remove Campaign Account.'));
+    }
+  };
+
+  const openPageLimitModal = (page: FacebookPage) => {
+    setLimitModalPage(page);
+    setLimitMode('absolute');
+    setLimitAction('Increase');
+    setLimitAmountInput(page.spendingLimit && page.spendingLimit > 0 ? String(page.spendingLimit) : '');
+    setLimitNoteInput(page.spendingLimitNotes || '');
+  };
+
+  const handleSavePageLimit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!limitModalPage) return;
+    const currentLimit =
+      limitModalPage.spendingLimit && limitModalPage.spendingLimit > 0 ? limitModalPage.spendingLimit : 0;
+    const parsed = Number(limitAmountInput);
+    if (!Number.isFinite(parsed) || parsed < 0) {
+      setBannerError('Please enter a valid spending limit amount.');
+      return;
+    }
+    const nextLimit =
+      limitMode === 'absolute'
+        ? parsed
+        : limitAction === 'Increase'
+          ? currentLimit + parsed
+          : Math.max(0, currentLimit - parsed);
+
+    setLimitBusy(true);
+    setBannerError(null);
+    try {
+      await updateFacebookPageSpendingLimit({
+        page: limitModalPage,
+        spendingLimit: nextLimit > 0 ? Number(nextLimit.toFixed(2)) : null,
+        notes: limitNoteInput,
+      });
+      setBannerSuccess(
+        nextLimit > 0
+          ? `Spending limit for "${limitModalPage.pageName}" set to ${formatCurrency(nextLimit, 'USD')}.`
+          : `Spending limit removed for "${limitModalPage.pageName}".`
+      );
+      setLimitModalPage(null);
+    } catch (err: any) {
+      setBannerError(formatFirestoreActionError(err, 'Failed to update page spending limit.'));
+    } finally {
+      setLimitBusy(false);
+    }
+  };
+
+  const handleRemovePageLimit = async () => {
+    if (!limitModalPage) return;
+    setLimitBusy(true);
+    setBannerError(null);
+    try {
+      await updateFacebookPageSpendingLimit({
+        page: limitModalPage,
+        spendingLimit: null,
+        notes: '',
+      });
+      setBannerSuccess(`Spending limit removed for "${limitModalPage.pageName}".`);
+      setLimitModalPage(null);
+    } catch (err: any) {
+      setBannerError(formatFirestoreActionError(err, 'Failed to remove page spending limit.'));
+    } finally {
+      setLimitBusy(false);
     }
   };
 
@@ -439,12 +856,12 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
     setBannerError(null);
     setBannerSuccess(null);
     try {
-      const res = await pruneNonKhuzamaCampaignData(rawCampaignsList, rawPagesList);
+      const res = await pruneNonKhuzamaCampaignData(rawCampaignsList, rawPagesList, designatedAccountIds);
       setBannerSuccess(
-        `Removed ${res.removedCampaigns} non-Khuzama campaign(s) and ${res.removedPages} Facebook Page(s) from Ad Campaign Service.`
+        `Removed ${res.removedCampaigns} extra campaign(s) and ${res.removedPages} Facebook Page(s) from Ad Campaign Service.`
       );
     } catch (err: any) {
-      setBannerError(err?.message || 'Failed to clean non-Khuzama campaign records.');
+      setBannerError(err?.message || 'Failed to clean extra campaign records.');
     } finally {
       setCleaning(false);
     }
@@ -461,7 +878,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
         clientId: pageClientId || undefined,
         clientName: pageClientName,
         profileImageUrl: pageImageUrl,
-        designatedAccountId: KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID,
+        designatedAccountId: selectedCampaignAccount.actId,
       });
       setSelectedPageId(id);
       setPageName('');
@@ -492,7 +909,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
       const leads = Number(cmpLeads || 0);
       const purchases = Number(cmpPurchases || 0);
 
-      const adAccountId = KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID;
+      const adAccountId = selectedCampaignAccount.actId;
       const today = cmpStartDate || new Date().toISOString().slice(0, 10);
       const results = msgs + leads + purchases || linkClicks || clicks;
       const initialSeries: DailyPoint[] = [
@@ -566,12 +983,12 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
 
   return (
     <div className="space-y-6">
-      {/* Header & Khuzama Media Campaign Sync */}
+      {/* Header & Multi-Account Campaign Sync */}
       <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
         <div>
           <h2 className="text-2xl font-bold text-slate-900 dark:text-white tracking-tight">Ad Campaign Service</h2>
           <p className="text-sm text-slate-500 dark:text-slate-400">
-            Campaigns isolated exclusively for {KHUZAMA_CAMPAIGN_ACCOUNT_NAME} ({KHUZAMA_CAMPAIGN_ACCOUNT_ID}) Facebook Pages.
+            Campaigns isolated for {selectedCampaignAccount.accountName} ({selectedCampaignAccount.numericId}) Facebook Pages.
           </p>
         </div>
 
@@ -579,12 +996,43 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
           <div className="flex flex-wrap items-center gap-2.5">
             <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs">
               <span className="text-slate-500 dark:text-slate-400 whitespace-nowrap">Campaign Account:</span>
-              <span className="font-semibold text-slate-900 dark:text-white whitespace-nowrap">
-                {KHUZAMA_CAMPAIGN_ACCOUNT_NAME}
-              </span>
-              <span className="font-mono text-blue-700 dark:text-blue-400 whitespace-nowrap">
-                {KHUZAMA_CAMPAIGN_ACCOUNT_ID}
-              </span>
+              {campaignAccounts.length > 1 ? (
+                <select
+                  value={selectedCampaignAccount.actId}
+                  onChange={(e) => {
+                    setSelectedAccountActId(e.target.value);
+                    setSelectedPageId('__ALL__');
+                  }}
+                  aria-label="Select campaign ad account"
+                  className="bg-transparent font-semibold text-slate-900 dark:text-white focus:outline-none cursor-pointer pr-1 max-w-[220px] truncate"
+                >
+                  {campaignAccounts.map((opt) => (
+                    <option key={opt.actId} value={opt.actId} className="bg-white dark:bg-slate-900 text-slate-900 dark:text-white">
+                      {opt.accountName} ({opt.numericId})
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <>
+                  <span className="font-semibold text-slate-900 dark:text-white whitespace-nowrap">
+                    {selectedCampaignAccount.accountName}
+                  </span>
+                  <span className="font-mono text-blue-700 dark:text-blue-400 whitespace-nowrap">
+                    {selectedCampaignAccount.numericId}
+                  </span>
+                </>
+              )}
+              {!selectedCampaignAccount.isDefault && canManageCampaigns && (
+                <button
+                  type="button"
+                  onClick={() => void handleRemoveCampaignAccount(selectedCampaignAccount)}
+                  title={`Remove ${selectedCampaignAccount.accountName} from Campaign Account switcher`}
+                  aria-label={`Remove ${selectedCampaignAccount.accountName}`}
+                  className="text-slate-400 hover:text-red-600 dark:hover:text-red-400 transition-colors"
+                >
+                  <Unlink className="h-3.5 w-3.5" />
+                </button>
+              )}
               {isAdmin && (
                 <>
                   <span className="text-slate-300 dark:text-slate-700" aria-hidden="true">
@@ -592,17 +1040,17 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                   </span>
                   <span className="text-slate-500 dark:text-slate-400 whitespace-nowrap">Outstanding:</span>
                   <span className="font-mono font-bold text-violet-700 dark:text-violet-300 tabular-nums whitespace-nowrap">
-                    {khuzamaSummary
-                      ? formatCurrency(khuzamaSummary.outstandingBalance, khuzamaSummary.currency)
+                    {activeAccountSummary
+                      ? formatCurrency(activeAccountSummary.outstandingBalance, activeAccountSummary.currency)
                       : loadingBalance
                         ? 'Loading…'
                         : '—'}
                   </span>
                   <button
                     type="button"
-                    onClick={() => void refreshKhuzamaBalance()}
+                    onClick={() => void refreshAccountBalance(selectedCampaignAccount.actId)}
                     disabled={loadingBalance}
-                    title="Refresh Khuzama Media Outstanding Balance"
+                    title={`Refresh ${selectedCampaignAccount.accountName} Outstanding Balance`}
                     className="ml-0.5 text-slate-400 hover:text-violet-600 dark:hover:text-violet-300 disabled:opacity-50"
                   >
                     <RefreshCw className={`h-3 w-3 ${loadingBalance ? 'animate-spin' : ''}`} />
@@ -610,6 +1058,22 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                 </>
               )}
             </div>
+
+            {(canManageCampaigns || canManageAdAccounts) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setAddAccountIdInput('');
+                  setAddAccountPreview(null);
+                  setAddAccountError(null);
+                  setShowAddAccount(true);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 dark:border-blue-800/70 bg-blue-50 dark:bg-blue-950/60 px-3 py-2 text-xs font-semibold text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/70 whitespace-nowrap shrink-0 transition-colors"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                Add Account
+              </button>
+            )}
 
             {canManageCampaigns && (
               <>
@@ -631,7 +1095,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                 <button
                   type="button"
                   onClick={() => setShowAddPage(true)}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 dark:bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 dark:hover:bg-blue-700 whitespace-nowrap transition-colors"
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 dark:bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 dark:hover:bg-blue-700 whitespace-nowrap shrink-0 transition-colors"
                 >
                   <Plus className="h-3.5 w-3.5" />
                   Add Facebook Page
@@ -654,7 +1118,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
             onClick={handlePruneNonKhuzama}
             className="rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-60 whitespace-nowrap"
           >
-            {cleaning ? 'Removing…' : 'Remove Non-Khuzama Data'}
+            {cleaning ? 'Removing…' : 'Remove Extra Account Data'}
           </button>
         </div>
       )}
@@ -733,8 +1197,12 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
             </button>
 
             {pages.map((p) => {
-              const count = campaigns.filter((c) => c.pageId === p.id).length;
+              const pCampaigns = campaigns.filter((c) => c.pageId === p.id);
+              const count = pCampaigns.length;
               const isSelected = activePage?.id === p.id;
+              const pLimit = p.spendingLimit && p.spendingLimit > 0 ? p.spendingLimit : 0;
+              const pSpent = pLimit > 0 ? pCampaigns.reduce((s, c) => s + Number(c.amountSpent || 0), 0) : 0;
+              const pLeft = pLimit - pSpent;
               return (
                 <button
                   key={p.id}
@@ -757,6 +1225,19 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                     <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate tabular-nums">
                       {p.clientName} · {count} campaign{count === 1 ? '' : 's'}
                     </div>
+                    {pLimit > 0 && (
+                      <div
+                        className={`text-[10px] font-medium font-mono truncate tabular-nums ${
+                          pLeft <= 0
+                            ? 'text-red-600 dark:text-red-400'
+                            : pLeft / pLimit <= 0.2
+                              ? 'text-amber-600 dark:text-amber-400'
+                              : 'text-emerald-700 dark:text-emerald-400'
+                        }`}
+                      >
+                        Limit {formatCurrency(pLimit)} · Left {formatCurrency(pLeft)}
+                      </div>
+                    )}
                   </div>
                 </button>
               );
@@ -795,14 +1276,24 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
               )}
 
               <div className="flex flex-wrap items-center gap-2.5">
-                {canShareLinks && pages.length >= 2 && (
+                {canShareLinks && (allDesignatedPages.length >= 2 || pages.length >= 2) && (
                   <button
                     type="button"
                     onClick={openMergeModal}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 dark:border-indigo-800/70 bg-indigo-50 dark:bg-indigo-950/60 px-3.5 py-2 text-xs font-semibold text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900/70 whitespace-nowrap transition-colors"
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 dark:border-indigo-800/70 bg-indigo-50 dark:bg-indigo-950/60 px-3.5 py-2 text-xs font-semibold text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900/70 whitespace-nowrap shrink-0 transition-colors"
                   >
                     <Layers className="h-3.5 w-3.5" />
                     Merge Pages &amp; Share Link
+                  </button>
+                )}
+                {activePage && canManageCampaigns && (
+                  <button
+                    type="button"
+                    onClick={() => openPageLimitModal(activePage)}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-violet-200 dark:border-violet-800/70 bg-violet-50 dark:bg-violet-950/60 px-3.5 py-2 text-xs font-semibold text-violet-700 dark:text-violet-300 hover:bg-violet-100 dark:hover:bg-violet-900/70 whitespace-nowrap shrink-0 transition-colors"
+                  >
+                    <SlidersHorizontal className="h-3.5 w-3.5" />
+                    {activePage.spendingLimit && activePage.spendingLimit > 0 ? 'Edit Limit' : 'Set Limit'}
                   </button>
                 )}
                 {activePage && canShareLinks && (
@@ -815,7 +1306,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                         clientName: activePage.clientName,
                       })
                     }
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 dark:border-blue-800/70 bg-blue-50 dark:bg-blue-950/60 px-3.5 py-2 text-xs font-semibold text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/70 whitespace-nowrap transition-colors"
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 dark:border-blue-800/70 bg-blue-50 dark:bg-blue-950/60 px-3.5 py-2 text-xs font-semibold text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/70 whitespace-nowrap shrink-0 transition-colors"
                   >
                     <Link2 className="h-3.5 w-3.5" />
                     Generate Report Link
@@ -828,7 +1319,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                       onClick={() => void handleSyncFromMeta(activePage)}
                       disabled={isSyncingAny}
                       title={`Pull latest campaigns for "${activePage.pageName}" only (low Meta API usage)`}
-                      className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50 dark:bg-emerald-950/50 px-3.5 py-2 text-xs font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 disabled:opacity-50 whitespace-nowrap transition-colors"
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50 dark:bg-emerald-950/50 px-3.5 py-2 text-xs font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 disabled:opacity-50 whitespace-nowrap shrink-0 transition-colors"
                     >
                       <RefreshCw className={`h-3.5 w-3.5 ${syncingScope === activePage.id ? 'animate-spin' : ''}`} />
                       {syncingScope === activePage.id ? 'Pulling Page…' : 'Pull Page Campaigns'}
@@ -838,8 +1329,8 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                       type="button"
                       onClick={() => void handleSyncFromMeta(null)}
                       disabled={isSyncingAny}
-                      title={`Pull all campaigns across all pages in ${KHUZAMA_CAMPAIGN_ACCOUNT_NAME}`}
-                      className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50 dark:bg-emerald-950/50 px-3.5 py-2 text-xs font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 disabled:opacity-50 whitespace-nowrap transition-colors"
+                      title={`Pull all campaigns across all pages in ${selectedCampaignAccount.accountName}`}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50 dark:bg-emerald-950/50 px-3.5 py-2 text-xs font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 disabled:opacity-50 whitespace-nowrap shrink-0 transition-colors"
                     >
                       <RefreshCw className={`h-3.5 w-3.5 ${syncingScope === 'ALL' ? 'animate-spin' : ''}`} />
                       {syncingScope === 'ALL' ? 'Pulling All…' : 'Pull All Campaigns'}
@@ -850,7 +1341,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                   <button
                     type="button"
                     onClick={openAddCampaignModal}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#1877F2] to-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:brightness-110 whitespace-nowrap transition-all"
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#1877F2] to-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:brightness-110 whitespace-nowrap shrink-0 transition-all"
                   >
                     <Plus className="h-3.5 w-3.5" />
                     Add Campaign
@@ -858,6 +1349,94 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                 )}
               </div>
             </div>
+
+            {/* Page Spending Limit Card (matches Ad Account Spending Limit view) */}
+            {activePage && activePage.spendingLimit && activePage.spendingLimit > 0 && (() => {
+              const limit = activePage.spendingLimit;
+              const spent = metrics.totalLifetimePageSpend;
+              const remaining = limit - spent;
+              const pct = limit > 0 ? Math.min(100, Math.max(0, (spent / limit) * 100)) : 0;
+              const remainingColor =
+                remaining <= 0
+                  ? 'text-red-600 dark:text-red-400'
+                  : remaining / limit <= 0.2
+                    ? 'text-amber-600 dark:text-amber-400'
+                    : 'text-emerald-700 dark:text-emerald-400';
+              const barColor =
+                remaining <= 0
+                  ? 'bg-red-500'
+                  : remaining / limit <= 0.2
+                    ? 'bg-amber-500'
+                    : 'bg-blue-600';
+
+              return (
+                <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 shadow-xs space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5">
+                      <Wallet className="h-4 w-4 text-blue-600 dark:text-blue-400 shrink-0" />
+                      <div>
+                        <div className="text-sm font-bold text-slate-900 dark:text-white">
+                          Page Spending Limit · {activePage.pageName}
+                        </div>
+                        {activePage.spendingLimitNotes && (
+                          <div className="text-xs text-slate-500 dark:text-slate-400">
+                            {activePage.spendingLimitNotes}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                    {canManageCampaigns && (
+                      <button
+                        type="button"
+                        onClick={() => openPageLimitModal(activePage)}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0 transition-colors"
+                      >
+                        <SlidersHorizontal className="h-3.5 w-3.5" />
+                        Edit Limit
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-3 text-sm">
+                    <div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">Spending Limit</div>
+                      <div className="mt-0.5 font-mono font-bold text-slate-900 dark:text-white tabular-nums">
+                        {formatCurrency(limit)}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">Amount Spent</div>
+                      <div className="mt-0.5 font-mono font-bold text-slate-900 dark:text-white tabular-nums">
+                        {formatCurrency(spent)}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">Remaining Limit</div>
+                      <div className={`mt-0.5 font-mono font-bold tabular-nums ${remainingColor}`}>
+                        {formatCurrency(remaining)}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="h-2 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+                      <div
+                        className={`h-full rounded-full transition-all ${barColor}`}
+                        style={{ width: `${pct}%` }}
+                      />
+                    </div>
+                    <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                      <span>{pct.toFixed(1)}% used</span>
+                      <span>
+                        {remaining <= 0
+                          ? 'Limit reached'
+                          : `${formatCurrency(remaining)} remaining`}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
 
             {/* Performance Overview (Mirrors Client Report metrics without profit/rates) */}
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3.5">
@@ -869,7 +1448,12 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                   subtext?: string;
                   tone?: 'blue' | 'violet';
                 }> = [
-                  { label: 'Amount Spent', value: formatCurrency(metrics.spent) },
+                  {
+                    label: listPeriod === 'all' ? 'Amount Spent' : `${listPeriodLabel} Spent`,
+                    value: formatCurrency(metrics.spent),
+                    subtext:
+                      listPeriod !== 'all' ? `Filtered · ${listPeriodLabel}` : undefined,
+                  },
                   { label: 'Spent This Month', value: formatCurrency(metrics.spentThisMonth), tone: 'blue' },
                   { label: 'Reach', value: formatCompact(metrics.reach) },
                   { label: 'Impressions', value: formatCompact(metrics.impressions) },
@@ -894,12 +1478,12 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                 if (isAdmin) {
                   kpiCards.push({
                     label: 'Outstanding Balance',
-                    value: khuzamaSummary
-                      ? formatCurrency(khuzamaSummary.outstandingBalance, khuzamaSummary.currency)
+                    value: activeAccountSummary
+                      ? formatCurrency(activeAccountSummary.outstandingBalance, activeAccountSummary.currency)
                       : loadingBalance
                         ? 'Loading…'
                         : '—',
-                    subtext: `${KHUZAMA_CAMPAIGN_ACCOUNT_NAME} · Admin only`,
+                    subtext: `${selectedCampaignAccount.accountName} · Admin only`,
                     tone: 'violet',
                   });
                 }
@@ -934,7 +1518,13 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                       {kpi.value}
                     </div>
                     {kpi.subtext && (
-                      <div className="mt-0.5 text-[11px] text-violet-600/80 dark:text-violet-400/80 truncate">
+                      <div
+                        className={`mt-0.5 text-[11px] truncate ${
+                          kpi.tone === 'violet'
+                            ? 'text-violet-600/80 dark:text-violet-400/80'
+                            : 'text-slate-500 dark:text-slate-400'
+                        }`}
+                      >
                         {kpi.subtext}
                       </div>
                     )}
@@ -945,53 +1535,109 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
 
             {/* Campaign Filter & Serial Cards (Full-Width PC & Mobile, Zero Sideways Scroll) */}
             <div className="space-y-3.5">
-              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 sm:px-5 py-3.5 shadow-xs flex flex-wrap items-center justify-between gap-3">
-                <div className="flex flex-wrap items-center gap-1 rounded-xl bg-slate-100 dark:bg-slate-800 p-1">
-                  {(['Active', 'All', 'Paused', 'Completed'] as const).map((st) => (
-                    <button
-                      key={st}
-                      type="button"
-                      onClick={() => setStatusFilter(st)}
-                      className={`rounded-lg px-2.5 sm:px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
-                        statusFilter === st
-                          ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
-                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                      }`}
-                    >
-                      {st} ({statusCounts[st]})
-                    </button>
-                  ))}
+              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 sm:px-5 py-3.5 shadow-xs space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-1 rounded-xl bg-slate-100 dark:bg-slate-800 p-1">
+                    {(['Active', 'All', 'Paused', 'Completed'] as const).map((st) => (
+                      <button
+                        key={st}
+                        type="button"
+                        onClick={() => setStatusFilter(st)}
+                        className={`rounded-lg px-2.5 sm:px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                          statusFilter === st
+                            ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
+                            : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                        }`}
+                      >
+                        {st} ({statusCounts[st]})
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                      {pageCampaigns.length} campaign{pageCampaigns.length === 1 ? '' : 's'} · Active first
+                    </span>
+                    {canManageCampaigns && (
+                      <button
+                        type="button"
+                        onClick={() => void handleSyncFromMeta(activePage)}
+                        disabled={isSyncingAny}
+                        title={
+                          activePage
+                            ? `Pull campaigns for "${activePage.pageName}" only`
+                            : `Pull all campaigns across ${selectedCampaignAccount.accountName}`
+                        }
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 dark:border-blue-800/70 bg-blue-50 dark:bg-blue-950/60 px-3 py-1.5 text-xs font-semibold text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/70 disabled:opacity-50 whitespace-nowrap shrink-0 transition-colors"
+                      >
+                        <RefreshCw
+                          className={`h-3.5 w-3.5 ${
+                            (activePage ? syncingScope === activePage.id : syncingScope === 'ALL') ? 'animate-spin' : ''
+                          }`}
+                        />
+                        {activePage
+                          ? syncingScope === activePage.id
+                            ? 'Pulling Page…'
+                            : `Pull "${activePage.pageName}"`
+                          : syncingScope === 'ALL'
+                            ? 'Pulling All…'
+                            : 'Pull All Campaigns'}
+                      </button>
+                    )}
+                  </div>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2.5">
-                  <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                    {pageCampaigns.length} campaign{pageCampaigns.length === 1 ? '' : 's'} · Active first
-                  </span>
-                  {canManageCampaigns && (
-                    <button
-                      type="button"
-                      onClick={() => void handleSyncFromMeta(activePage)}
-                      disabled={isSyncingAny}
-                      title={
-                        activePage
-                          ? `Pull campaigns for "${activePage.pageName}" only`
-                          : `Pull all campaigns across ${KHUZAMA_CAMPAIGN_ACCOUNT_NAME}`
-                      }
-                      className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 dark:border-blue-800/70 bg-blue-50 dark:bg-blue-950/60 px-3 py-1.5 text-xs font-semibold text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/70 disabled:opacity-50 whitespace-nowrap transition-colors"
-                    >
-                      <RefreshCw
-                        className={`h-3.5 w-3.5 ${
-                          (activePage ? syncingScope === activePage.id : syncingScope === 'ALL') ? 'animate-spin' : ''
+                {/* Date Spend Filter: All / Today / Yesterday / This Month / Any Single Day */}
+                <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-slate-100 dark:border-slate-800 pt-3">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 mr-1">
+                      Spend Date:
+                    </span>
+                    {(
+                      [
+                        { id: 'all', label: 'All Time' },
+                        { id: 'today', label: 'Today' },
+                        { id: 'yesterday', label: 'Yesterday' },
+                        { id: 'this_month', label: 'This Month' },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setListPeriod(opt.id)}
+                        className={`rounded-lg border px-2.5 py-1 text-xs font-semibold whitespace-nowrap transition-colors ${
+                          listPeriod === opt.id
+                            ? 'border-blue-600 dark:border-blue-500 bg-blue-600 text-white'
+                            : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700'
                         }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                    <div
+                      className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-0.5 transition-colors ${
+                        listPeriod === 'single_day'
+                          ? 'border-blue-600 dark:border-blue-500 bg-blue-50 dark:bg-blue-950/60'
+                          : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800'
+                      }`}
+                    >
+                      <Calendar className="h-3.5 w-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
+                      <input
+                        type="date"
+                        value={selectedDayDate}
+                        onChange={(e) => {
+                          setSelectedDayDate(e.target.value);
+                          setListPeriod(e.target.value ? 'single_day' : 'all');
+                        }}
+                        aria-label="Pick a specific day to view campaign spend"
+                        className="bg-transparent text-xs font-semibold text-slate-800 dark:text-slate-100 focus:outline-none py-0.5"
                       />
-                      {activePage
-                        ? syncingScope === activePage.id
-                          ? 'Pulling Page…'
-                          : `Pull "${activePage.pageName}"`
-                        : syncingScope === 'ALL'
-                          ? 'Pulling All…'
-                          : 'Pull All Campaigns'}
-                    </button>
+                    </div>
+                  </div>
+                  {listPeriod !== 'all' && (
+                    <span className="text-xs font-semibold text-blue-700 dark:text-blue-400 tabular-nums">
+                      {listPeriodLabel}: {formatCurrency(metrics.spent)} total
+                    </span>
                   )}
                 </div>
               </div>
@@ -1005,8 +1651,58 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                   {pageCampaigns.map((cmp) => {
                     const monthSpend = getCampaignMonthlySpend(cmp, currentMonthKey);
                     const resultMetric = resolveCampaignResultMetric(cmp);
+                    const filteredSeries = getFilteredSeriesForList(cmp);
+                    const isFiltered = listPeriod !== 'all' && filteredSeries !== null;
+                    const rowSpent = isFiltered
+                      ? filteredSeries.reduce((s, d) => s + Number(d.spend || 0), 0)
+                      : cmp.amountSpent;
+                    const rowResults = isFiltered
+                      ? filteredSeries.reduce((s, d) => s + resolveDailyPointResults(d, resultMetric.mode), 0)
+                      : resultMetric.resultCount;
+                    const rowCost =
+                      rowResults > 0 && rowSpent > 0
+                        ? rowSpent / rowResults
+                        : isFiltered
+                          ? 0
+                          : resultMetric.costValue;
+                    const rowReach = isFiltered
+                      ? filteredSeries.reduce((s, d) => s + Number(d.reach || 0), 0)
+                      : cmp.reach;
+                    const rowImpr = isFiltered
+                      ? filteredSeries.reduce((s, d) => s + Number(d.impressions || 0), 0)
+                      : cmp.impressions;
+                    const rowClicks = isFiltered
+                      ? filteredSeries.reduce((s, d) => s + Number(d.clicks || 0), 0)
+                      : cmp.clicks;
+                    const rowCtr = isFiltered
+                      ? rowImpr > 0
+                        ? (rowClicks / rowImpr) * 100
+                        : 0
+                      : cmp.ctr;
+                    const zeroPt: DailyPoint = {
+                      date: '',
+                      spend: 0,
+                      impressions: 0,
+                      reach: 0,
+                      clicks: 0,
+                      results: 0,
+                      linkClicks: 0,
+                      outboundClicks: 0,
+                      purchaseValue: 0,
+                      video3sViews: 0,
+                      videoThruPlays: 0,
+                    };
                     const salesMetrics =
-                      resultMetric.mode === 'order' ? computeWebsiteSalesMetrics(cmp) : null;
+                      resultMetric.mode === 'order'
+                        ? computeWebsiteSalesMetrics(
+                            cmp,
+                            isFiltered
+                              ? filteredSeries.length > 0
+                                ? filteredSeries
+                                : [zeroPt]
+                              : null
+                          )
+                        : null;
                     const statusColorCls =
                       cmp.status === 'Active'
                         ? 'text-emerald-700 dark:text-emerald-400'
@@ -1101,14 +1797,16 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                         {/* Core Metrics Grid (Serial Full-Width Fit) */}
                         <div className="mt-3.5 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 border-t border-slate-100 dark:border-slate-800 pt-3">
                           <div className="min-w-0">
-                            <div className="text-[10px] uppercase tracking-wide text-slate-400 dark:text-slate-500">
-                              Spent
+                            <div className="text-[10px] uppercase tracking-wide text-slate-400 dark:text-slate-500 truncate">
+                              {isFiltered ? listPeriodLabel : 'Spent'}
                             </div>
                             <div className="mt-0.5 text-xs sm:text-sm font-bold font-mono text-slate-900 dark:text-white tabular-nums">
-                              {formatCurrency(cmp.amountSpent)}
+                              {formatCurrency(rowSpent)}
                             </div>
                             <div className="text-[11px] font-medium font-mono text-blue-700 dark:text-blue-400 tabular-nums">
-                              Mo: {formatCurrency(monthSpend)}
+                              {isFiltered
+                                ? `Life: ${formatCurrency(cmp.amountSpent)}`
+                                : `Mo: ${formatCurrency(monthSpend)}`}
                             </div>
                           </div>
 
@@ -1117,7 +1815,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                               {resultMetric.resultLabel}
                             </div>
                             <div className="mt-0.5 text-xs sm:text-sm font-bold font-mono text-blue-700 dark:text-blue-400 tabular-nums">
-                              {formatNumber(resultMetric.resultCount)}
+                              {formatNumber(rowResults)}
                             </div>
                           </div>
 
@@ -1126,7 +1824,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                               {resultMetric.costLabel}
                             </div>
                             <div className="mt-0.5 text-xs sm:text-sm font-bold font-mono text-slate-900 dark:text-white tabular-nums">
-                              {formatCurrency(resultMetric.costValue)}
+                              {formatCurrency(rowCost)}
                             </div>
                           </div>
 
@@ -1135,7 +1833,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                               Reach
                             </div>
                             <div className="mt-0.5 text-xs sm:text-sm font-bold font-mono text-slate-900 dark:text-white tabular-nums">
-                              {formatCompact(cmp.reach)}
+                              {formatCompact(rowReach)}
                             </div>
                           </div>
 
@@ -1144,12 +1842,12 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                               Impressions
                             </div>
                             <div className="mt-0.5 text-xs sm:text-sm font-bold font-mono text-slate-900 dark:text-white tabular-nums">
-                              {formatCompact(cmp.impressions)}
+                              {formatCompact(rowImpr)}
                             </div>
                             <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums truncate">
                               {salesMetrics
                                 ? `${formatCompact(salesMetrics.displayOutboundClicks)} outbound`
-                                : `${cmp.ctr.toFixed(2)}% CTR`}
+                                : `${rowCtr.toFixed(2)}% CTR`}
                             </div>
                           </div>
 
@@ -1996,8 +2694,13 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                 Select Pages to Include ({mergeSelectedIds.length} selected)
               </div>
               <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
-                {pages.map((pg) => {
+                {(allDesignatedPages.length > 0 ? allDesignatedPages : pages).map((pg) => {
                   const checked = mergeSelectedIds.includes(pg.id);
+                  const pgAcctId = normalizeMetaAccountId(pg.designatedAccountId || '');
+                  const pgAcctLabel =
+                    campaignAccounts.length > 1 && pgAcctId
+                      ? campaignAccounts.find((a) => a.numericId === pgAcctId)?.accountName
+                      : undefined;
                   return (
                     <label
                       key={pg.id}
@@ -2009,13 +2712,20 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                     >
                       <span className="flex items-center gap-2 min-w-0">
                         <PageAvatar pageName={pg.pageName} metaPageId={pg.metaPageId} imageUrl={pg.profileImageUrl} size="sm" />
-                        <span className="font-semibold text-slate-900 dark:text-white truncate">{pg.pageName}</span>
+                        <span className="min-w-0">
+                          <span className="block font-semibold text-slate-900 dark:text-white truncate">{pg.pageName}</span>
+                          {pgAcctLabel && (
+                            <span className="block text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                              {pgAcctLabel}
+                            </span>
+                          )}
+                        </span>
                       </span>
                       <input
                         type="checkbox"
                         checked={checked}
                         onChange={() => toggleMergePage(pg.id)}
-                        className="h-4 w-4 accent-blue-600"
+                        className="h-4 w-4 accent-blue-600 shrink-0"
                       />
                     </label>
                   );
@@ -2100,11 +2810,362 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
         linkType="campaign_report"
         targetId={shareConfig?.targetId || ''}
         mergedPageIds={shareConfig?.mergedPageIds}
-        pages={pages}
+        pages={allDesignatedPages.length > 0 ? allDesignatedPages : pages}
         targetName={shareConfig?.targetName || ''}
         clientName={shareConfig?.clientName || ''}
         existingLinks={sharedLinks}
       />
+
+      {/* Add Campaign Account Modal (Auto-loads from Meta API by Ad Account ID) */}
+      {showAddAccount && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-4"
+          onClick={() => !addAccountSaving && setShowAddAccount(false)}
+        >
+          <form
+            onSubmit={handleConfirmAddAccount}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-2xl space-y-4 max-h-[90vh] overflow-y-auto"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-lg font-bold text-slate-900 dark:text-white">Add Campaign Ad Account</h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Enter a Meta Ad Account ID to load its balance &amp; campaigns automatically.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowAddAccount(false)}
+                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                aria-label="Close add account modal"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                Meta Ad Account ID
+              </label>
+              <input
+                type="text"
+                value={addAccountIdInput}
+                onChange={(e) => setAddAccountIdInput(e.target.value)}
+                placeholder="e.g. 1033298969800645 or act_1033298969800645"
+                className={`${inputCls} font-mono`}
+                autoFocus
+              />
+            </div>
+
+            {addAccountLoading && (
+              <div className="flex items-center gap-2 rounded-xl border border-blue-200 dark:border-blue-900/60 bg-blue-50/70 dark:bg-blue-950/40 px-3.5 py-2.5 text-xs text-blue-700 dark:text-blue-300">
+                <Loader2 className="h-4 w-4 animate-spin shrink-0" />
+                <span>Loading Ad Account details from Meta API…</span>
+              </div>
+            )}
+
+            {addAccountError && (
+              <div className="flex items-start gap-2 rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 px-3.5 py-2.5 text-xs text-red-700 dark:text-red-300">
+                <ShieldAlert className="h-4 w-4 shrink-0 mt-0.5" />
+                <span>{addAccountError}</span>
+              </div>
+            )}
+
+            {addAccountPreview && !addAccountLoading && (
+              <div className="rounded-xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/60 dark:bg-emerald-950/30 p-3.5 space-y-2">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-sm font-bold text-slate-900 dark:text-white truncate">
+                      {addAccountPreview.accountName}
+                    </div>
+                    <div className="text-[11px] font-mono text-slate-600 dark:text-slate-400">
+                      {normalizeMetaAccountId(addAccountPreview.metaAccountId)} · {addAccountPreview.status} · {addAccountPreview.currency}
+                    </div>
+                  </div>
+                </div>
+                <div className="grid grid-cols-3 gap-2 border-t border-emerald-200/70 dark:border-emerald-900/50 pt-2 text-xs">
+                  <div>
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400">Outstanding</div>
+                    <div className="font-mono font-bold text-violet-700 dark:text-violet-300 tabular-nums">
+                      {formatCurrency(addAccountPreview.outstandingBalance, addAccountPreview.currency)}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400">Spent</div>
+                    <div className="font-mono font-bold text-slate-900 dark:text-white tabular-nums">
+                      {formatCurrency(addAccountPreview.amountSpent, addAccountPreview.currency)}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400">Spend Cap</div>
+                    <div className="font-mono font-bold text-slate-900 dark:text-white tabular-nums">
+                      {addAccountPreview.spendingLimit > 0
+                        ? formatCurrency(addAccountPreview.spendingLimit, addAccountPreview.currency)
+                        : 'No Cap'}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {(() => {
+              const pickable = rawAccountsList.filter((a) => {
+                const norm = normalizeMetaAccountId(a.metaAccountId);
+                return norm && !a.isDesignatedCampaignAccount && norm !== KHUZAMA_CAMPAIGN_ACCOUNT_ID;
+              });
+              if (pickable.length === 0) return null;
+              return (
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                    Or pick from existing Ad Accounts
+                  </div>
+                  <div className="max-h-36 overflow-y-auto space-y-1 pr-1">
+                    {pickable.map((acc) => {
+                      const norm = normalizeMetaAccountId(acc.metaAccountId);
+                      return (
+                        <button
+                          key={acc.id}
+                          type="button"
+                          onClick={() => setAddAccountIdInput(norm)}
+                          className="w-full flex items-center justify-between gap-2 rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-left text-xs hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
+                        >
+                          <span className="font-semibold text-slate-800 dark:text-slate-200 truncate">
+                            {acc.accountName}
+                          </span>
+                          <span className="font-mono text-[11px] text-blue-700 dark:text-blue-400 shrink-0">
+                            {norm}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })()}
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowAddAccount(false)}
+                className="rounded-xl border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={addAccountSaving || addAccountLoading || !/^\d{6,24}$/.test(normalizeMetaAccountId(addAccountIdInput))}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+              >
+                {addAccountSaving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                {addAccountSaving ? 'Adding…' : 'Add & Load Campaigns'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Set / Edit Page Spending Limit Modal */}
+      {limitModalPage && (() => {
+        const currentLimit =
+          limitModalPage.spendingLimit && limitModalPage.spendingLimit > 0 ? limitModalPage.spendingLimit : 0;
+        const pageLifetimeSpent = rawCampaignsList
+          .filter((c) => c.pageId === limitModalPage.id)
+          .reduce((s, c) => s + Math.max(0, Number(c.amountSpent || 0)), 0);
+        const parsedAmt = Number(limitAmountInput || 0);
+        const previewLimit = Number.isFinite(parsedAmt) && parsedAmt >= 0
+          ? limitMode === 'absolute'
+            ? parsedAmt
+            : limitAction === 'Increase'
+              ? currentLimit + parsedAmt
+              : Math.max(0, currentLimit - parsedAmt)
+          : currentLimit;
+        const previewRemaining = previewLimit - pageLifetimeSpent;
+
+        return (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-4"
+            onClick={() => !limitBusy && setLimitModalPage(null)}
+          >
+            <form
+              onSubmit={handleSavePageLimit}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-2xl space-y-4"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <h3 className="text-lg font-bold text-slate-900 dark:text-white">Page Spending Limit</h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    {limitModalPage.pageName} · Spent so far: {formatCurrency(pageLifetimeSpent)}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setLimitModalPage(null)}
+                  className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  aria-label="Close spending limit modal"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 gap-1 rounded-xl bg-slate-100 dark:bg-slate-800 p-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLimitMode('absolute');
+                    setLimitAmountInput(currentLimit > 0 ? String(currentLimit) : '');
+                  }}
+                  className={`rounded-lg py-1.5 text-xs font-semibold transition-colors ${
+                    limitMode === 'absolute'
+                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  Set Total Limit
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLimitMode('delta');
+                    setLimitAmountInput('');
+                  }}
+                  className={`rounded-lg py-1.5 text-xs font-semibold transition-colors ${
+                    limitMode === 'delta'
+                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  Adjust (+/-)
+                </button>
+              </div>
+
+              {limitMode === 'delta' && (
+                <div className="grid grid-cols-2 gap-2">
+                  {(['Increase', 'Decrease'] as const).map((act) => (
+                    <button
+                      key={act}
+                      type="button"
+                      onClick={() => setLimitAction(act)}
+                      className={`rounded-xl border py-2 text-xs font-semibold transition-colors ${
+                        limitAction === act
+                          ? act === 'Increase'
+                            ? 'border-emerald-600 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300'
+                            : 'border-red-600 bg-red-50 dark:bg-red-950/50 text-red-700 dark:text-red-300'
+                          : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400'
+                      }`}
+                    >
+                      {act === 'Increase' ? '+ Increase' : '− Decrease'}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  {limitMode === 'absolute' ? 'Total Spending Limit (USD)' : `${limitAction} Amount (USD)`}
+                </label>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  required
+                  value={limitAmountInput}
+                  onChange={(e) => setLimitAmountInput(e.target.value)}
+                  placeholder="e.g. 500"
+                  className={`${inputCls} font-mono`}
+                  autoFocus
+                />
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  {[50, 100, 250, 500, 1000].map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setLimitAmountInput(String(preset))}
+                      className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2.5 py-1 text-[11px] font-mono font-semibold text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700"
+                    >
+                      ${preset}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 p-3 text-xs">
+                <div>
+                  <div className="text-[10px] text-slate-500 dark:text-slate-400">New Limit</div>
+                  <div className="font-mono font-bold text-slate-900 dark:text-white tabular-nums">
+                    {formatCurrency(previewLimit)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[10px] text-slate-500 dark:text-slate-400">Spent</div>
+                  <div className="font-mono font-bold text-slate-900 dark:text-white tabular-nums">
+                    {formatCurrency(pageLifetimeSpent)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[10px] text-slate-500 dark:text-slate-400">Remaining</div>
+                  <div
+                    className={`font-mono font-bold tabular-nums ${
+                      previewRemaining <= 0
+                        ? 'text-red-600 dark:text-red-400'
+                        : 'text-emerald-700 dark:text-emerald-400'
+                    }`}
+                  >
+                    {formatCurrency(previewRemaining)}
+                  </div>
+                </div>
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  Notes (Optional)
+                </label>
+                <input
+                  type="text"
+                  maxLength={500}
+                  value={limitNoteInput}
+                  onChange={(e) => setLimitNoteInput(e.target.value)}
+                  placeholder="e.g. Paid $500 advance via bKash"
+                  className={inputCls}
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+                {currentLimit > 0 ? (
+                  <button
+                    type="button"
+                    disabled={limitBusy}
+                    onClick={() => void handleRemovePageLimit()}
+                    className="rounded-xl border border-red-200 dark:border-red-900/60 px-3 py-2 text-xs font-semibold text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 disabled:opacity-50"
+                  >
+                    Remove Limit
+                  </button>
+                ) : (
+                  <span />
+                )}
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setLimitModalPage(null)}
+                    className="rounded-xl border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={limitBusy}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+                  >
+                    {limitBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                    {limitBusy ? 'Saving…' : 'Save Limit'}
+                  </button>
+                </div>
+              </div>
+            </form>
+          </div>
+        );
+      })()}
     </div>
   );
 };

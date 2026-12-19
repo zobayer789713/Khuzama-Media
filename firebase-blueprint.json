@@ -119,6 +119,8 @@
         "clientId": { "type": "string", "maxLength": 128 },
         "clientName": { "type": "string", "maxLength": 140 },
         "designatedAccountId": { "type": "string", "maxLength": 128 },
+        "spendingLimit": { "type": "number" },
+        "spendingLimitNotes": { "type": "string", "maxLength": 500 },
         "notes": { "type": "string", "maxLength": 1000 },
         "lastSyncedAt": { "type": "string", "format": "date-time" },
         "createdAt": { "type": "string", "format": "date-time" },

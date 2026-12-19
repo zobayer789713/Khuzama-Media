@@ -310,14 +310,16 @@ service cloud.firestore {
         return d.keys().hasAll(['id', 'pageName', 'clientName', 'createdAt', 'updatedAt']) &&
           d.keys().hasOnly([
             'id', 'metaPageId', 'pageName', 'profileImageUrl', 'clientId',
-            'clientName', 'designatedAccountId', 'notes', 'lastSyncedAt',
-            'createdAt', 'updatedAt'
+            'clientName', 'designatedAccountId', 'spendingLimit', 'spendingLimitNotes',
+            'notes', 'lastSyncedAt', 'createdAt', 'updatedAt'
           ]) &&
           d.id == pageId && optStr(d, 'metaPageId', 80) &&
           d.pageName is string && d.pageName.size() >= 1 && d.pageName.size() <= 160 &&
           optStr(d, 'profileImageUrl', 500) && optStr(d, 'clientId', 128) &&
           d.clientName is string && d.clientName.size() >= 1 && d.clientName.size() <= 140 &&
-          optStr(d, 'designatedAccountId', 128) && optStr(d, 'notes', 1000) &&
+          optStr(d, 'designatedAccountId', 128) &&
+          optNum(d, 'spendingLimit') && optStr(d, 'spendingLimitNotes', 500) &&
+          optStr(d, 'notes', 1000) &&
           (!('lastSyncedAt' in d) || d.lastSyncedAt == null || d.lastSyncedAt is timestamp) &&
           d.createdAt is timestamp && d.updatedAt is timestamp;
       }
