@@ -20,6 +20,8 @@ interface ShareLinkModalProps {
   pages?: FacebookPage[];
   targetName: string;
   clientName?: string;
+  initialSpendingLimit?: number | null;
+  initialSpendingLimitNotes?: string;
   existingLinks: SharedLink[];
 }
 
@@ -32,6 +34,8 @@ export const ShareLinkModal: React.FC<ShareLinkModalProps> = ({
   pages = [],
   targetName,
   clientName,
+  initialSpendingLimit,
+  initialSpendingLimitNotes,
   existingLinks,
 }) => {
   const [expiryDate, setExpiryDate] = useState('');
@@ -102,6 +106,9 @@ export const ShareLinkModal: React.FC<ShareLinkModalProps> = ({
         mergedPageIds: isMergedRequest ? mergedPageIds : undefined,
         targetName,
         clientName,
+        ...(isMergedRequest && initialSpendingLimit && initialSpendingLimit > 0
+          ? { spendingLimit: initialSpendingLimit, spendingLimitNotes: initialSpendingLimitNotes }
+          : {}),
         expiresAt,
       });
       setExpiryDate('');

@@ -2476,6 +2476,19 @@ async function startServer() {
             };
           });
 
+          const rootSpendingLimitRaw =
+            payloadFields.spendingLimit?.doubleValue ??
+            (payloadFields.spendingLimit?.integerValue !== undefined
+              ? Number(payloadFields.spendingLimit.integerValue)
+              : undefined);
+          const rootSpendingLimit =
+            typeof rootSpendingLimitRaw === 'number' &&
+            Number.isFinite(rootSpendingLimitRaw) &&
+            rootSpendingLimitRaw > 0
+              ? rootSpendingLimitRaw
+              : undefined;
+          const rootSpendingLimitNotes = readFsString(payloadFields.spendingLimitNotes);
+
           const flattened = pageGroups.flatMap((g) => g.campaigns).slice(0, 200);
           const resultPayload = {
             ok: true,
@@ -2483,6 +2496,8 @@ async function startServer() {
             campaignsSynced: true,
             linkType: 'campaign_report',
             syncedAt,
+            ...(rootSpendingLimit !== undefined ? { spendingLimit: rootSpendingLimit } : {}),
+            ...(rootSpendingLimitNotes ? { spendingLimitNotes: rootSpendingLimitNotes } : {}),
             pageGroups,
             campaigns: flattened,
           };
@@ -2502,12 +2517,25 @@ async function startServer() {
               })
             : allCampaigns;
 
+        const singleLimitRaw =
+          payloadFields.spendingLimit?.doubleValue ??
+          (payloadFields.spendingLimit?.integerValue !== undefined
+            ? Number(payloadFields.spendingLimit.integerValue)
+            : undefined);
+        const singleLimit =
+          typeof singleLimitRaw === 'number' && Number.isFinite(singleLimitRaw) && singleLimitRaw > 0
+            ? singleLimitRaw
+            : undefined;
+        const singleLimitNotes = readFsString(payloadFields.spendingLimitNotes);
+
         const resultPayload = {
           ok: true,
           configured: true,
           campaignsSynced: true,
           linkType: 'campaign_report',
           syncedAt,
+          ...(singleLimit !== undefined ? { spendingLimit: singleLimit } : {}),
+          ...(singleLimitNotes ? { spendingLimitNotes: singleLimitNotes } : {}),
           campaigns: pageCampaigns.slice(0, 80).map((c) => ({
             ...c,
             dailySeries: c.dailySeries.slice(-60),

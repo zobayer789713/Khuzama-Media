@@ -4,7 +4,10 @@ import {
   ArrowUp,
   BarChart2,
   Calendar,
+  Check,
   ChevronRight,
+  Copy,
+  ExternalLink,
   Facebook,
   Layers,
   Link2,
@@ -23,6 +26,7 @@ import {
   createCampaign,
   createFacebookPage,
   deleteCampaign,
+  deleteShareLink,
   fetchMetaAccountSummaryApi,
   fetchMetaCampaignInsightsApi,
   formatFirestoreActionError,
@@ -34,6 +38,7 @@ import {
   updateAdAccountDetails,
   updateCampaignStatus,
   updateFacebookPageSpendingLimit,
+  updateMergedLinkSpendingLimit,
   type MetaAccountBillingSummary,
 } from '../services/firestoreService';
 import { PageAvatar } from './PageAvatar';
@@ -68,6 +73,7 @@ import {
   setPageLastAutoPullAt,
 } from '../lib/autoSync';
 import {
+  buildShareUrl,
   formatCompact,
   formatCurrency,
   formatDateShort,
@@ -253,12 +259,19 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
   const [addAccountError, setAddAccountError] = useState<string | null>(null);
   const [addAccountSaving, setAddAccountSaving] = useState(false);
 
-  const [limitModalPage, setLimitModalPage] = useState<FacebookPage | null>(null);
+  const [limitModalTarget, setLimitModalTarget] = useState<
+    | { kind: 'page'; page: FacebookPage }
+    | { kind: 'merged'; link: SharedLink; spent: number; label: string }
+    | null
+  >(null);
   const [limitMode, setLimitMode] = useState<'absolute' | 'delta'>('absolute');
   const [limitAction, setLimitAction] = useState<'Increase' | 'Decrease'>('Increase');
   const [limitAmountInput, setLimitAmountInput] = useState('');
   const [limitNoteInput, setLimitNoteInput] = useState('');
   const [limitBusy, setLimitBusy] = useState(false);
+
+  const [selectedMergedLinkId, setSelectedMergedLinkId] = useState<string>('');
+  const [copiedMergedToken, setCopiedMergedToken] = useState<string | null>(null);
 
   const [showAddPage, setShowAddPage] = useState(false);
   const [showAddCampaign, setShowAddCampaign] = useState(false);
@@ -267,10 +280,14 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
     targetName: string;
     clientName: string;
     mergedPageIds?: string[];
+    initialSpendingLimit?: number | null;
+    initialSpendingLimitNotes?: string;
   } | null>(null);
   const [showMergeModal, setShowMergeModal] = useState(false);
   const [mergeSelectedIds, setMergeSelectedIds] = useState<string[]>([]);
   const [mergeClientLabel, setMergeClientLabel] = useState('');
+  const [mergeInitialLimit, setMergeInitialLimit] = useState('');
+  const [mergeInitialLimitNotes, setMergeInitialLimitNotes] = useState('');
   const [selectedCampaign, setSelectedCampaign] = useState<Campaign | null>(null);
 
   // Campaign detail date filter
@@ -341,8 +358,28 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
     }
   }, [initialPageId, rawPagesList, campaignAccounts]);
 
+  const mergedLinks = useMemo(
+    () =>
+      sharedLinks.filter(
+        (l) =>
+          l.linkType === 'campaign_report' &&
+          Array.isArray(l.mergedPageIds) &&
+          l.mergedPageIds.length >= 2
+      ),
+    [sharedLinks]
+  );
+
+  const activeMergedLink = useMemo(() => {
+    if (mergedLinks.length === 0) return null;
+    return mergedLinks.find((l) => l.id === selectedMergedLinkId) || mergedLinks[0];
+  }, [mergedLinks, selectedMergedLinkId]);
+
   useEffect(() => {
-    if (selectedPageId !== '__ALL__' && !pages.some((p) => p.id === selectedPageId)) {
+    if (
+      selectedPageId !== '__ALL__' &&
+      selectedPageId !== '__MERGED__' &&
+      !pages.some((p) => p.id === selectedPageId)
+    ) {
       setSelectedPageId('__ALL__');
     }
   }, [pages, selectedPageId]);
@@ -421,8 +458,9 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
     return { extraCampaigns, extraPages };
   }, [rawCampaignsList, rawPagesList, designatedAccountIds]);
 
-  const isAllPagesView = selectedPageId === '__ALL__' || pages.length === 0;
-  const activePage = isAllPagesView ? null : pages.find((p) => p.id === selectedPageId) || null;
+  const isMergedPagesView = selectedPageId === '__MERGED__';
+  const isAllPagesView = !isMergedPagesView && (selectedPageId === '__ALL__' || pages.length === 0);
+  const activePage = isAllPagesView || isMergedPagesView ? null : pages.find((p) => p.id === selectedPageId) || null;
 
   const openAddCampaignModal = () => {
     const targetPage = activePage || pages[0] || null;
@@ -441,6 +479,8 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
       : pool.slice(0, 2).map((p) => p.id);
     setMergeSelectedIds(initial);
     setMergeClientLabel(activePage?.clientName || '');
+    setMergeInitialLimit('');
+    setMergeInitialLimitNotes('');
     setShowMergeModal(true);
   };
 
@@ -469,21 +509,48 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
     const orderedPages = mergeSelectedIds.map((id) => pageMap.get(id)).filter((p): p is FacebookPage => Boolean(p));
     const joinedNames = orderedPages.map((p) => p.pageName).join(' + ');
     const resolvedClient = mergeClientLabel.trim() || orderedPages[0]?.clientName || joinedNames;
+    const parsedLimit = Number(mergeInitialLimit);
+    const initialSpendingLimit =
+      mergeInitialLimit.trim() !== '' && Number.isFinite(parsedLimit) && parsedLimit > 0
+        ? Number(parsedLimit.toFixed(2))
+        : null;
+    const initialSpendingLimitNotes = mergeInitialLimitNotes.trim();
     setShowMergeModal(false);
     setShareConfig({
       targetId: mergeSelectedIds[0],
       targetName: joinedNames,
       clientName: resolvedClient,
       mergedPageIds: mergeSelectedIds,
+      initialSpendingLimit,
+      initialSpendingLimitNotes,
     });
   };
 
   const pageAllCampaigns = useMemo(() => {
+    if (isMergedPagesView) {
+      if (!activeMergedLink || !Array.isArray(activeMergedLink.mergedPageIds)) return [];
+      const idSet = new Set(activeMergedLink.mergedPageIds);
+      const dedup = new Map<string, Campaign>();
+      for (const c of rawCampaignsList) {
+        if (idSet.has(c.pageId) && !dedup.has(c.id)) dedup.set(c.id, c);
+      }
+      return sortCampaignsByPriority(Array.from(dedup.values()));
+    }
     return campaigns.filter((c) => {
       if (activePage && c.pageId !== activePage.id) return false;
       return true;
     });
-  }, [campaigns, activePage]);
+  }, [isMergedPagesView, activeMergedLink, rawCampaignsList, campaigns, activePage]);
+
+  const activePageLifetimeSpent = useMemo(() => {
+    if (isMergedPagesView) {
+      return pageAllCampaigns.reduce((s, c) => s + Math.max(0, Number(c.amountSpent || 0)), 0);
+    }
+    if (!activePage) return 0;
+    return rawCampaignsList
+      .filter((c) => c.pageId === activePage.id)
+      .reduce((s, c) => s + Math.max(0, Number(c.amountSpent || 0)), 0);
+  }, [isMergedPagesView, pageAllCampaigns, activePage, rawCampaignsList]);
 
   // Filter + Sort Active campaigns at top, Completed campaigns at bottom
   const pageCampaigns = useMemo(() => {
@@ -787,18 +854,30 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
   };
 
   const openPageLimitModal = (page: FacebookPage) => {
-    setLimitModalPage(page);
+    setLimitModalTarget({ kind: 'page', page });
     setLimitMode('absolute');
     setLimitAction('Increase');
     setLimitAmountInput(page.spendingLimit && page.spendingLimit > 0 ? String(page.spendingLimit) : '');
     setLimitNoteInput(page.spendingLimitNotes || '');
   };
 
-  const handleSavePageLimit = async (e: React.FormEvent) => {
+  const openMergedLimitModal = (link: SharedLink, spent: number) => {
+    const label = link.clientName || link.targetName;
+    setLimitModalTarget({ kind: 'merged', link, spent, label });
+    setLimitMode('absolute');
+    setLimitAction('Increase');
+    setLimitAmountInput(link.spendingLimit && link.spendingLimit > 0 ? String(link.spendingLimit) : '');
+    setLimitNoteInput(link.spendingLimitNotes || '');
+  };
+
+  const handleSaveLimit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!limitModalPage) return;
-    const currentLimit =
-      limitModalPage.spendingLimit && limitModalPage.spendingLimit > 0 ? limitModalPage.spendingLimit : 0;
+    if (!limitModalTarget) return;
+    const currentRaw =
+      limitModalTarget.kind === 'page'
+        ? limitModalTarget.page.spendingLimit
+        : limitModalTarget.link.spendingLimit;
+    const currentLimit = currentRaw && currentRaw > 0 ? currentRaw : 0;
     const parsed = Number(limitAmountInput);
     if (!Number.isFinite(parsed) || parsed < 0) {
       setBannerError('Please enter a valid spending limit amount.');
@@ -814,40 +893,80 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
     setLimitBusy(true);
     setBannerError(null);
     try {
-      await updateFacebookPageSpendingLimit({
-        page: limitModalPage,
-        spendingLimit: nextLimit > 0 ? Number(nextLimit.toFixed(2)) : null,
-        notes: limitNoteInput,
-      });
-      setBannerSuccess(
-        nextLimit > 0
-          ? `Spending limit for "${limitModalPage.pageName}" set to ${formatCurrency(nextLimit, 'USD')}.`
-          : `Spending limit removed for "${limitModalPage.pageName}".`
-      );
-      setLimitModalPage(null);
+      if (limitModalTarget.kind === 'page') {
+        await updateFacebookPageSpendingLimit({
+          page: limitModalTarget.page,
+          spendingLimit: nextLimit > 0 ? Number(nextLimit.toFixed(2)) : null,
+          notes: limitNoteInput,
+        });
+        setBannerSuccess(
+          nextLimit > 0
+            ? `Spending limit for "${limitModalTarget.page.pageName}" set to ${formatCurrency(nextLimit, 'USD')}.`
+            : `Spending limit removed for "${limitModalTarget.page.pageName}".`
+        );
+      } else {
+        await updateMergedLinkSpendingLimit({
+          link: limitModalTarget.link,
+          spendingLimit: nextLimit > 0 ? Number(nextLimit.toFixed(2)) : null,
+          notes: limitNoteInput,
+        });
+        setBannerSuccess(
+          nextLimit > 0
+            ? `Combined spending limit for "${limitModalTarget.label}" set to ${formatCurrency(nextLimit, 'USD')}.`
+            : `Combined spending limit removed for "${limitModalTarget.label}".`
+        );
+      }
+      setLimitModalTarget(null);
     } catch (err: any) {
-      setBannerError(formatFirestoreActionError(err, 'Failed to update page spending limit.'));
+      setBannerError(formatFirestoreActionError(err, 'Failed to update spending limit.'));
     } finally {
       setLimitBusy(false);
     }
   };
 
-  const handleRemovePageLimit = async () => {
-    if (!limitModalPage) return;
+  const handleRemoveLimit = async () => {
+    if (!limitModalTarget) return;
     setLimitBusy(true);
     setBannerError(null);
     try {
-      await updateFacebookPageSpendingLimit({
-        page: limitModalPage,
-        spendingLimit: null,
-        notes: '',
-      });
-      setBannerSuccess(`Spending limit removed for "${limitModalPage.pageName}".`);
-      setLimitModalPage(null);
+      if (limitModalTarget.kind === 'page') {
+        await updateFacebookPageSpendingLimit({
+          page: limitModalTarget.page,
+          spendingLimit: null,
+          notes: '',
+        });
+        setBannerSuccess(`Spending limit removed for "${limitModalTarget.page.pageName}".`);
+      } else {
+        await updateMergedLinkSpendingLimit({
+          link: limitModalTarget.link,
+          spendingLimit: null,
+          notes: '',
+        });
+        setBannerSuccess(`Combined spending limit removed for "${limitModalTarget.label}".`);
+      }
+      setLimitModalTarget(null);
     } catch (err: any) {
-      setBannerError(formatFirestoreActionError(err, 'Failed to remove page spending limit.'));
+      setBannerError(formatFirestoreActionError(err, 'Failed to remove spending limit.'));
     } finally {
       setLimitBusy(false);
+    }
+  };
+
+  const handleCopyMergedUrl = async (token: string) => {
+    await navigator.clipboard.writeText(buildShareUrl(token));
+    setCopiedMergedToken(token);
+    setTimeout(() => setCopiedMergedToken(null), 2000);
+  };
+
+  const handleDeleteMergedLink = async (link: SharedLink) => {
+    if (!window.confirm(`Delete merged report "${link.clientName || link.targetName}" and revoke its client link?`)) {
+      return;
+    }
+    try {
+      await deleteShareLink(link);
+      setBannerSuccess(`Deleted merged report "${link.clientName || link.targetName}".`);
+    } catch (err: any) {
+      setBannerError(formatFirestoreActionError(err, 'Failed to delete merged report.'));
     }
   };
 
@@ -1197,11 +1316,11 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
             </button>
 
             {pages.map((p) => {
-              const pCampaigns = campaigns.filter((c) => c.pageId === p.id);
+              const pCampaigns = rawCampaignsList.filter((c) => c.pageId === p.id);
               const count = pCampaigns.length;
               const isSelected = activePage?.id === p.id;
               const pLimit = p.spendingLimit && p.spendingLimit > 0 ? p.spendingLimit : 0;
-              const pSpent = pLimit > 0 ? pCampaigns.reduce((s, c) => s + Number(c.amountSpent || 0), 0) : 0;
+              const pSpent = pLimit > 0 ? pCampaigns.reduce((s, c) => s + Math.max(0, Number(c.amountSpent || 0)), 0) : 0;
               const pLeft = pLimit - pSpent;
               return (
                 <button
@@ -1242,12 +1361,145 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                 </button>
               );
             })}
+
+            {/* Merged Pages Tab right next to Page Tabs */}
+            <button
+              type="button"
+              onClick={() => setSelectedPageId('__MERGED__')}
+              className={`flex items-center gap-2.5 rounded-2xl border px-3.5 py-2 text-left transition-all max-w-full ${
+                isMergedPagesView
+                  ? 'border-indigo-600 dark:border-indigo-500 bg-white dark:bg-slate-900 shadow-sm ring-1 ring-indigo-600 dark:ring-indigo-500'
+                  : 'border-indigo-200/80 dark:border-indigo-900/60 bg-indigo-50/60 dark:bg-indigo-950/30 hover:bg-indigo-50 dark:hover:bg-indigo-950/50'
+              }`}
+            >
+              <div className="flex h-8 w-8 items-center justify-center rounded-full bg-indigo-600 text-white shrink-0">
+                <Layers className="h-4 w-4" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-sm font-bold text-slate-900 dark:text-white truncate">Merged Pages</div>
+                <div className="text-[11px] text-indigo-700 dark:text-indigo-300 truncate tabular-nums">
+                  {mergedLinks.length} group{mergedLinks.length === 1 ? '' : 's'}
+                </div>
+              </div>
+            </button>
           </div>
 
-          {/* Active Page / All Pages Campaign Dashboard */}
+          {/* Merged Pages Group Selector & Empty State */}
+          {isMergedPagesView && mergedLinks.length === 0 ? (
+            <div className="rounded-2xl border border-dashed border-indigo-200 dark:border-indigo-900/60 bg-white dark:bg-slate-900 p-10 text-center space-y-3">
+              <Layers className="mx-auto h-8 w-8 text-indigo-600 dark:text-indigo-400" />
+              <h3 className="text-base font-semibold text-slate-900 dark:text-white">No Merged Pages Yet</h3>
+              <p className="text-sm text-slate-500 dark:text-slate-400 max-w-md mx-auto">
+                Merge 2 or more Facebook Pages into one combined client report and set a shared spending limit for all of them together.
+              </p>
+              {canShareLinks && (allDesignatedPages.length >= 2 || pages.length >= 2) && (
+                <button
+                  type="button"
+                  onClick={openMergeModal}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700 transition-colors"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  Merge Pages &amp; Set Limit
+                </button>
+              )}
+            </div>
+          ) : (
+          /* Active Page / Merged Pages / All Pages Campaign Dashboard */
           <div className="space-y-6">
+            {isMergedPagesView && mergedLinks.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2">
+                {mergedLinks.map((ml) => {
+                  const mlIds = ml.mergedPageIds || [];
+                  const mlSet = new Set(mlIds);
+                  const dedupSpentMap = new Map<string, number>();
+                  for (const c of rawCampaignsList) {
+                    if (mlSet.has(c.pageId) && !dedupSpentMap.has(c.id)) {
+                      dedupSpentMap.set(c.id, Math.max(0, Number(c.amountSpent || 0)));
+                    }
+                  }
+                  const mlSpent = Array.from(dedupSpentMap.values()).reduce((s, v) => s + v, 0);
+                  const mlLimit = ml.spendingLimit && ml.spendingLimit > 0 ? ml.spendingLimit : 0;
+                  const mlLeft = mlLimit - mlSpent;
+                  const isActiveGroup = activeMergedLink?.id === ml.id;
+
+                  return (
+                    <button
+                      key={ml.id}
+                      type="button"
+                      onClick={() => setSelectedMergedLinkId(ml.id)}
+                      className={`rounded-xl border px-3.5 py-2 text-left transition-all max-w-full ${
+                        isActiveGroup
+                          ? 'border-indigo-600 dark:border-indigo-500 bg-white dark:bg-slate-900 shadow-xs ring-1 ring-indigo-600 dark:ring-indigo-500'
+                          : 'border-slate-200 dark:border-slate-800 bg-white/80 dark:bg-slate-900/60 hover:bg-white dark:hover:bg-slate-900'
+                      }`}
+                    >
+                      <div className="text-xs font-bold text-slate-900 dark:text-white truncate max-w-[260px]">
+                        {ml.clientName || ml.targetName}
+                      </div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                        {mlIds.length} pages · Spent {formatCurrency(mlSpent)}
+                        {mlLimit > 0 && (
+                          <span
+                            className={`ml-1 font-mono font-semibold ${
+                              mlLeft <= 0
+                                ? 'text-red-600 dark:text-red-400'
+                                : mlLeft / mlLimit <= 0.2
+                                  ? 'text-amber-600 dark:text-amber-400'
+                                  : 'text-emerald-700 dark:text-emerald-400'
+                            }`}
+                          >
+                            · Limit {formatCurrency(mlLimit)} · Left {formatCurrency(mlLeft)}
+                          </span>
+                        )}
+                      </div>
+                    </button>
+                  );
+                })}
+                {canShareLinks && (allDesignatedPages.length >= 2 || pages.length >= 2) && (
+                  <button
+                    type="button"
+                    onClick={openMergeModal}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-dashed border-indigo-300 dark:border-indigo-700 bg-indigo-50/40 dark:bg-indigo-950/20 px-3.5 py-2.5 text-xs font-semibold text-indigo-700 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 whitespace-nowrap shrink-0 transition-colors"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    New Merged Group
+                  </button>
+                )}
+              </div>
+            )}
+
             <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-              {activePage ? (
+              {isMergedPagesView && activeMergedLink ? (
+                <div className="flex items-start gap-3.5 min-w-0">
+                  <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-indigo-600 text-white shrink-0">
+                    <Layers className="h-5 w-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <h3 className="text-lg font-bold text-slate-900 dark:text-white truncate">
+                      {activeMergedLink.clientName || activeMergedLink.targetName}
+                    </h3>
+                    <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
+                      {(activeMergedLink.mergedPageIds || []).map((pid, idx) => {
+                        const pg = pageById.get(pid);
+                        const pgSpent = rawCampaignsList
+                          .filter((c) => c.pageId === pid)
+                          .reduce((s, c) => s + Math.max(0, Number(c.amountSpent || 0)), 0);
+                        return (
+                          <span key={pid} className="inline-flex items-center gap-1 tabular-nums">
+                            {idx > 0 && <span className="text-slate-300 dark:text-slate-700">·</span>}
+                            <span className="font-semibold text-slate-700 dark:text-slate-200">
+                              {pg?.pageName || pid}
+                            </span>
+                            <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                              ({formatCurrency(pgSpent)})
+                            </span>
+                          </span>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+              ) : activePage ? (
                 <div className="flex items-center gap-3.5">
                   <PageAvatar
                     pageName={activePage.pageName}
@@ -1276,84 +1528,193 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
               )}
 
               <div className="flex flex-wrap items-center gap-2.5">
-                {canShareLinks && (allDesignatedPages.length >= 2 || pages.length >= 2) && (
-                  <button
-                    type="button"
-                    onClick={openMergeModal}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 dark:border-indigo-800/70 bg-indigo-50 dark:bg-indigo-950/60 px-3.5 py-2 text-xs font-semibold text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900/70 whitespace-nowrap shrink-0 transition-colors"
-                  >
-                    <Layers className="h-3.5 w-3.5" />
-                    Merge Pages &amp; Share Link
-                  </button>
-                )}
-                {activePage && canManageCampaigns && (
-                  <button
-                    type="button"
-                    onClick={() => openPageLimitModal(activePage)}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-violet-200 dark:border-violet-800/70 bg-violet-50 dark:bg-violet-950/60 px-3.5 py-2 text-xs font-semibold text-violet-700 dark:text-violet-300 hover:bg-violet-100 dark:hover:bg-violet-900/70 whitespace-nowrap shrink-0 transition-colors"
-                  >
-                    <SlidersHorizontal className="h-3.5 w-3.5" />
-                    {activePage.spendingLimit && activePage.spendingLimit > 0 ? 'Edit Limit' : 'Set Limit'}
-                  </button>
-                )}
-                {activePage && canShareLinks && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setShareConfig({
-                        targetId: activePage.id,
-                        targetName: activePage.pageName,
-                        clientName: activePage.clientName,
-                      })
-                    }
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 dark:border-blue-800/70 bg-blue-50 dark:bg-blue-950/60 px-3.5 py-2 text-xs font-semibold text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/70 whitespace-nowrap shrink-0 transition-colors"
-                  >
-                    <Link2 className="h-3.5 w-3.5" />
-                    Generate Report Link
-                  </button>
-                )}
-                {canManageCampaigns && (
-                  activePage ? (
+                {isMergedPagesView && activeMergedLink ? (
+                  <>
+                    {(canManageCampaigns || canShareLinks) && (
+                      <button
+                        type="button"
+                        onClick={() => openMergedLimitModal(activeMergedLink, activePageLifetimeSpent)}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-violet-200 dark:border-violet-800/70 bg-violet-50 dark:bg-violet-950/60 px-3.5 py-2 text-xs font-semibold text-violet-700 dark:text-violet-300 hover:bg-violet-100 dark:hover:bg-violet-900/70 whitespace-nowrap shrink-0 transition-colors"
+                      >
+                        <SlidersHorizontal className="h-3.5 w-3.5" />
+                        {activeMergedLink.spendingLimit && activeMergedLink.spendingLimit > 0
+                          ? 'Edit Merged Limit'
+                          : 'Set Merged Limit'}
+                      </button>
+                    )}
                     <button
                       type="button"
-                      onClick={() => void handleSyncFromMeta(activePage)}
-                      disabled={isSyncingAny}
-                      title={`Pull latest campaigns for "${activePage.pageName}" only (low Meta API usage)`}
-                      className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50 dark:bg-emerald-950/50 px-3.5 py-2 text-xs font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 disabled:opacity-50 whitespace-nowrap shrink-0 transition-colors"
+                      onClick={() => void handleCopyMergedUrl(activeMergedLink.token)}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 dark:bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 dark:hover:bg-blue-700 whitespace-nowrap shrink-0 transition-colors"
                     >
-                      <RefreshCw className={`h-3.5 w-3.5 ${syncingScope === activePage.id ? 'animate-spin' : ''}`} />
-                      {syncingScope === activePage.id ? 'Pulling Page…' : 'Pull Page Campaigns'}
+                      {copiedMergedToken === activeMergedLink.token ? (
+                        <Check className="h-3.5 w-3.5" />
+                      ) : (
+                        <Copy className="h-3.5 w-3.5" />
+                      )}
+                      {copiedMergedToken === activeMergedLink.token ? 'Copied' : 'Copy Link'}
                     </button>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => void handleSyncFromMeta(null)}
-                      disabled={isSyncingAny}
-                      title={`Pull all campaigns across all pages in ${selectedCampaignAccount.accountName}`}
-                      className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50 dark:bg-emerald-950/50 px-3.5 py-2 text-xs font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 disabled:opacity-50 whitespace-nowrap shrink-0 transition-colors"
+                    <a
+                      href={buildShareUrl(activeMergedLink.token)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 dark:border-blue-800/70 bg-blue-50 dark:bg-blue-950/60 px-3.5 py-2 text-xs font-semibold text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/70 whitespace-nowrap shrink-0 transition-colors"
                     >
-                      <RefreshCw className={`h-3.5 w-3.5 ${syncingScope === 'ALL' ? 'animate-spin' : ''}`} />
-                      {syncingScope === 'ALL' ? 'Pulling All…' : 'Pull All Campaigns'}
-                    </button>
-                  )
-                )}
-                {canManageCampaigns && (
-                  <button
-                    type="button"
-                    onClick={openAddCampaignModal}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#1877F2] to-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:brightness-110 whitespace-nowrap shrink-0 transition-all"
-                  >
-                    <Plus className="h-3.5 w-3.5" />
-                    Add Campaign
-                  </button>
+                      <ExternalLink className="h-3.5 w-3.5" />
+                      Client View
+                    </a>
+                    {canShareLinks && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setShareConfig({
+                              targetId: activeMergedLink.targetId,
+                              targetName: activeMergedLink.targetName,
+                              clientName: activeMergedLink.clientName || '',
+                              mergedPageIds: activeMergedLink.mergedPageIds,
+                              initialSpendingLimit: activeMergedLink.spendingLimit ?? null,
+                              initialSpendingLimitNotes: activeMergedLink.spendingLimitNotes || '',
+                            })
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap shrink-0 transition-colors"
+                        >
+                          <Link2 className="h-3.5 w-3.5" />
+                          Manage Link
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteMergedLink(activeMergedLink)}
+                          aria-label="Delete merged group"
+                          className="rounded-xl border border-slate-200 dark:border-slate-700 p-2 text-slate-400 hover:border-red-300 hover:text-red-600 dark:hover:text-red-400 transition-colors"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    {canShareLinks && (allDesignatedPages.length >= 2 || pages.length >= 2) && (
+                      <button
+                        type="button"
+                        onClick={openMergeModal}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 dark:border-indigo-800/70 bg-indigo-50 dark:bg-indigo-950/60 px-3.5 py-2 text-xs font-semibold text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900/70 whitespace-nowrap shrink-0 transition-colors"
+                      >
+                        <Layers className="h-3.5 w-3.5" />
+                        Merge Pages &amp; Share Link
+                      </button>
+                    )}
+                    {activePage && canManageCampaigns && (
+                      <button
+                        type="button"
+                        onClick={() => openPageLimitModal(activePage)}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-violet-200 dark:border-violet-800/70 bg-violet-50 dark:bg-violet-950/60 px-3.5 py-2 text-xs font-semibold text-violet-700 dark:text-violet-300 hover:bg-violet-100 dark:hover:bg-violet-900/70 whitespace-nowrap shrink-0 transition-colors"
+                      >
+                        <SlidersHorizontal className="h-3.5 w-3.5" />
+                        {activePage.spendingLimit && activePage.spendingLimit > 0 ? 'Edit Limit' : 'Set Limit'}
+                      </button>
+                    )}
+                    {activePage && canShareLinks && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setShareConfig({
+                            targetId: activePage.id,
+                            targetName: activePage.pageName,
+                            clientName: activePage.clientName,
+                          })
+                        }
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 dark:border-blue-800/70 bg-blue-50 dark:bg-blue-950/60 px-3.5 py-2 text-xs font-semibold text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/70 whitespace-nowrap shrink-0 transition-colors"
+                      >
+                        <Link2 className="h-3.5 w-3.5" />
+                        Generate Report Link
+                      </button>
+                    )}
+                    {canManageCampaigns && (
+                      activePage ? (
+                        <button
+                          type="button"
+                          onClick={() => void handleSyncFromMeta(activePage)}
+                          disabled={isSyncingAny}
+                          title={`Pull latest campaigns for "${activePage.pageName}" only (low Meta API usage)`}
+                          className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50 dark:bg-emerald-950/50 px-3.5 py-2 text-xs font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 disabled:opacity-50 whitespace-nowrap shrink-0 transition-colors"
+                        >
+                          <RefreshCw className={`h-3.5 w-3.5 ${syncingScope === activePage.id ? 'animate-spin' : ''}`} />
+                          {syncingScope === activePage.id ? 'Pulling Page…' : 'Pull Page Campaigns'}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => void handleSyncFromMeta(null)}
+                          disabled={isSyncingAny}
+                          title={`Pull all campaigns across all pages in ${selectedCampaignAccount.accountName}`}
+                          className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50 dark:bg-emerald-950/50 px-3.5 py-2 text-xs font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 disabled:opacity-50 whitespace-nowrap shrink-0 transition-colors"
+                        >
+                          <RefreshCw className={`h-3.5 w-3.5 ${syncingScope === 'ALL' ? 'animate-spin' : ''}`} />
+                          {syncingScope === 'ALL' ? 'Pulling All…' : 'Pull All Campaigns'}
+                        </button>
+                      )
+                    )}
+                    {canManageCampaigns && (
+                      <button
+                        type="button"
+                        onClick={openAddCampaignModal}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#1877F2] to-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:brightness-110 whitespace-nowrap shrink-0 transition-all"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                        Add Campaign
+                      </button>
+                    )}
+                  </>
                 )}
               </div>
             </div>
 
-            {/* Page Spending Limit Card (matches Ad Account Spending Limit view) */}
-            {activePage && activePage.spendingLimit && activePage.spendingLimit > 0 && (() => {
-              const limit = activePage.spendingLimit;
-              const spent = metrics.totalLifetimePageSpend;
+            {/* Spending Limit Card — works for both Single Page AND Merged Pages (matches Ad Account Spending Limit view) */}
+            {((activePage && activePage.spendingLimit && activePage.spendingLimit > 0) ||
+              (isMergedPagesView && activeMergedLink)) && (() => {
+              const limit = isMergedPagesView
+                ? activeMergedLink?.spendingLimit && activeMergedLink.spendingLimit > 0
+                  ? activeMergedLink.spendingLimit
+                  : 0
+                : activePage?.spendingLimit || 0;
+              const notes = isMergedPagesView
+                ? activeMergedLink?.spendingLimitNotes || ''
+                : activePage?.spendingLimitNotes || '';
+              const title = isMergedPagesView
+                ? `Merged Spending Limit · ${activeMergedLink?.clientName || activeMergedLink?.targetName}`
+                : `Page Spending Limit · ${activePage?.pageName}`;
+              const spent = activePageLifetimeSpent;
+
+              if (limit <= 0 && isMergedPagesView && activeMergedLink) {
+                return (
+                  <div className="rounded-2xl border border-dashed border-violet-300 dark:border-violet-800/70 bg-violet-50/40 dark:bg-violet-950/20 p-4 flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5 text-sm">
+                      <Wallet className="h-4 w-4 text-violet-600 dark:text-violet-400 shrink-0" />
+                      <div>
+                        <div className="font-semibold text-slate-900 dark:text-white">
+                          No Combined Spending Limit Set
+                        </div>
+                        <div className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                          Combined spend so far: <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">{formatCurrency(spent)}</span>. Set a limit (e.g. $100) to track remaining balance for both admin &amp; client.
+                        </div>
+                      </div>
+                    </div>
+                    {(canManageCampaigns || canShareLinks) && (
+                      <button
+                        type="button"
+                        onClick={() => openMergedLimitModal(activeMergedLink, spent)}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-violet-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-violet-700 whitespace-nowrap shrink-0 transition-colors"
+                      >
+                        <SlidersHorizontal className="h-3.5 w-3.5" />
+                        Set Merged Limit
+                      </button>
+                    )}
+                  </div>
+                );
+              }
+
               const remaining = limit - spent;
               const pct = limit > 0 ? Math.min(100, Math.max(0, (spent / limit) * 100)) : 0;
               const remainingColor =
@@ -1375,20 +1736,20 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                     <div className="flex items-center gap-2.5">
                       <Wallet className="h-4 w-4 text-blue-600 dark:text-blue-400 shrink-0" />
                       <div>
-                        <div className="text-sm font-bold text-slate-900 dark:text-white">
-                          Page Spending Limit · {activePage.pageName}
-                        </div>
-                        {activePage.spendingLimitNotes && (
-                          <div className="text-xs text-slate-500 dark:text-slate-400">
-                            {activePage.spendingLimitNotes}
-                          </div>
+                        <div className="text-sm font-bold text-slate-900 dark:text-white">{title}</div>
+                        {notes && (
+                          <div className="text-xs text-slate-500 dark:text-slate-400">{notes}</div>
                         )}
                       </div>
                     </div>
-                    {canManageCampaigns && (
+                    {(canManageCampaigns || (isMergedPagesView && canShareLinks)) && (
                       <button
                         type="button"
-                        onClick={() => openPageLimitModal(activePage)}
+                        onClick={() =>
+                          isMergedPagesView && activeMergedLink
+                            ? openMergedLimitModal(activeMergedLink, spent)
+                            : activePage && openPageLimitModal(activePage)
+                        }
                         className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0 transition-colors"
                       >
                         <SlidersHorizontal className="h-3.5 w-3.5" />
@@ -1970,6 +2331,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
               )}
             </div>
           </div>
+          )}
         </>
       )}
 
@@ -2781,6 +3143,64 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
               </div>
             )}
 
+            {mergeSelectedIds.length >= 2 && (() => {
+              const idSet = new Set(mergeSelectedIds);
+              const dedup = new Map<string, number>();
+              for (const c of rawCampaignsList) {
+                if (idSet.has(c.pageId) && !dedup.has(c.id)) {
+                  dedup.set(c.id, Math.max(0, Number(c.amountSpent || 0)));
+                }
+              }
+              const combinedSpent = Array.from(dedup.values()).reduce((s, v) => s + v, 0);
+              const parsed = Number(mergeInitialLimit);
+              const validLimit = mergeInitialLimit.trim() !== '' && Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+              return (
+                <div className="rounded-xl border border-violet-200/80 dark:border-violet-900/60 bg-violet-50/50 dark:bg-violet-950/20 p-3.5 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="font-semibold text-violet-800 dark:text-violet-300">
+                      Combined Spending Limit (Optional)
+                    </span>
+                    <span className="font-mono text-[11px] text-slate-600 dark:text-slate-400 tabular-nums">
+                      Spent so far: {formatCurrency(combinedSpent)}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      value={mergeInitialLimit}
+                      onChange={(e) => setMergeInitialLimit(e.target.value)}
+                      placeholder="e.g. 100 (USD)"
+                      className={`${inputCls} font-mono text-xs`}
+                    />
+                    <input
+                      type="text"
+                      maxLength={500}
+                      value={mergeInitialLimitNotes}
+                      onChange={(e) => setMergeInitialLimitNotes(e.target.value)}
+                      placeholder="Notes (optional)"
+                      className={`${inputCls} text-xs`}
+                    />
+                  </div>
+                  {validLimit > 0 && (
+                    <div className="text-[11px] font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                      Limit {formatCurrency(validLimit)} − Spent {formatCurrency(combinedSpent)} ={' '}
+                      <span
+                        className={`font-bold ${
+                          validLimit - combinedSpent <= 0
+                            ? 'text-red-600 dark:text-red-400'
+                            : 'text-emerald-700 dark:text-emerald-400'
+                        }`}
+                      >
+                        Remaining {formatCurrency(validLimit - combinedSpent)}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
@@ -2813,6 +3233,8 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
         pages={allDesignatedPages.length > 0 ? allDesignatedPages : pages}
         targetName={shareConfig?.targetName || ''}
         clientName={shareConfig?.clientName || ''}
+        initialSpendingLimit={shareConfig?.initialSpendingLimit}
+        initialSpendingLimitNotes={shareConfig?.initialSpendingLimitNotes}
         existingLinks={sharedLinks}
       />
 
@@ -2965,13 +3387,19 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
         </div>
       )}
 
-      {/* Set / Edit Page Spending Limit Modal */}
-      {limitModalPage && (() => {
-        const currentLimit =
-          limitModalPage.spendingLimit && limitModalPage.spendingLimit > 0 ? limitModalPage.spendingLimit : 0;
-        const pageLifetimeSpent = rawCampaignsList
-          .filter((c) => c.pageId === limitModalPage.id)
-          .reduce((s, c) => s + Math.max(0, Number(c.amountSpent || 0)), 0);
+      {/* Set / Edit Page OR Merged Pages Spending Limit Modal */}
+      {limitModalTarget && (() => {
+        const isMerged = limitModalTarget.kind === 'merged';
+        const currentRaw = isMerged
+          ? limitModalTarget.link.spendingLimit
+          : limitModalTarget.page.spendingLimit;
+        const currentLimit = currentRaw && currentRaw > 0 ? currentRaw : 0;
+        const targetLabel = isMerged ? limitModalTarget.label : limitModalTarget.page.pageName;
+        const lifetimeSpent = isMerged
+          ? limitModalTarget.spent
+          : rawCampaignsList
+              .filter((c) => c.pageId === limitModalTarget.page.id)
+              .reduce((s, c) => s + Math.max(0, Number(c.amountSpent || 0)), 0);
         const parsedAmt = Number(limitAmountInput || 0);
         const previewLimit = Number.isFinite(parsedAmt) && parsedAmt >= 0
           ? limitMode === 'absolute'
@@ -2980,28 +3408,30 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
               ? currentLimit + parsedAmt
               : Math.max(0, currentLimit - parsedAmt)
           : currentLimit;
-        const previewRemaining = previewLimit - pageLifetimeSpent;
+        const previewRemaining = previewLimit - lifetimeSpent;
 
         return (
           <div
             className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-4"
-            onClick={() => !limitBusy && setLimitModalPage(null)}
+            onClick={() => !limitBusy && setLimitModalTarget(null)}
           >
             <form
-              onSubmit={handleSavePageLimit}
+              onSubmit={handleSaveLimit}
               onClick={(e) => e.stopPropagation()}
               className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-2xl space-y-4"
             >
               <div className="flex items-start justify-between gap-3">
                 <div>
-                  <h3 className="text-lg font-bold text-slate-900 dark:text-white">Page Spending Limit</h3>
+                  <h3 className="text-lg font-bold text-slate-900 dark:text-white">
+                    {isMerged ? 'Merged Pages Spending Limit' : 'Page Spending Limit'}
+                  </h3>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
-                    {limitModalPage.pageName} · Spent so far: {formatCurrency(pageLifetimeSpent)}
+                    {targetLabel} · Spent so far: {formatCurrency(lifetimeSpent)}
                   </p>
                 </div>
                 <button
                   type="button"
-                  onClick={() => setLimitModalPage(null)}
+                  onClick={() => setLimitModalTarget(null)}
                   className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
                   aria-label="Close spending limit modal"
                 >
@@ -3072,7 +3502,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                   required
                   value={limitAmountInput}
                   onChange={(e) => setLimitAmountInput(e.target.value)}
-                  placeholder="e.g. 500"
+                  placeholder="e.g. 100"
                   className={`${inputCls} font-mono`}
                   autoFocus
                 />
@@ -3098,9 +3528,9 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                   </div>
                 </div>
                 <div>
-                  <div className="text-[10px] text-slate-500 dark:text-slate-400">Spent</div>
+                  <div className="text-[10px] text-slate-500 dark:text-slate-400">Already Spent</div>
                   <div className="font-mono font-bold text-slate-900 dark:text-white tabular-nums">
-                    {formatCurrency(pageLifetimeSpent)}
+                    {formatCurrency(lifetimeSpent)}
                   </div>
                 </div>
                 <div>
@@ -3126,7 +3556,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                   maxLength={500}
                   value={limitNoteInput}
                   onChange={(e) => setLimitNoteInput(e.target.value)}
-                  placeholder="e.g. Paid $500 advance via bKash"
+                  placeholder="e.g. Paid $100 advance via bKash"
                   className={inputCls}
                 />
               </div>
@@ -3136,7 +3566,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                   <button
                     type="button"
                     disabled={limitBusy}
-                    onClick={() => void handleRemovePageLimit()}
+                    onClick={() => void handleRemoveLimit()}
                     className="rounded-xl border border-red-200 dark:border-red-900/60 px-3 py-2 text-xs font-semibold text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 disabled:opacity-50"
                   >
                     Remove Limit
@@ -3147,7 +3577,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                 <div className="flex gap-2">
                   <button
                     type="button"
-                    onClick={() => setLimitModalPage(null)}
+                    onClick={() => setLimitModalTarget(null)}
                     className="rounded-xl border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
                   >
                     Cancel

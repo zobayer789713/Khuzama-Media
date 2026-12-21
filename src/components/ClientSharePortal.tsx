@@ -176,6 +176,8 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
   const [liveAccountPatch, setLiveAccountPatch] = useState<Partial<AdAccountSharePayload> | null>(null);
   const [liveCampaigns, setLiveCampaigns] = useState<SharedCampaignItem[] | null>(null);
   const [livePageGroups, setLivePageGroups] = useState<SharedPageGroup[] | null>(null);
+  const [liveSpendingLimit, setLiveSpendingLimit] = useState<number | null>(null);
+  const [liveSpendingLimitNotes, setLiveSpendingLimitNotes] = useState<string | null>(null);
   const [lastLiveSyncAt, setLastLiveSyncAt] = useState<string | null>(null);
   const [nextSyncAt, setNextSyncAt] = useState<number>(() => Date.now() + AUTO_SYNC_INTERVAL_MS);
   const [countdownText, setCountdownText] = useState<string>('15:00');
@@ -198,6 +200,8 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
     profileImageUrl?: string;
     isPageScoped?: boolean;
     spendingLimit?: number | null;
+    spendingLimitNotes?: string;
+    limitLabel?: string;
     currencyCode: string;
     campaigns: SharedCampaignItem[];
   } | null>(null);
@@ -243,6 +247,17 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
           if (res.account) setLiveAccountPatch(res.account);
           if (Array.isArray(res.pageGroups)) setLivePageGroups(res.pageGroups);
           if (Array.isArray(res.campaigns)) setLiveCampaigns(res.campaigns);
+          if (
+            res.linkType === 'campaign_report' &&
+            typeof res.spendingLimit === 'number' &&
+            Number.isFinite(res.spendingLimit) &&
+            res.spendingLimit > 0
+          ) {
+            setLiveSpendingLimit(res.spendingLimit);
+          }
+          if (res.linkType === 'campaign_report' && typeof res.spendingLimitNotes === 'string') {
+            setLiveSpendingLimitNotes(res.spendingLimitNotes);
+          }
           if (res.campaignsSynced === false || (res.linkType === 'ad_account' && !Array.isArray(res.campaigns))) {
             setLiveSyncError(
               res.campaignsError || 'Showing saved campaign list — live Meta campaign refresh is temporarily busy.'
@@ -289,6 +304,8 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
     setLiveAccountPatch(null);
     setLiveCampaigns(null);
     setLivePageGroups(null);
+    setLiveSpendingLimit(null);
+    setLiveSpendingLimitNotes(null);
     setLastLiveSyncAt(null);
     setDetailsReportTarget(null);
 
@@ -383,11 +400,16 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
           : normalizeSharedCampaigns(base.campaigns ?? []);
     return {
       ...base,
+      spendingLimit: liveSpendingLimit ?? base.spendingLimit,
+      spendingLimitNotes:
+        liveSpendingLimitNotes !== null
+          ? liveSpendingLimitNotes || undefined
+          : base.spendingLimitNotes,
       pageGroups,
       campaigns,
       lastSyncedAt: lastLiveSyncAt || base.lastSyncedAt,
     };
-  }, [snapshot, liveCampaigns, livePageGroups, lastLiveSyncAt]);
+  }, [snapshot, liveCampaigns, livePageGroups, liveSpendingLimit, liveSpendingLimitNotes, lastLiveSyncAt]);
 
   const reportInstallLabel = useMemo(() => {
     if (effectiveAccount) return effectiveAccount.accountName || 'Ad Account';
@@ -1150,7 +1172,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
                 <div className="flex items-center justify-between text-xs font-bold text-slate-900 dark:text-white">
                   <span className="inline-flex items-center gap-1.5">
                     <Wallet className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
-                    Page Spending Limit
+                    {detailsReportTarget.limitLabel || 'Page Spending Limit'}
                   </span>
                   <span className="text-slate-500 dark:text-slate-400 font-medium tabular-nums">
                     {pct.toFixed(1)}% used
@@ -1192,6 +1214,11 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
                     style={{ width: `${pct}%` }}
                   />
                 </div>
+                {detailsReportTarget.spendingLimitNotes && (
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 pt-0.5">
+                    {detailsReportTarget.spendingLimitNotes}
+                  </p>
+                )}
               </div>
             );
           })()}
@@ -1735,6 +1762,85 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
   const pageGroups = effectiveCampaignPayload.pageGroups;
   const isMergedReport = Boolean(pageGroups && pageGroups.length > 1);
 
+  const renderCampaignSpendingLimitCard = (
+    limit: number,
+    spent: number,
+    title: string,
+    notes?: string
+  ) => {
+    if (!Number.isFinite(limit) || limit <= 0) return null;
+    const safeSpent = Math.max(0, spent);
+    const remaining = limit - safeSpent;
+    const pct = Math.min(100, Math.max(0, (safeSpent / limit) * 100));
+    const remColor =
+      remaining <= 0
+        ? 'text-red-600 dark:text-red-400'
+        : remaining / limit <= 0.2
+          ? 'text-amber-600 dark:text-amber-400'
+          : 'text-emerald-700 dark:text-emerald-400';
+    const barColor =
+      remaining <= 0
+        ? 'bg-red-500'
+        : remaining / limit <= 0.2
+          ? 'bg-amber-500'
+          : 'bg-blue-600';
+
+    return (
+      <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 shadow-xs space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <Wallet className="h-4 w-4 text-blue-600 dark:text-blue-400 shrink-0" />
+            <h3 className="text-sm font-bold text-slate-900 dark:text-white truncate">{title}</h3>
+          </div>
+          <span className="text-xs font-semibold text-slate-500 dark:text-slate-400 tabular-nums shrink-0">
+            {pct.toFixed(1)}% used
+          </span>
+        </div>
+
+        <div className="grid grid-cols-3 gap-3 sm:gap-4">
+          <div className="rounded-xl border border-slate-100 dark:border-slate-800/80 bg-slate-50/70 dark:bg-slate-800/40 px-3 py-2.5">
+            <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Spending Limit</div>
+            <div className="mt-0.5 text-sm sm:text-base font-mono font-bold text-slate-900 dark:text-white tabular-nums">
+              {formatCurrency(limit, 'USD')}
+            </div>
+          </div>
+          <div className="rounded-xl border border-slate-100 dark:border-slate-800/80 bg-slate-50/70 dark:bg-slate-800/40 px-3 py-2.5">
+            <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Amount Spent</div>
+            <div className="mt-0.5 text-sm sm:text-base font-mono font-bold text-slate-900 dark:text-white tabular-nums">
+              {formatCurrency(safeSpent, 'USD')}
+            </div>
+          </div>
+          <div className="rounded-xl border border-slate-100 dark:border-slate-800/80 bg-slate-50/70 dark:bg-slate-800/40 px-3 py-2.5">
+            <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Remaining Limit</div>
+            <div className={`mt-0.5 text-sm sm:text-base font-mono font-bold tabular-nums ${remColor}`}>
+              {formatCurrency(remaining, 'USD')}
+            </div>
+          </div>
+        </div>
+
+        <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-700">
+          <div
+            className={`h-full rounded-full transition-all ${barColor}`}
+            style={{ width: `${pct}%` }}
+          />
+        </div>
+
+        {notes && (
+          <p className="text-xs text-slate-500 dark:text-slate-400">{notes}</p>
+        )}
+      </section>
+    );
+  };
+
+  const rootCampaignLimit =
+    effectiveCampaignPayload.spendingLimit && effectiveCampaignPayload.spendingLimit > 0
+      ? effectiveCampaignPayload.spendingLimit
+      : 0;
+  const rootCampaignSpent =
+    rootCampaignLimit > 0
+      ? activeCampaignList.reduce((s, c) => s + Math.max(0, Number(c.amountSpent || 0)), 0)
+      : 0;
+
   return (
     <div className="min-h-screen overflow-x-hidden bg-[#F4F7FB] dark:bg-slate-950 pb-12 transition-colors">
       <header className="sticky top-0 z-30 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md">
@@ -1833,6 +1939,9 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
                     setDetailsReportTarget({
                       title: effectiveCampaignPayload.clientName || effectiveCampaignPayload.pageName,
                       subtitle: `Combined Details Report · ${pageGroups!.length} Pages`,
+                      spendingLimit: effectiveCampaignPayload.spendingLimit,
+                      spendingLimitNotes: effectiveCampaignPayload.spendingLimitNotes,
+                      limitLabel: 'Combined Spending Limit',
                       currencyCode: 'USD',
                       campaigns: activeCampaignList,
                     })
@@ -1845,6 +1954,14 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
               </div>
             </div>
             {syncControlStrip}
+
+            {rootCampaignLimit > 0 &&
+              renderCampaignSpendingLimitCard(
+                rootCampaignLimit,
+                rootCampaignSpent,
+                `Combined Spending Limit (${pageGroups!.length} Pages)`,
+                effectiveCampaignPayload.spendingLimitNotes
+              )}
 
             {pageGroups!.map((group, idx) => {
               const activeInGroup = group.campaigns.filter((c) => c.status === 'Active').length;
@@ -2001,6 +2118,8 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
                     metaPageId: effectiveCampaignPayload.metaPageId,
                     profileImageUrl: effectiveCampaignPayload.profileImageUrl,
                     spendingLimit: effectiveCampaignPayload.spendingLimit,
+                    spendingLimitNotes: effectiveCampaignPayload.spendingLimitNotes,
+                    limitLabel: 'Page Spending Limit',
                     currencyCode: 'USD',
                     campaigns: activeCampaignList,
                   })
@@ -2011,6 +2130,14 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
                 <span>Details Report</span>
               </button>
             </div>
+
+            {rootCampaignLimit > 0 &&
+              renderCampaignSpendingLimitCard(
+                rootCampaignLimit,
+                rootCampaignSpent,
+                'Page Spending Limit',
+                effectiveCampaignPayload.spendingLimitNotes
+              )}
 
             {renderMetaAdsManagerCampaigns('USD', 'No campaigns found for this Facebook Page.')}
           </div>

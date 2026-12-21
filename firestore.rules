@@ -461,26 +461,37 @@ service cloud.firestore {
     match /shared_links/{linkId} {
       allow get: if isValidId(linkId) && hasPermAny('manageShareLinks', 'viewAdAccounts', 'manageAdAccounts', 'viewCampaigns', 'manageCampaigns', 'manageClients');
       allow list: if hasPermAny('manageShareLinks', 'viewAdAccounts', 'manageAdAccounts', 'viewCampaigns', 'manageCampaigns', 'manageClients');
-      allow create, update: if hasPerm('manageShareLinks') && isValidId(linkId) &&
+      allow create, update: if isValidId(linkId) && isVerified() &&
         request.resource.data.keys().hasAll(['id', 'token', 'linkType', 'targetId', 'targetName', 'isActive', 'createdByEmail', 'createdAt', 'updatedAt']) &&
         request.resource.data.keys().hasOnly([
           'id', 'token', 'linkType', 'targetId', 'mergedPageIds', 'targetName',
-          'clientName', 'isActive', 'expiresAt', 'createdByEmail', 'createdAt', 'updatedAt'
+          'clientName', 'spendingLimit', 'spendingLimitNotes', 'isActive', 'expiresAt',
+          'createdByEmail', 'createdAt', 'updatedAt'
         ]) &&
         request.resource.data.id == linkId && isValidShareToken(request.resource.data.token) &&
         request.resource.data.linkType in ['ad_account', 'campaign_report'] && isValidId(request.resource.data.targetId) &&
         (!('mergedPageIds' in request.resource.data) || request.resource.data.mergedPageIds == null || (request.resource.data.mergedPageIds is list && request.resource.data.mergedPageIds.size() <= 20 && (request.resource.data.mergedPageIds.size() == 0 || request.resource.data.mergedPageIds[0] is string))) &&
         request.resource.data.targetName is string && request.resource.data.targetName.size() >= 1 && request.resource.data.targetName.size() <= 160 &&
-        optStr(request.resource.data, 'clientName', 140) && request.resource.data.isActive is bool &&
+        optStr(request.resource.data, 'clientName', 140) &&
+        optNum(request.resource.data, 'spendingLimit') &&
+        optStr(request.resource.data, 'spendingLimitNotes', 500) &&
+        request.resource.data.isActive is bool &&
         (!('expiresAt' in request.resource.data) || request.resource.data.expiresAt == null || request.resource.data.expiresAt is timestamp) &&
         request.resource.data.createdByEmail is string && request.resource.data.createdByEmail.size() >= 3 && request.resource.data.createdByEmail.size() <= 200 &&
         request.resource.data.createdAt is timestamp && request.resource.data.updatedAt is timestamp &&
         request.resource.data.updatedAt == request.time && (
-          (request.method == 'create' && request.resource.data.createdAt == request.time) ||
+          (request.method == 'create' && perm1(request.auth.token.email.lower(), 'manageShareLinks') && request.resource.data.createdAt == request.time) ||
           (
             request.method == 'update' &&
-            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['token', 'mergedPageIds', 'targetName', 'clientName', 'isActive', 'expiresAt', 'updatedAt']) &&
-            request.resource.data.createdAt == resource.data.createdAt
+            request.resource.data.createdAt == resource.data.createdAt && (
+              (
+                perm1(request.auth.token.email.lower(), 'manageShareLinks') &&
+                request.resource.data.diff(resource.data).affectedKeys().hasOnly(['token', 'mergedPageIds', 'targetName', 'clientName', 'spendingLimit', 'spendingLimitNotes', 'isActive', 'expiresAt', 'updatedAt'])
+              ) || (
+                perm1(request.auth.token.email.lower(), 'manageCampaigns') &&
+                request.resource.data.diff(resource.data).affectedKeys().hasOnly(['spendingLimit', 'spendingLimitNotes', 'updatedAt'])
+              )
+            )
           )
         );
       allow delete: if hasPerm('manageShareLinks') && isValidId(linkId);

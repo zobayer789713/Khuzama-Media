@@ -215,6 +215,8 @@ export interface SharedLink {
   mergedPageIds?: string[];
   targetName: string;
   clientName?: string;
+  spendingLimit?: number | null;
+  spendingLimitNotes?: string;
   isActive: boolean;
   expiresAt?: Date | null;
   createdByEmail: string;
@@ -305,6 +307,7 @@ export interface CampaignReportSharePayload {
   profileImageUrl: string;
   clientName: string;
   spendingLimit?: number | null;
+  spendingLimitNotes?: string;
   lastSyncedAt: string | null;
   campaigns: SharedCampaignItem[];
   isMerged?: boolean;

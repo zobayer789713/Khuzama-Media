@@ -489,6 +489,11 @@ export function subscribeSharedLinks(onData: (items: SharedLink[]) => void) {
               : [],
             targetName: v.targetName,
             clientName: v.clientName || '',
+            spendingLimit:
+              v.spendingLimit !== undefined && v.spendingLimit !== null && Number.isFinite(Number(v.spendingLimit))
+                ? Number(v.spendingLimit)
+                : null,
+            spendingLimitNotes: typeof v.spendingLimitNotes === 'string' ? v.spendingLimitNotes : '',
             isActive: Boolean(v.isActive),
             expiresAt: toOptionalDate(v.expiresAt),
             createdByEmail: v.createdByEmail,
@@ -2079,7 +2084,8 @@ async function buildAccountSnapshotPayload(accountId: string): Promise<AdAccount
 async function buildCampaignReportPayload(
   pageId: string,
   mergedPageIds?: string[],
-  clientNameOverride?: string
+  clientNameOverride?: string,
+  groupLimit?: { spendingLimit?: number | null; spendingLimitNotes?: string }
 ): Promise<CampaignReportSharePayload | null> {
   const orderedIds = Array.from(
     new Set((mergedPageIds && mergedPageIds.length > 0 ? mergedPageIds : [pageId]).filter(Boolean))
@@ -2092,6 +2098,7 @@ async function buildCampaignReportPayload(
   let primaryAdAccountId = '';
   let latestSyncIso: string | null = null;
   let resolvedClientName = clientNameOverride || '';
+  let singlePageLimitNotes = '';
 
   for (const pid of orderedIds) {
     const pageSnap = await getDoc(doc(db, 'facebook_pages', pid));
@@ -2165,6 +2172,9 @@ async function buildCampaignReportPayload(
       p.spendingLimit !== undefined && p.spendingLimit !== null && Number.isFinite(Number(p.spendingLimit))
         ? Math.max(0, Number(p.spendingLimit))
         : null;
+    if (pageGroups.length === 0 && typeof p.spendingLimitNotes === 'string' && p.spendingLimitNotes.trim()) {
+      singlePageLimitNotes = p.spendingLimitNotes.trim().slice(0, 500);
+    }
 
     pageGroups.push({
       pageId: pid,
@@ -2184,6 +2194,16 @@ async function buildCampaignReportPayload(
   const resolvedPrimaryAccount = primaryAdAccountId || KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID;
   if (adAccountIdSet.size === 0) adAccountIdSet.add(resolvedPrimaryAccount);
 
+  const mergedGroupLimit =
+    groupLimit?.spendingLimit !== undefined &&
+    groupLimit?.spendingLimit !== null &&
+    Number.isFinite(Number(groupLimit.spendingLimit)) &&
+    Number(groupLimit.spendingLimit) > 0
+      ? Number(Number(groupLimit.spendingLimit).toFixed(2))
+      : null;
+  const mergedGroupNotes =
+    typeof groupLimit?.spendingLimitNotes === 'string' ? groupLimit.spendingLimitNotes.trim().slice(0, 500) : '';
+
   return {
     pageName: isMerged ? joinedNames.slice(0, 160) : first.pageName,
     metaPageId: first.metaPageId || '',
@@ -2191,7 +2211,19 @@ async function buildCampaignReportPayload(
     adAccountIds: Array.from(adAccountIdSet).slice(0, 10),
     profileImageUrl: first.profileImageUrl || '',
     clientName: resolvedClientName || first.pageName,
-    ...(!isMerged && first.spendingLimit ? { spendingLimit: first.spendingLimit } : {}),
+    ...(isMerged
+      ? mergedGroupLimit
+        ? {
+            spendingLimit: mergedGroupLimit,
+            ...(mergedGroupNotes ? { spendingLimitNotes: mergedGroupNotes } : {}),
+          }
+        : {}
+      : first.spendingLimit
+        ? {
+            spendingLimit: first.spendingLimit,
+            ...(singlePageLimitNotes ? { spendingLimitNotes: singlePageLimitNotes } : {}),
+          }
+        : {}),
     lastSyncedAt: latestSyncIso,
     campaigns: isMerged
       ? sortCampaignsByPriority(pageGroups.flatMap((g) => g.campaigns)).slice(0, 150)
@@ -2233,7 +2265,10 @@ export async function syncSnapshotsForTarget(linkType: ShareLinkType, targetId: 
         const payload =
           linkType === 'ad_account'
             ? await buildAccountSnapshotPayload(l.targetId)
-            : await buildCampaignReportPayload(l.targetId, mergedIds, l.clientName || undefined);
+            : await buildCampaignReportPayload(l.targetId, mergedIds, l.clientName || undefined, {
+                spendingLimit: l.spendingLimit ?? null,
+                spendingLimitNotes: typeof l.spendingLimitNotes === 'string' ? l.spendingLimitNotes : '',
+              });
         if (!payload) return;
 
         return setDoc(doc(db, 'shared_snapshots', l.token), {
@@ -2280,7 +2315,10 @@ async function syncSnapshotsForPagesOnce(pageIds: Iterable<string>) {
       Array.from(linksByToken.values()).map(async (l) => {
         const mergedIds =
           Array.isArray(l.mergedPageIds) && l.mergedPageIds.length > 0 ? l.mergedPageIds : undefined;
-        const payload = await buildCampaignReportPayload(l.targetId, mergedIds, l.clientName || undefined);
+        const payload = await buildCampaignReportPayload(l.targetId, mergedIds, l.clientName || undefined, {
+          spendingLimit: l.spendingLimit ?? null,
+          spendingLimitNotes: typeof l.spendingLimitNotes === 'string' ? l.spendingLimitNotes : '',
+        });
         if (!payload) return;
         await setDoc(doc(db, 'shared_snapshots', l.token), {
           token: l.token,
@@ -2305,6 +2343,8 @@ export async function generateShareLink(input: {
   mergedPageIds?: string[];
   targetName: string;
   clientName?: string;
+  spendingLimit?: number | null;
+  spendingLimitNotes?: string;
   expiresAt?: Date | null;
 }): Promise<SharedLink> {
   const user = auth.currentUser;
@@ -2319,6 +2359,19 @@ export async function generateShareLink(input: {
       : input.linkType === 'campaign_report'
         ? [input.targetId]
         : [];
+  const cleanLimit =
+    input.linkType === 'campaign_report' &&
+    mergedPageIds.length > 1 &&
+    input.spendingLimit !== undefined &&
+    input.spendingLimit !== null &&
+    Number.isFinite(Number(input.spendingLimit)) &&
+    Number(input.spendingLimit) > 0
+      ? Number(Number(input.spendingLimit).toFixed(2))
+      : null;
+  const cleanLimitNotes =
+    cleanLimit !== null && typeof input.spendingLimitNotes === 'string'
+      ? input.spendingLimitNotes.trim().slice(0, 500) || null
+      : null;
 
   const primaryTargetId =
     input.linkType === 'campaign_report' && mergedPageIds.length > 0 ? mergedPageIds[0] : input.targetId;
@@ -2326,7 +2379,10 @@ export async function generateShareLink(input: {
   const payload =
     input.linkType === 'ad_account'
       ? await buildAccountSnapshotPayload(primaryTargetId)
-      : await buildCampaignReportPayload(primaryTargetId, mergedPageIds, input.clientName);
+      : await buildCampaignReportPayload(primaryTargetId, mergedPageIds, input.clientName, {
+          spendingLimit: cleanLimit,
+          spendingLimitNotes: cleanLimitNotes || '',
+        });
 
   if (!payload) {
     throw new Error('Target resource could not be found.');
@@ -2341,6 +2397,8 @@ export async function generateShareLink(input: {
       mergedPageIds,
       targetName: input.targetName.slice(0, 160),
       clientName: (input.clientName || '').slice(0, 140) || null,
+      spendingLimit: cleanLimit,
+      spendingLimitNotes: cleanLimitNotes,
       isActive: true,
       expiresAt: expiresTimestamp,
       createdByEmail: user.email || 'admin@adpulse.app',
@@ -2363,7 +2421,7 @@ export async function generateShareLink(input: {
       targetType: input.linkType,
       targetId: primaryTargetId,
       targetName: input.targetName,
-      details: `Generated private ${input.linkType === 'ad_account' ? 'Ad Account' : mergedPageIds.length > 1 ? `Merged (${mergedPageIds.length} Pages) Campaign Report` : 'Campaign Report'} link`,
+      details: `Generated private ${input.linkType === 'ad_account' ? 'Ad Account' : mergedPageIds.length > 1 ? `Merged (${mergedPageIds.length} Pages) Campaign Report` : 'Campaign Report'} link${cleanLimit ? ` with $${cleanLimit.toFixed(2)} spending limit` : ''}`,
     });
 
     return {
@@ -2374,6 +2432,8 @@ export async function generateShareLink(input: {
       mergedPageIds,
       targetName: input.targetName,
       clientName: input.clientName,
+      spendingLimit: cleanLimit,
+      spendingLimitNotes: cleanLimitNotes || '',
       isActive: true,
       expiresAt: input.expiresAt || null,
       createdByEmail: user.email || 'admin@adpulse.app',
@@ -2382,6 +2442,67 @@ export async function generateShareLink(input: {
     };
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, `shared_links/${id}`);
+  }
+}
+
+export async function updateMergedLinkSpendingLimit(input: {
+  link: SharedLink;
+  spendingLimit: number | null;
+  notes?: string;
+}) {
+  const { link, spendingLimit, notes } = input;
+  const previousLimit = link.spendingLimit ?? null;
+  const cleanLimit =
+    spendingLimit === null || !Number.isFinite(Number(spendingLimit)) || Number(spendingLimit) <= 0
+      ? null
+      : Number(Number(spendingLimit).toFixed(2));
+  const cleanNotes =
+    cleanLimit === null
+      ? null
+      : notes !== undefined
+        ? notes.trim().slice(0, 500) || null
+        : link.spendingLimitNotes?.trim().slice(0, 500) || null;
+
+  try {
+    await updateDoc(doc(db, 'shared_links', link.id), {
+      spendingLimit: cleanLimit,
+      spendingLimitNotes: cleanNotes,
+      updatedAt: serverTimestamp(),
+    });
+
+    const payload = await buildCampaignReportPayload(
+      link.targetId,
+      link.mergedPageIds && link.mergedPageIds.length > 0 ? link.mergedPageIds : undefined,
+      link.clientName || undefined,
+      { spendingLimit: cleanLimit, spendingLimitNotes: cleanNotes || '' }
+    );
+    if (payload) {
+      await setDoc(doc(db, 'shared_snapshots', link.token), {
+        token: link.token,
+        linkType: 'campaign_report',
+        targetId: link.targetId,
+        isActive: Boolean(link.isActive),
+        expiresAt: link.expiresAt ? Timestamp.fromDate(link.expiresAt) : null,
+        payload,
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    await recordActivityLog({
+      action:
+        cleanLimit === null
+          ? 'Merged Page Spending Limit Removed'
+          : 'Merged Page Spending Limit Updated',
+      targetType: 'campaign_report',
+      targetId: link.targetId,
+      targetName: link.clientName || link.targetName,
+      details:
+        cleanLimit === null
+          ? `Removed combined spending limit from merged report "${link.clientName || link.targetName}" (was ${previousLimit !== null ? `$${previousLimit.toFixed(2)}` : 'none'})`
+          : `Updated merged report "${link.clientName || link.targetName}" spending limit: ${previousLimit !== null ? `$${previousLimit.toFixed(2)}` : 'none'} -> $${cleanLimit.toFixed(2)}${cleanNotes ? ` (${cleanNotes})` : ''}`,
+    }).catch(() => {});
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `shared_links/${link.id}`);
   }
 }
 
@@ -2432,7 +2553,10 @@ export async function regenerateShareLink(link: SharedLink): Promise<string> {
   const payload =
     link.linkType === 'ad_account'
       ? await buildAccountSnapshotPayload(link.targetId)
-      : await buildCampaignReportPayload(link.targetId, link.mergedPageIds, link.clientName);
+      : await buildCampaignReportPayload(link.targetId, link.mergedPageIds, link.clientName, {
+          spendingLimit: link.spendingLimit ?? null,
+          spendingLimitNotes: link.spendingLimitNotes || '',
+        });
 
   if (!payload) throw new Error('Target resource not found.');
 
@@ -3084,6 +3208,8 @@ export async function syncPublicShareSnapshotApi(token: string, force = false): 
   account?: Partial<AdAccountSharePayload>;
   campaigns?: SharedCampaignItem[];
   pageGroups?: SharedPageGroup[];
+  spendingLimit?: number;
+  spendingLimitNotes?: string;
 } | null> {
   if (!token || token.length < 24) return null;
   const targetUrl = buildApiUrl('/api/share/sync');

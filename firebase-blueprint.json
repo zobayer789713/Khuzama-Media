@@ -209,6 +209,8 @@
         "mergedPageIds": { "type": "array" },
         "targetName": { "type": "string", "maxLength": 160 },
         "clientName": { "type": "string", "maxLength": 140 },
+        "spendingLimit": { "type": "number" },
+        "spendingLimitNotes": { "type": "string", "maxLength": 500 },
         "isActive": { "type": "boolean" },
         "expiresAt": { "type": "string", "format": "date-time" },
         "createdByEmail": { "type": "string", "maxLength": 200 },
