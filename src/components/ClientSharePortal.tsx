@@ -64,13 +64,32 @@ interface ClientSharePortalProps {
   onSwitchToStaffLogin?: () => void;
 }
 
-type PeriodFilter = 'all' | 'today' | 'yesterday' | 'last_7d' | 'last_30d' | 'this_month' | 'single_day';
+type PeriodFilter =
+  | 'all'
+  | 'today'
+  | 'yesterday'
+  | 'last_7d'
+  | 'last_30d'
+  | 'this_month'
+  | 'single_day'
+  | 'custom_range';
 type AdAccountTab = 'campaigns' | 'spending' | 'topup';
 type CampaignReportTab = 'report' | 'request';
 
 const AUTO_SYNC_INTERVAL_MS = 15 * 60 * 1000;
 
 const SHARE_TIMEZONE = 'Asia/Dhaka';
+
+function normalizeDateRange(start: string, end: string): [string, string] {
+  const s = (start || '').trim();
+  const e = (end || '').trim();
+  if (s && e && s > e) return [e, s];
+  return [s || e, e || s];
+}
+
+function getDefaultRangeStart(timeZone: string, daysBack = 3): string {
+  return formatDateInTimeZone(new Date(Date.now() - daysBack * 86400000), timeZone);
+}
 
 const ZERO_SERIES_POINT: DailyPoint = {
   date: '',
@@ -93,12 +112,19 @@ function formatCountdown(ms: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
-function computePeriodStats(campaigns: SharedCampaignItem[], period: PeriodFilter, singleDayDate = '') {
+function computePeriodStats(
+  campaigns: SharedCampaignItem[],
+  period: PeriodFilter,
+  singleDayDate = '',
+  rangeStart = '',
+  rangeEnd = ''
+) {
   let spent = 0;
   let impressions = 0;
   let reach = 0;
   let clicks = 0;
   let results = 0;
+  const [normStart, normEnd] = normalizeDateRange(rangeStart, rangeEnd);
 
   const summaryInputs = campaigns.map((c) => {
     const metric = resolveCampaignResultMetric(c);
@@ -116,7 +142,11 @@ function computePeriodStats(campaigns: SharedCampaignItem[], period: PeriodFilte
         ? singleDayDate
           ? filterDailySeriesByPeriod(c.dailySeries || [], 'custom', SHARE_TIMEZONE, singleDayDate, singleDayDate)
           : []
-        : filterDailySeriesByPeriod(c.dailySeries || [], period, SHARE_TIMEZONE);
+        : period === 'custom_range'
+          ? normStart && normEnd
+            ? filterDailySeriesByPeriod(c.dailySeries || [], 'custom', SHARE_TIMEZONE, normStart, normEnd)
+            : []
+          : filterDailySeriesByPeriod(c.dailySeries || [], period, SHARE_TIMEZONE);
     const pSpent = filtered.reduce((s, d) => s + Number(d.spend || 0), 0);
     const pImpr = filtered.reduce((s, d) => s + Number(d.impressions || 0), 0);
     const pReach = filtered.reduce((s, d) => s + Number(d.reach || 0), 0);
@@ -186,6 +216,12 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
   const [campaignTab, setCampaignTab] = useState<CampaignReportTab>('report');
   const [period, setPeriod] = useState<PeriodFilter>('all');
   const [singleDayDate, setSingleDayDate] = useState<string>(() =>
+    formatDateInTimeZone(new Date(), SHARE_TIMEZONE)
+  );
+  const [rangeStartDate, setRangeStartDate] = useState<string>(() =>
+    getDefaultRangeStart(SHARE_TIMEZONE, 3)
+  );
+  const [rangeEndDate, setRangeEndDate] = useState<string>(() =>
     formatDateInTimeZone(new Date(), SHARE_TIMEZONE)
   );
   const [statusFilter, setStatusFilter] = useState<'All' | CampaignStatus>('Active');
@@ -581,6 +617,13 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
     if (period === 'last_7d') return 'Last 7d';
     if (period === 'last_30d') return 'Last 30d';
     if (period === 'single_day' && singleDayDate) return formatDateShort(singleDayDate);
+    if (period === 'custom_range') {
+      const [ns, ne] = normalizeDateRange(rangeStartDate, rangeEndDate);
+      if (ns && ne) {
+        return ns === ne ? formatDateShort(ns) : `${formatDateShort(ns)} – ${formatDateShort(ne)}`;
+      }
+      return 'Date Range';
+    }
     return '';
   };
 
@@ -589,6 +632,12 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
     if (period === 'single_day') {
       return singleDayDate
         ? filterDailySeriesByPeriod(series || [], 'custom', SHARE_TIMEZONE, singleDayDate, singleDayDate)
+        : [];
+    }
+    if (period === 'custom_range') {
+      const [ns, ne] = normalizeDateRange(rangeStartDate, rangeEndDate);
+      return ns && ne
+        ? filterDailySeriesByPeriod(series || [], 'custom', SHARE_TIMEZONE, ns, ne)
         : [];
     }
     return filterDailySeriesByPeriod(series || [], period, SHARE_TIMEZONE);
@@ -613,7 +662,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
             />
           </div>
           <select
-            value={period === 'single_day' ? 'single_day' : period}
+            value={period}
             onChange={(e) => setPeriod(e.target.value as PeriodFilter)}
             aria-label="Reporting period"
             className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 focus:border-blue-500 focus:outline-none"
@@ -625,6 +674,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
             <option value="last_30d">Last 30 Days</option>
             <option value="this_month">This Month</option>
             <option value="single_day">Pick Any Day</option>
+            <option value="custom_range">Date Range (From – To)</option>
           </select>
         </div>
 
@@ -658,6 +708,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
             {([
               { id: 'today', label: 'Today' },
               { id: 'yesterday', label: 'Yesterday' },
+              { id: 'custom_range', label: 'Date Range' },
             ] as const).map((dOpt) => (
               <button
                 key={dOpt.id}
@@ -693,6 +744,35 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
             </div>
           </div>
         </div>
+
+        {period === 'custom_range' && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-blue-200 dark:border-blue-800/70 bg-blue-50/70 dark:bg-blue-950/40 px-3 py-2">
+            <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-200">
+              <span className="inline-flex items-center gap-1.5 text-blue-700 dark:text-blue-300">
+                <Calendar className="h-3.5 w-3.5 shrink-0" />
+                From
+              </span>
+              <input
+                type="date"
+                value={rangeStartDate}
+                onChange={(e) => setRangeStartDate(e.target.value)}
+                aria-label="Start date"
+                className="rounded-lg border border-blue-300 dark:border-blue-700 bg-white dark:bg-slate-900 px-2 py-1 text-xs font-semibold text-slate-900 dark:text-white focus:border-blue-500 focus:outline-none"
+              />
+              <span className="text-slate-500 dark:text-slate-400">to</span>
+              <input
+                type="date"
+                value={rangeEndDate}
+                onChange={(e) => setRangeEndDate(e.target.value)}
+                aria-label="End date"
+                className="rounded-lg border border-blue-300 dark:border-blue-700 bg-white dark:bg-slate-900 px-2 py-1 text-xs font-semibold text-slate-900 dark:text-white focus:border-blue-500 focus:outline-none"
+              />
+            </div>
+            <span className="text-[11px] font-semibold text-blue-700 dark:text-blue-300 tabular-nums">
+              Active: {getPeriodLabel()}
+            </span>
+          </div>
+        )}
       </div>
     );
   };
@@ -1019,7 +1099,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
           ? activeCampaignList
           : detailsReportTarget.campaigns);
     const currencyCode = detailsReportTarget.currencyCode || 'USD';
-    const stats = computePeriodStats(targetCampaigns, period, singleDayDate);
+    const stats = computePeriodStats(targetCampaigns, period, singleDayDate, rangeStartDate, rangeEndDate);
     const cs = stats.costSummary;
     const currentMonthKey = getCurrentMonthKey();
     const spentThisMonth = targetCampaigns.reduce(
@@ -1151,6 +1231,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
                 <option value="last_30d">Last 30 Days</option>
                 <option value="this_month">This Month</option>
                 <option value="single_day">Pick Any Day</option>
+                <option value="custom_range">Date Range (From – To)</option>
               </select>
               {period === 'single_day' && (
                 <input
@@ -1160,6 +1241,25 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
                   aria-label="Details report date"
                   className="rounded-lg border border-blue-500 bg-white dark:bg-slate-900 px-2 py-1 text-xs font-semibold text-slate-800 dark:text-slate-100 focus:outline-none"
                 />
+              )}
+              {period === 'custom_range' && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <input
+                    type="date"
+                    value={rangeStartDate}
+                    onChange={(e) => setRangeStartDate(e.target.value)}
+                    aria-label="Details report start date"
+                    className="rounded-lg border border-blue-500 bg-white dark:bg-slate-900 px-2 py-1 text-xs font-semibold text-slate-800 dark:text-slate-100 focus:outline-none"
+                  />
+                  <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">to</span>
+                  <input
+                    type="date"
+                    value={rangeEndDate}
+                    onChange={(e) => setRangeEndDate(e.target.value)}
+                    aria-label="Details report end date"
+                    className="rounded-lg border border-blue-500 bg-white dark:bg-slate-900 px-2 py-1 text-xs font-semibold text-slate-800 dark:text-slate-100 focus:outline-none"
+                  />
+                </div>
               )}
             </div>
           </div>
@@ -1239,6 +1339,83 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
               </div>
             ))}
           </div>
+
+          {!detailsReportTarget.isPageScoped &&
+            effectiveCampaignPayload?.pageGroups &&
+            effectiveCampaignPayload.pageGroups.length > 1 &&
+            (() => {
+              const breakdownRows = effectiveCampaignPayload.pageGroups.map((g, idx) => {
+                const gSpend =
+                  period === 'all'
+                    ? g.campaigns.reduce((s, c) => s + Math.max(0, Number(c.amountSpent || 0)), 0)
+                    : g.campaigns.reduce(
+                        (s, c) =>
+                          s +
+                          filterSeriesForActivePeriod(c.dailySeries).reduce(
+                            (ds, d) => ds + Number(d.spend || 0),
+                            0
+                          ),
+                        0
+                      );
+                return {
+                  key: g.pageId || g.metaPageId || `${g.pageName}-${idx}`,
+                  pageName: g.pageName,
+                  metaPageId: g.metaPageId,
+                  profileImageUrl: g.profileImageUrl,
+                  campaignCount: g.campaigns.length,
+                  spend: gSpend,
+                };
+              });
+              const breakdownTotal = breakdownRows.reduce((s, r) => s + r.spend, 0);
+              return (
+                <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
+                  <div className="flex items-center justify-between gap-2 px-4 py-2.5 bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800">
+                    <span className="text-xs font-bold text-slate-800 dark:text-slate-100">
+                      Per-Page Spend Breakdown
+                    </span>
+                    <span className="text-[11px] font-semibold text-blue-700 dark:text-blue-400">
+                      {getPeriodLabel() || 'All Time'}
+                    </span>
+                  </div>
+                  <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {breakdownRows.map((row) => (
+                      <div
+                        key={row.key}
+                        className="flex items-center justify-between gap-3 px-4 py-2.5 text-xs"
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <PageAvatar
+                            pageName={row.pageName}
+                            metaPageId={row.metaPageId}
+                            imageUrl={row.profileImageUrl}
+                            size="sm"
+                          />
+                          <div className="min-w-0">
+                            <div className="font-semibold text-slate-900 dark:text-white truncate">
+                              {row.pageName}
+                            </div>
+                            <div className="text-[10px] text-slate-500 dark:text-slate-400 tabular-nums">
+                              {row.campaignCount} campaign{row.campaignCount === 1 ? '' : 's'}
+                            </div>
+                          </div>
+                        </div>
+                        <span className="font-mono font-bold text-slate-900 dark:text-white tabular-nums shrink-0">
+                          {formatCurrency(row.spend, currencyCode)}
+                        </span>
+                      </div>
+                    ))}
+                    <div className="flex items-center justify-between gap-3 px-4 py-2.5 bg-slate-50/80 dark:bg-slate-800/40 text-xs font-bold">
+                      <span className="text-slate-700 dark:text-slate-200">
+                        Combined Total ({breakdownRows.length} pages)
+                      </span>
+                      <span className="font-mono text-blue-700 dark:text-blue-400 tabular-nums">
+                        {formatCurrency(breakdownTotal, currencyCode)}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
 
           {aggregatedSeries.length > 0 && (
             <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">

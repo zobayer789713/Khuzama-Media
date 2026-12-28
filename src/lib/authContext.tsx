@@ -31,6 +31,7 @@ interface AuthContextValue {
   user: User | null;
   loading: boolean;
   isAdmin: boolean;
+  isStrictAdmin: boolean;
   isSuperAdmin: boolean;
   hasAccess: boolean;
   isSuspended: boolean;
@@ -408,6 +409,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     [isSuperAdmin, hasAccess, permissions]
   );
 
+  const isStrictAdmin = isSuperAdmin || (hasAccess && teamUser?.role === 'admin');
   const isAdmin = isSuperAdmin || (hasAccess && (teamUser?.role === 'admin' || permissions.manageUsers));
   const needsEmailVerification = Boolean(user && user.email && !user.emailVerified);
   const hasPasswordProvider = React.useMemo(
@@ -422,6 +424,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         user,
         loading,
         isAdmin,
+        isStrictAdmin,
         isSuperAdmin,
         hasAccess,
         isSuspended,

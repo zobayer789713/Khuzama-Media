@@ -64,6 +64,7 @@ export type AdminSection =
   | 'accounts'
   | 'personal'
   | 'campaigns'
+  | 'employees_payment'
   | 'requests'
   | 'profit'
   | 'clients'
@@ -97,10 +98,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   searchQuery,
   onNavigate,
 }) => {
-  const { user, teamUser, can } = useAuth();
+  const { user, teamUser, can, isStrictAdmin } = useAuth();
   const canOpenAccounts = can('viewAdAccounts') || can('manageAdAccounts');
   const canOpenCampaigns = can('viewCampaigns') || can('manageCampaigns');
-  const canOpenProfit = canOpenAccounts || canOpenCampaigns || can('viewDashboard');
+  const canOpenProfit = isStrictAdmin;
+  const canViewProfit = isStrictAdmin;
   const canManageAccounts = can('manageAdAccounts');
   const canManageCampaigns = can('manageCampaigns');
 
@@ -258,29 +260,31 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const recentlyUpdatedAccounts = filteredAccounts.slice(0, 5);
   const recentlyActiveCampaigns = sortCampaignsByPriority(filteredCampaigns).slice(0, 8);
 
-  // Monthly Profit Calculations (BDT — personal accounts excluded)
+  // Monthly Profit Calculations (BDT — strictly admin-only, personal accounts excluded)
   const currentMonthKey = getCurrentMonthKey();
   const currentMonthLabel = formatMonthLabel(currentMonthKey);
-  const monthlyLedger = computeMonthlyLedger({
-    monthKey: currentMonthKey,
-    dollarPurchases,
-    accounts,
-    campaigns,
-    pages,
-    clients,
-  });
-  const accSpentUsd = monthlyLedger.accountSpendUsd;
-  const accBuyingCostBdt = monthlyLedger.accountCostBdt;
-  const accSalesRevenueBdt = monthlyLedger.accountSalesBdt;
-  const accProfitBdt = monthlyLedger.accountProfitBdt;
+  const monthlyLedger = canViewProfit
+    ? computeMonthlyLedger({
+        monthKey: currentMonthKey,
+        dollarPurchases,
+        accounts,
+        campaigns,
+        pages,
+        clients,
+      })
+    : null;
+  const accSpentUsd = monthlyLedger?.accountSpendUsd ?? 0;
+  const accBuyingCostBdt = monthlyLedger?.accountCostBdt ?? 0;
+  const accSalesRevenueBdt = monthlyLedger?.accountSalesBdt ?? 0;
+  const accProfitBdt = monthlyLedger?.accountProfitBdt ?? 0;
 
-  const cmpSpentUsd = monthlyLedger.campaignSpendUsd;
-  const cmpBuyingCostBdt = monthlyLedger.campaignCostBdt;
-  const cmpSalesRevenueBdt = monthlyLedger.campaignSalesBdt;
-  const cmpProfitBdt = monthlyLedger.campaignProfitBdt;
+  const cmpSpentUsd = monthlyLedger?.campaignSpendUsd ?? 0;
+  const cmpBuyingCostBdt = monthlyLedger?.campaignCostBdt ?? 0;
+  const cmpSalesRevenueBdt = monthlyLedger?.campaignSalesBdt ?? 0;
+  const cmpProfitBdt = monthlyLedger?.campaignProfitBdt ?? 0;
 
-  const totalProfitBdt = monthlyLedger.totalProfitBdt;
-  const totalSalesRevenueBdt = monthlyLedger.totalSalesBdt;
+  const totalProfitBdt = monthlyLedger?.totalProfitBdt ?? 0;
+  const totalSalesRevenueBdt = monthlyLedger?.totalSalesBdt ?? 0;
   const profitMarginPct = totalSalesRevenueBdt > 0 ? (totalProfitBdt / totalSalesRevenueBdt) * 100 : 0;
 
   return (
@@ -619,20 +623,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   {formatCurrency(totalOutstandingBalance)}
                 </span>
               </div>
-              <div className="flex items-center justify-between py-2">
-                <span className="text-slate-600 dark:text-slate-400">
-                  {currentMonthLabel} net profit
-                </span>
-                <span
-                  className={`font-semibold tabular-nums font-mono ${
-                    totalProfitBdt >= 0
-                      ? 'text-emerald-700 dark:text-emerald-400'
-                      : 'text-red-600 dark:text-red-400'
-                  }`}
-                >
-                  {formatBdt(totalProfitBdt)}
-                </span>
-              </div>
+              {canViewProfit && (
+                <div className="flex items-center justify-between py-2">
+                  <span className="text-slate-600 dark:text-slate-400">
+                    {currentMonthLabel} net profit
+                  </span>
+                  <span
+                    className={`font-semibold tabular-nums font-mono ${
+                      totalProfitBdt >= 0
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : 'text-red-600 dark:text-red-400'
+                    }`}
+                  >
+                    {formatBdt(totalProfitBdt)}
+                  </span>
+                </div>
+              )}
             </div>
           </div>
 
@@ -648,7 +654,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <div className="flex items-center justify-between gap-2 rounded-2xl bg-slate-50 dark:bg-slate-800/50 px-3.5 py-2.5 text-xs text-slate-600 dark:text-slate-300">
               <span>
                 {personalCount > 0
-                  ? `${personalCount} personal client account${personalCount === 1 ? '' : 's'} tracked separately (excluded from profit).`
+                  ? `${personalCount} personal client account${personalCount === 1 ? '' : 's'} tracked separately${canViewProfit ? ' (excluded from profit)' : ''}.`
                   : 'All agency ad accounts are ready. No accounts pending review.'}
               </span>
               {personalCount > 0 && canOpenAccounts && (
@@ -840,7 +846,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         </div>
       </section>
 
-      {/* Monthly Profit Snapshot (flat internal hairline layout, zero card-in-card nesting) */}
+      {/* Monthly Profit Snapshot (strictly admin-only) */}
+      {canViewProfit && monthlyLedger && (
       <section className="rounded-2xl border border-slate-200/75 dark:border-slate-800 bg-white dark:bg-[#111a2e] p-6 surface-card">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-100 dark:border-slate-800">
           <div>
@@ -957,6 +964,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
         </div>
       </section>
+      )}
 
       {/* Charts Row */}
       <section className="grid grid-cols-1 lg:grid-cols-2 gap-5">

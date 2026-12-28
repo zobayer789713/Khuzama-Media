@@ -207,6 +207,13 @@ export interface WorkspacePricing {
   updatedAt: Date;
 }
 
+export interface EmployeesPaymentConfig {
+  id: 'employees_payment';
+  excludedPageIds: string[];
+  updatedByEmail?: string;
+  updatedAt: Date;
+}
+
 export interface SharedLink {
   id: string;
   token: string;

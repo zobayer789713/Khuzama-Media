@@ -2,6 +2,7 @@ import React from 'react';
 import { Bell, CheckCheck, ClipboardList } from 'lucide-react';
 import { markAllNotificationsRead, markNotificationRead } from '../services/firestoreService';
 import { formatDateTime } from '../lib/format';
+import { useAuth } from '../lib/authContext';
 import type { ActivityLog, AppNotification } from '../types';
 
 interface ActivityLogViewProps {
@@ -9,8 +10,20 @@ interface ActivityLogViewProps {
   activityLogs: ActivityLog[];
 }
 
+const ADMIN_ONLY_LOG_KEYWORDS = /dollar|rate|profit|buying|selling|pricing/i;
+
 export const ActivityLogView: React.FC<ActivityLogViewProps> = ({ notifications, activityLogs }) => {
+  const { isStrictAdmin } = useAuth();
   const unreadIds = notifications.filter((n) => !n.isRead).map((n) => n.id);
+  const visibleLogs = isStrictAdmin
+    ? activityLogs
+    : activityLogs.filter(
+        (log) =>
+          log.targetType !== 'workspace_settings' &&
+          log.targetType !== 'dollar_purchases' &&
+          !ADMIN_ONLY_LOG_KEYWORDS.test(log.action || '') &&
+          !ADMIN_ONLY_LOG_KEYWORDS.test(log.details || '')
+      );
 
   return (
     <div className="space-y-6">
@@ -81,12 +94,12 @@ export const ActivityLogView: React.FC<ActivityLogViewProps> = ({ notifications,
           </div>
 
           <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-[540px] overflow-y-auto">
-            {activityLogs.length === 0 ? (
+            {visibleLogs.length === 0 ? (
               <p className="py-10 text-center text-sm text-slate-500 dark:text-slate-400">
                 No activity events recorded yet.
               </p>
             ) : (
-              activityLogs.map((log) => (
+              visibleLogs.map((log) => (
                 <div key={log.id} className="py-3.5 space-y-1">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-sm font-semibold text-slate-900 dark:text-white">{log.action}</span>

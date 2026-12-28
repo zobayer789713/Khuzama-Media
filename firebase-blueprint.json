@@ -283,6 +283,18 @@
       },
       "required": ["id", "defaultBuyingRate", "defaultSellingRate", "currencyCode", "updatedAt"]
     },
+    "EmployeesPaymentConfig": {
+      "title": "EmployeesPaymentConfig",
+      "description": "Persisted list of excluded (minused) Facebook Page IDs for the Employees Payment USD spend calculator.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "enum": ["employees_payment"] },
+        "excludedPageIds": { "type": "array" },
+        "updatedByEmail": { "type": "string", "maxLength": 200 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "excludedPageIds", "updatedAt"]
+    },
     "ClientRequest": {
       "title": "ClientRequest",
       "description": "Client-submitted campaign request (from campaign share portal) or ad account top-up request (from ad account share portal), verified against an active secret share token.",
@@ -381,7 +393,7 @@
     },
     "/workspace_settings/{settingId}": {
       "schema": { "$ref": "#/entities/WorkspacePricing" },
-      "description": "Workspace configuration documents."
+      "description": "Workspace configuration documents: admin-only 'pricing' and campaign-accessible 'employees_payment'."
     },
     "/client_requests/{requestId}": {
       "schema": { "$ref": "#/entities/ClientRequest" },

@@ -3,6 +3,7 @@ import {
   ArrowDown,
   ArrowUp,
   BarChart2,
+  Calculator,
   Calendar,
   Check,
   ChevronRight,
@@ -107,7 +108,18 @@ interface AdCampaignsViewProps {
 }
 
 type DateFilterPreset = 'all' | 'today' | 'yesterday' | 'last_7d' | 'last_30d' | 'this_month' | 'custom';
-type ListPeriodFilter = 'all' | 'today' | 'yesterday' | 'this_month' | 'single_day';
+type ListPeriodFilter = 'all' | 'today' | 'yesterday' | 'this_month' | 'single_day' | 'custom_range';
+
+function normalizeDateRange(start: string, end: string): [string, string] {
+  const s = (start || '').trim();
+  const e = (end || '').trim();
+  if (s && e && s > e) return [e, s];
+  return [s || e, e || s];
+}
+
+function getDefaultRangeStart(timeZone: string, daysBack = 3): string {
+  return formatDateInTimeZone(new Date(Date.now() - daysBack * 86400000), timeZone);
+}
 
 interface CampaignAccountOption {
   actId: string;
@@ -180,7 +192,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
   searchQuery,
   initialPageId,
 }) => {
-  const { can, isAdmin } = useAuth();
+  const { can, isAdmin, isStrictAdmin } = useAuth();
   const canManageCampaigns = can('manageCampaigns');
   const canShareLinks = can('manageShareLinks');
 
@@ -238,6 +250,17 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
   const [selectedDayDate, setSelectedDayDate] = useState<string>(() =>
     formatDateInTimeZone(new Date(), 'Asia/Dhaka')
   );
+  const [rangeStartDate, setRangeStartDate] = useState<string>(() =>
+    getDefaultRangeStart('Asia/Dhaka', 3)
+  );
+  const [rangeEndDate, setRangeEndDate] = useState<string>(() =>
+    formatDateInTimeZone(new Date(), 'Asia/Dhaka')
+  );
+  const [showDueCalc, setShowDueCalc] = useState(false);
+  const [duePaidUsd, setDuePaidUsd] = useState('');
+  const [dueRateBdt, setDueRateBdt] = useState('');
+  const [duePaidBdt, setDuePaidBdt] = useState('');
+  const [dueCopied, setDueCopied] = useState(false);
   const [syncingScope, setSyncingScope] = useState<'ALL' | string | null>(null);
   const isSyncingAny = syncingScope !== null;
   const [cleaning, setCleaning] = useState(false);
@@ -598,8 +621,22 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
         ? filterDailySeriesByPeriod(cmp.dailySeries || [], 'custom', 'Asia/Dhaka', selectedDayDate, selectedDayDate)
         : [];
     }
+    if (listPeriod === 'custom_range') {
+      const [ns, ne] = normalizeDateRange(rangeStartDate, rangeEndDate);
+      return ns && ne
+        ? filterDailySeriesByPeriod(cmp.dailySeries || [], 'custom', 'Asia/Dhaka', ns, ne)
+        : [];
+    }
     return filterDailySeriesByPeriod(cmp.dailySeries || [], listPeriod, 'Asia/Dhaka');
   };
+
+  const [normRangeStart, normRangeEnd] = normalizeDateRange(rangeStartDate, rangeEndDate);
+  const formattedRangeLabel =
+    normRangeStart && normRangeEnd
+      ? normRangeStart === normRangeEnd
+        ? formatDateShort(normRangeStart)
+        : `${formatDateShort(normRangeStart)} – ${formatDateShort(normRangeEnd)}`
+      : 'Date Range';
 
   const listPeriodLabel =
     listPeriod === 'today'
@@ -610,7 +647,9 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
           ? 'This Month'
           : listPeriod === 'single_day' && selectedDayDate
             ? formatDateShort(selectedDayDate)
-            : '';
+            : listPeriod === 'custom_range'
+              ? formattedRangeLabel
+              : '';
 
   const metrics = useMemo(() => {
     let spent = 0;
@@ -668,7 +707,47 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
       costSummary,
       activeCampaigns: pageCampaigns.filter((c) => c.status === 'Active').length,
     };
-  }, [pageCampaigns, pageAllCampaigns, currentMonthKey, listPeriod, selectedDayDate]);
+  }, [pageCampaigns, pageAllCampaigns, currentMonthKey, listPeriod, selectedDayDate, rangeStartDate, rangeEndDate]);
+
+  // Exact Date Range Spend & Per-Page Breakdown for Due Calculator (ignores Active/Paused/Completed filters)
+  const dueCalculatorData = useMemo(() => {
+    const [ns, ne] = normalizeDateRange(rangeStartDate, rangeEndDate);
+    const computeCampaignRangeSpend = (c: Campaign): number => {
+      if (!ns || !ne) return 0;
+      const pts = filterDailySeriesByPeriod(c.dailySeries || [], 'custom', 'Asia/Dhaka', ns, ne);
+      return pts.reduce((s, d) => s + Math.max(0, Number(d.spend || 0)), 0);
+    };
+
+    const totalRangeSpend = Number(
+      pageAllCampaigns.reduce((s, c) => s + computeCampaignRangeSpend(c), 0).toFixed(2)
+    );
+
+    const breakdown: Array<{ pageId: string; pageName: string; metaPageId?: string; profileImageUrl?: string; spend: number; campaignCount: number }> = [];
+    if (isMergedPagesView && activeMergedLink && Array.isArray(activeMergedLink.mergedPageIds)) {
+      for (const pid of activeMergedLink.mergedPageIds) {
+        const pg = pageById.get(pid);
+        const pgCmps = pageAllCampaigns.filter((c) => c.pageId === pid);
+        const pgSpend = Number(
+          pgCmps.reduce((s, c) => s + computeCampaignRangeSpend(c), 0).toFixed(2)
+        );
+        breakdown.push({
+          pageId: pid,
+          pageName: pg?.pageName || pgCmps[0]?.pageName || 'Unknown Page',
+          metaPageId: pg?.metaPageId,
+          profileImageUrl: pg?.profileImageUrl,
+          spend: pgSpend,
+          campaignCount: pgCmps.length,
+        });
+      }
+    }
+
+    return {
+      normStart: ns,
+      normEnd: ne,
+      totalRangeSpend,
+      breakdown,
+    };
+  }, [pageAllCampaigns, rangeStartDate, rangeEndDate, isMergedPagesView, activeMergedLink, pageById]);
 
   const handleSyncFromMeta = async (
     targetPage?: FacebookPage | null,
@@ -1799,6 +1878,301 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
               );
             })()}
 
+            {/* Date Range Spend & Due Calculator — works for Single Page, Merged Pages & All Pages */}
+            {(() => {
+              const scopeTitle =
+                isMergedPagesView && activeMergedLink
+                  ? `${activeMergedLink.clientName || activeMergedLink.targetName} (${activeMergedLink.mergedPageIds?.length || 0} merged pages)`
+                  : activePage
+                    ? activePage.pageName
+                    : `All Pages · ${selectedCampaignAccount.accountName}`;
+              const parsedPaidUsd = parseFloat(duePaidUsd);
+              const paidUsdVal = Number.isFinite(parsedPaidUsd) && parsedPaidUsd > 0 ? parsedPaidUsd : 0;
+              const dueRemainingUsd = Number((dueCalculatorData.totalRangeSpend - paidUsdVal).toFixed(2));
+
+              const parsedRate = parseFloat(dueRateBdt);
+              const rateBdtVal = isStrictAdmin && Number.isFinite(parsedRate) && parsedRate > 0 ? parsedRate : 0;
+              const parsedPaidBdt = parseFloat(duePaidBdt);
+              const paidBdtVal = isStrictAdmin && Number.isFinite(parsedPaidBdt) && parsedPaidBdt > 0 ? parsedPaidBdt : 0;
+              const totalBillBdt = Number((dueCalculatorData.totalRangeSpend * rateBdtVal).toFixed(2));
+              const dueRemainingBdt = Number((totalBillBdt - paidBdtVal).toFixed(2));
+
+              const handleCopyDueSummary = async () => {
+                const lines: string[] = [
+                  `Due Calculation: ${scopeTitle}`,
+                  `Date Range: ${formattedRangeLabel}`,
+                  `Range Spend (USD): ${formatCurrency(dueCalculatorData.totalRangeSpend)}`,
+                ];
+                if (dueCalculatorData.breakdown.length > 1) {
+                  lines.push('--- Per-Page Breakdown ---');
+                  for (const row of dueCalculatorData.breakdown) {
+                    lines.push(`${row.pageName}: ${formatCurrency(row.spend)}`);
+                  }
+                }
+                if (paidUsdVal > 0) {
+                  lines.push(`Paid (USD): ${formatCurrency(paidUsdVal)}`);
+                }
+                lines.push(
+                  `${dueRemainingUsd < 0 ? 'Advance / Overpaid' : 'Due Remaining'} (USD): ${formatCurrency(Math.abs(dueRemainingUsd))}`
+                );
+                if (isStrictAdmin && rateBdtVal > 0) {
+                  lines.push(`Rate: ৳${rateBdtVal}/$`);
+                  lines.push(`Total Bill (BDT): ৳${totalBillBdt.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`);
+                  if (paidBdtVal > 0) {
+                    lines.push(`Paid (BDT): ৳${paidBdtVal.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`);
+                  }
+                  lines.push(
+                    `${dueRemainingBdt < 0 ? 'Advance / Overpaid' : 'Due Remaining'} (BDT): ৳${Math.abs(dueRemainingBdt).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+                  );
+                }
+                try {
+                  await navigator.clipboard.writeText(lines.join('\n'));
+                  setDueCopied(true);
+                  window.setTimeout(() => setDueCopied(false), 2000);
+                } catch {
+                  // Ignore clipboard failure
+                }
+              };
+
+              return (
+                <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xs overflow-hidden">
+                  <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 shrink-0">
+                        <Calculator className="h-4 w-4" />
+                      </span>
+                      <div className="min-w-0">
+                        <div className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white truncate">
+                          Date Range &amp; Due Calculator
+                        </div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate tabular-nums">
+                          {scopeTitle} · {formattedRangeLabel}:{' '}
+                          <span className="font-mono font-bold text-blue-700 dark:text-blue-400">
+                            {formatCurrency(dueCalculatorData.totalRangeSpend)}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowDueCalc((v) => !v)}
+                      className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
+                        showDueCalc
+                          ? 'border-blue-600 dark:border-blue-500 bg-blue-600 text-white'
+                          : 'border-blue-200 dark:border-blue-800/70 bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/70'
+                      }`}
+                    >
+                      <Calculator className="h-3.5 w-3.5" />
+                      {showDueCalc ? 'Hide Calculator' : 'Open Due Calculator'}
+                    </button>
+                  </div>
+
+                  {showDueCalc && (
+                    <div className="border-t border-slate-100 dark:border-slate-800 p-4 sm:p-5 space-y-4 bg-slate-50/50 dark:bg-slate-900/60">
+                      {/* Date Range Selector */}
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-200">
+                          <span className="inline-flex items-center gap-1 text-slate-500 dark:text-slate-400">
+                            <Calendar className="h-3.5 w-3.5 shrink-0" />
+                            From
+                          </span>
+                          <input
+                            type="date"
+                            value={rangeStartDate}
+                            onChange={(e) => setRangeStartDate(e.target.value)}
+                            aria-label="Due calculator start date"
+                            className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-xs font-semibold text-slate-900 dark:text-white focus:border-blue-500 focus:outline-none"
+                          />
+                          <span className="text-slate-400">to</span>
+                          <input
+                            type="date"
+                            value={rangeEndDate}
+                            onChange={(e) => setRangeEndDate(e.target.value)}
+                            aria-label="Due calculator end date"
+                            className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-xs font-semibold text-slate-900 dark:text-white focus:border-blue-500 focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setListPeriod('custom_range')}
+                            className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-[11px] font-semibold text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-950/60 whitespace-nowrap transition-colors"
+                          >
+                            Apply to Campaigns
+                          </button>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyDueSummary()}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap transition-colors"
+                        >
+                          {dueCopied ? (
+                            <>
+                              <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                              Copied
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-3.5 w-3.5" />
+                              Copy Summary
+                            </>
+                          )}
+                        </button>
+                      </div>
+
+                      {/* Merged Pages Breakdown */}
+                      {dueCalculatorData.breakdown.length > 1 && (
+                        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
+                          <div className="px-3.5 py-2 bg-slate-50 dark:bg-slate-800/60 border-b border-slate-100 dark:border-slate-800 text-[11px] font-semibold text-slate-600 dark:text-slate-300 flex items-center justify-between">
+                            <span>Per-Page Spend ({formattedRangeLabel})</span>
+                            <span>{dueCalculatorData.breakdown.length} pages</span>
+                          </div>
+                          <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                            {dueCalculatorData.breakdown.map((row) => (
+                              <div
+                                key={row.pageId}
+                                className="flex items-center justify-between gap-2 px-3.5 py-2 text-xs"
+                              >
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <PageAvatar
+                                    pageName={row.pageName}
+                                    metaPageId={row.metaPageId}
+                                    imageUrl={row.profileImageUrl}
+                                    size="sm"
+                                  />
+                                  <span className="font-semibold text-slate-900 dark:text-white truncate">
+                                    {row.pageName}
+                                  </span>
+                                </div>
+                                <span className="font-mono font-bold text-slate-900 dark:text-white tabular-nums shrink-0">
+                                  {formatCurrency(row.spend)}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* USD Due Inputs & Summary */}
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3">
+                          <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                            Range Spend (USD)
+                          </div>
+                          <div className="mt-1 font-mono text-lg font-extrabold text-slate-900 dark:text-white tabular-nums">
+                            {formatCurrency(dueCalculatorData.totalRangeSpend)}
+                          </div>
+                        </div>
+
+                        <label className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 block">
+                          <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 block">
+                            Paid Amount (USD)
+                          </span>
+                          <input
+                            type="number"
+                            min="0"
+                            step="0.01"
+                            inputMode="decimal"
+                            value={duePaidUsd}
+                            onChange={(e) => setDuePaidUsd(e.target.value)}
+                            placeholder="0.00"
+                            className="mt-1 w-full bg-transparent font-mono text-lg font-bold text-slate-900 dark:text-white placeholder:text-slate-300 dark:placeholder:text-slate-600 focus:outline-none tabular-nums"
+                          />
+                        </label>
+
+                        <div
+                          className={`rounded-xl border p-3 ${
+                            dueRemainingUsd > 0
+                              ? 'border-amber-200 dark:border-amber-900/70 bg-amber-50/70 dark:bg-amber-950/30'
+                              : 'border-emerald-200 dark:border-emerald-900/70 bg-emerald-50/70 dark:bg-emerald-950/30'
+                          }`}
+                        >
+                          <div
+                            className={`text-[11px] font-medium ${
+                              dueRemainingUsd > 0
+                                ? 'text-amber-700 dark:text-amber-300'
+                                : 'text-emerald-700 dark:text-emerald-300'
+                            }`}
+                          >
+                            {dueRemainingUsd < 0 ? 'Advance / Overpaid (USD)' : 'Due Remaining (USD)'}
+                          </div>
+                          <div
+                            className={`mt-1 font-mono text-lg font-extrabold tabular-nums ${
+                              dueRemainingUsd > 0
+                                ? 'text-amber-700 dark:text-amber-300'
+                                : 'text-emerald-700 dark:text-emerald-300'
+                            }`}
+                          >
+                            {formatCurrency(Math.abs(dueRemainingUsd))}
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Strict Admin-Only BDT Rate & Due Calculator (Hidden from non-admins to protect rate/profit privacy) */}
+                      {isStrictAdmin && (
+                        <div className="rounded-xl border border-violet-200/80 dark:border-violet-900/60 bg-violet-50/40 dark:bg-violet-950/20 p-3.5 space-y-3">
+                          <div className="flex items-center justify-between text-[11px] font-semibold text-violet-700 dark:text-violet-300">
+                            <span>Optional BDT Billing Calculation</span>
+                            <span>Admin only</span>
+                          </div>
+                          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                            <label className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 block">
+                              <span className="text-[10px] font-medium text-slate-500 dark:text-slate-400 block">
+                                Rate (৳/$)
+                              </span>
+                              <input
+                                type="number"
+                                min="0"
+                                step="0.5"
+                                inputMode="decimal"
+                                value={dueRateBdt}
+                                onChange={(e) => setDueRateBdt(e.target.value)}
+                                placeholder="e.g. 135"
+                                className="mt-0.5 w-full bg-transparent font-mono text-sm font-bold text-slate-900 dark:text-white placeholder:text-slate-300 dark:placeholder:text-slate-600 focus:outline-none tabular-nums"
+                              />
+                            </label>
+
+                            <div className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2">
+                              <div className="text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                                Total Bill (৳)
+                              </div>
+                              <div className="mt-0.5 font-mono text-sm font-bold text-slate-900 dark:text-white tabular-nums">
+                                ৳{totalBillBdt.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                              </div>
+                            </div>
+
+                            <label className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 block">
+                              <span className="text-[10px] font-medium text-slate-500 dark:text-slate-400 block">
+                                Paid (৳)
+                              </span>
+                              <input
+                                type="number"
+                                min="0"
+                                step="1"
+                                inputMode="decimal"
+                                value={duePaidBdt}
+                                onChange={(e) => setDuePaidBdt(e.target.value)}
+                                placeholder="0.00"
+                                className="mt-0.5 w-full bg-transparent font-mono text-sm font-bold text-slate-900 dark:text-white placeholder:text-slate-300 dark:placeholder:text-slate-600 focus:outline-none tabular-nums"
+                              />
+                            </label>
+
+                            <div className="rounded-lg border border-violet-200 dark:border-violet-800/70 bg-white dark:bg-slate-900 px-3 py-2">
+                              <div className="text-[10px] font-medium text-violet-700 dark:text-violet-300">
+                                {dueRemainingBdt < 0 ? 'Advance (৳)' : 'Due Remaining (৳)'}
+                              </div>
+                              <div className="mt-0.5 font-mono text-sm font-extrabold text-violet-700 dark:text-violet-300 tabular-nums">
+                                ৳{Math.abs(dueRemainingBdt).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
             {/* Performance Overview (Mirrors Client Report metrics without profit/rates) */}
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3.5">
               {(() => {
@@ -1960,6 +2334,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                         { id: 'today', label: 'Today' },
                         { id: 'yesterday', label: 'Yesterday' },
                         { id: 'this_month', label: 'This Month' },
+                        { id: 'custom_range', label: 'Date Range' },
                       ] as const
                     ).map((opt) => (
                       <button
@@ -2001,6 +2376,34 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                     </span>
                   )}
                 </div>
+                {listPeriod === 'custom_range' && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-blue-200 dark:border-blue-800/70 bg-blue-50/70 dark:bg-blue-950/40 px-3 py-2">
+                    <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-200">
+                      <span className="inline-flex items-center gap-1 text-blue-700 dark:text-blue-300">
+                        <Calendar className="h-3.5 w-3.5 shrink-0" />
+                        From
+                      </span>
+                      <input
+                        type="date"
+                        value={rangeStartDate}
+                        onChange={(e) => setRangeStartDate(e.target.value)}
+                        aria-label="Campaign list start date"
+                        className="rounded-lg border border-blue-300 dark:border-blue-700 bg-white dark:bg-slate-900 px-2 py-1 text-xs font-semibold text-slate-900 dark:text-white focus:border-blue-500 focus:outline-none"
+                      />
+                      <span className="text-slate-500 dark:text-slate-400">to</span>
+                      <input
+                        type="date"
+                        value={rangeEndDate}
+                        onChange={(e) => setRangeEndDate(e.target.value)}
+                        aria-label="Campaign list end date"
+                        className="rounded-lg border border-blue-300 dark:border-blue-700 bg-white dark:bg-slate-900 px-2 py-1 text-xs font-semibold text-slate-900 dark:text-white focus:border-blue-500 focus:outline-none"
+                      />
+                    </div>
+                    <span className="text-[11px] font-semibold text-blue-700 dark:text-blue-300 tabular-nums">
+                      All campaigns total: {formatCurrency(dueCalculatorData.totalRangeSpend)}
+                    </span>
+                  </div>
+                )}
               </div>
 
               {pageCampaigns.length === 0 ? (

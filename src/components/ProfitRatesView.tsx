@@ -53,11 +53,11 @@ export const ProfitRatesView: React.FC<ProfitRatesViewProps> = ({
   dollarPurchases,
   searchQuery,
 }) => {
-  const { can } = useAuth();
-  const canEditLedger = can('manageAdAccounts') || can('manageCampaigns');
-  const canEditClientRates = canEditLedger || can('manageClients');
-  const canLinkAccounts = can('manageAdAccounts') || can('manageClients');
-  const canLinkPages = can('manageCampaigns') || can('manageClients');
+  const { isStrictAdmin } = useAuth();
+  const canEditLedger = isStrictAdmin;
+  const canEditClientRates = isStrictAdmin;
+  const canLinkAccounts = isStrictAdmin;
+  const canLinkPages = isStrictAdmin;
 
   const availableMonths = useMemo(
     () => getAvailableMonths(accounts, campaigns, dollarPurchases),
@@ -292,6 +292,18 @@ export const ProfitRatesView: React.FC<ProfitRatesViewProps> = ({
 
   const displayedPurchases = showAllPurchaseMonths ? dollarPurchases : ledger.monthPurchases;
   const marginPct = ledger.totalSalesBdt > 0 ? (ledger.totalProfitBdt / ledger.totalSalesBdt) * 100 : 0;
+
+  if (!isStrictAdmin) {
+    return (
+      <div className="mx-auto max-w-lg rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111a2e] p-8 text-center surface-card">
+        <ShieldAlert className="mx-auto h-8 w-8 text-amber-500" />
+        <h2 className="mt-3 text-lg font-bold text-slate-900 dark:text-white">Admin Access Only</h2>
+        <p className="mt-2 text-sm text-slate-500 dark:text-slate-400">
+          Profit &amp; dollar rate records are private and visible only to workspace administrators.
+        </p>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-8">

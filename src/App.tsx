@@ -3,6 +3,7 @@ import {
   BarChart3,
   Bell,
   Building2,
+  Calculator,
   CreditCard,
   Inbox,
   Layers,
@@ -28,6 +29,7 @@ import { PersonalClientsView } from './components/PersonalClientsView';
 import { AdCampaignsView } from './components/AdCampaignsView';
 import { ClientRequestsView } from './components/ClientRequestsView';
 import { ClientsView } from './components/ClientsView';
+import { EmployeesPaymentView } from './components/EmployeesPaymentView';
 import { ProfitRatesView } from './components/ProfitRatesView';
 import { UsersView } from './components/UsersView';
 import { ActivityLogView } from './components/ActivityLogView';
@@ -82,6 +84,7 @@ import {
   subscribeClientRequests,
   subscribeClients,
   subscribeDollarPurchases,
+  subscribeEmployeesPaymentConfig,
   subscribeFacebookPages,
   subscribeNotifications,
   subscribeSharedLinks,
@@ -114,7 +117,7 @@ type NavItem = {
 };
 
 const AdminWorkspace: React.FC = () => {
-  const { user, loading, hasAccess, isSuspended, needsEmailVerification, teamUser, can, signOut } = useAuth();
+  const { user, loading, hasAccess, isStrictAdmin, isSuspended, needsEmailVerification, teamUser, can, signOut } = useAuth();
   const [section, setSection] = useState<AdminSection>(() => {
     if (typeof window !== 'undefined') {
       const initial = new URLSearchParams(window.location.search).get('section');
@@ -140,6 +143,7 @@ const AdminWorkspace: React.FC = () => {
   const [teamUsers, setTeamUsers] = useState<TeamUser[]>([]);
   const [pricing, setPricing] = useState<WorkspacePricing | null>(null);
   const [dollarPurchases, setDollarPurchases] = useState<DollarPurchase[]>([]);
+  const [employeesPaymentExcludedIds, setEmployeesPaymentExcludedIds] = useState<string[]>([]);
   const [clientRequests, setClientRequests] = useState<ClientRequest[]>([]);
   const [soundEnabled, setSoundEnabled] = useState<boolean>(() => isRequestSoundEnabled());
   const [reminderEnabled, setReminderEnabled] = useState<boolean>(() => isRequestReminderEnabled());
@@ -189,13 +193,10 @@ const AdminWorkspace: React.FC = () => {
       can('manageClients'));
   const canLogs = hasAccess && (can('viewActivityLogs') || can('viewDashboard'));
   const canUsers = hasAccess && can('manageUsers');
-  const canProfit =
+  const canProfit = hasAccess && isStrictAdmin;
+  const canEmployeesPayment =
     hasAccess &&
-    (can('viewDashboard') ||
-      can('viewAdAccounts') ||
-      can('manageAdAccounts') ||
-      can('viewCampaigns') ||
-      can('manageCampaigns'));
+    (isStrictAdmin || can('viewCampaigns') || can('manageCampaigns') || can('viewDashboard'));
 
   const canRequests =
     hasAccess &&
@@ -226,6 +227,7 @@ const AdminWorkspace: React.FC = () => {
       setTeamUsers([]);
       setPricing(null);
       setDollarPurchases([]);
+      setEmployeesPaymentExcludedIds([]);
       setClientRequests([]);
       initialRequestsLoadedRef.current = false;
       seenRequestIdsRef.current.clear();
@@ -257,6 +259,12 @@ const AdminWorkspace: React.FC = () => {
     } else {
       setPricing(null);
       setDollarPurchases([]);
+    }
+
+    if (canEmployeesPayment) {
+      unsubs.push(subscribeEmployeesPaymentConfig(setEmployeesPaymentExcludedIds));
+    } else {
+      setEmployeesPaymentExcludedIds([]);
     }
 
     if (canLogs) {
@@ -291,6 +299,7 @@ const AdminWorkspace: React.FC = () => {
     canCampaigns,
     canSharedLinks,
     canProfit,
+    canEmployeesPayment,
     canLogs,
     canUsers,
     canRequests,
@@ -709,6 +718,9 @@ const AdminWorkspace: React.FC = () => {
     if (canProfit) {
       items.push({ id: 'profit', label: 'Profit & rates', icon: TrendingUp });
     }
+    if (canEmployeesPayment) {
+      items.push({ id: 'employees_payment', label: 'Employees Payment', icon: Calculator });
+    }
     if (can('manageClients')) {
       items.push({ id: 'clients', label: 'Clients', icon: Building2 });
     }
@@ -727,6 +739,7 @@ const AdminWorkspace: React.FC = () => {
   }, [
     can,
     canProfit,
+    canEmployeesPayment,
     canRequests,
     agencyAccounts.length,
     personalAccounts.length,
@@ -739,6 +752,7 @@ const AdminWorkspace: React.FC = () => {
     if (target === 'dashboard') return can('viewDashboard');
     if (target === 'accounts' || target === 'personal') return can('viewAdAccounts') || can('manageAdAccounts');
     if (target === 'campaigns') return can('viewCampaigns') || can('manageCampaigns');
+    if (target === 'employees_payment') return canEmployeesPayment;
     if (target === 'requests') return canRequests;
     if (target === 'profit') return canProfit;
     if (target === 'clients') return can('manageClients');
@@ -1236,6 +1250,15 @@ const AdminWorkspace: React.FC = () => {
                     pricing={pricing}
                     searchQuery={searchQuery}
                     initialPageId={navPageId}
+                  />
+                )}
+
+                {section === 'employees_payment' && canAccessSection('employees_payment') && (
+                  <EmployeesPaymentView
+                    pages={visiblePages}
+                    campaigns={visibleCampaigns}
+                    excludedPageIds={employeesPaymentExcludedIds}
+                    searchQuery={searchQuery}
                   />
                 )}
 

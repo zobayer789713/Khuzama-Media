@@ -471,6 +471,50 @@ export async function saveWorkspacePricing(input: {
   }
 }
 
+export function subscribeEmployeesPaymentConfig(
+  onData: (excludedPageIds: string[]) => void
+) {
+  return onSnapshot(
+    doc(db, 'workspace_settings', 'employees_payment'),
+    (snap) => {
+      if (!snap.exists()) {
+        onData([]);
+        return;
+      }
+      const v = snap.data();
+      const raw = Array.isArray(v.excludedPageIds) ? v.excludedPageIds : [];
+      onData(
+        raw
+          .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+          .slice(0, 200)
+      );
+    },
+    (err) => handleFirestoreError(err, OperationType.GET, 'workspace_settings/employees_payment')
+  );
+}
+
+export async function saveEmployeesPaymentExcludedPages(excludedPageIds: string[]) {
+  const user = auth.currentUser;
+  const cleanIds = Array.from(
+    new Set(
+      excludedPageIds
+        .map((id) => String(id || '').trim())
+        .filter((id) => id.length > 0 && id.length <= 128)
+    )
+  ).slice(0, 200);
+
+  try {
+    await setDoc(doc(db, 'workspace_settings', 'employees_payment'), {
+      id: 'employees_payment',
+      excludedPageIds: cleanIds,
+      updatedByEmail: (user?.email || 'hridoy.az789@gmail.com').slice(0, 200),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, 'workspace_settings/employees_payment');
+  }
+}
+
 export function subscribeSharedLinks(onData: (items: SharedLink[]) => void) {
   const q = query(collection(db, 'shared_links'), orderBy('createdAt', 'desc'));
   return onSnapshot(

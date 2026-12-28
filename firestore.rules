@@ -199,11 +199,14 @@ service cloud.firestore {
           request.method == 'update' &&
           request.resource.data.createdAt == resource.data.createdAt && (
             (
-              perm1(em, 'manageClients') &&
+              isAdmin() &&
               request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'clientType', 'sellingRateBdt', 'mergedPageIds', 'phone', 'email', 'notes', 'updatedAt'])
             ) || (
+              perm1(em, 'manageClients') &&
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'clientType', 'mergedPageIds', 'phone', 'email', 'notes', 'updatedAt'])
+            ) || (
               (perm1(em, 'manageAdAccounts') || perm1(em, 'manageCampaigns')) &&
-              request.resource.data.diff(resource.data).affectedKeys().hasOnly(['sellingRateBdt', 'mergedPageIds', 'updatedAt'])
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly(['mergedPageIds', 'updatedAt'])
             )
           )
         );
@@ -265,7 +268,6 @@ service cloud.firestore {
           request.resource.data.id == resource.data.id &&
           request.resource.data.createdAt == resource.data.createdAt && (
             perm1(em, 'manageAdAccounts') ||
-            (perm1(em, 'manageCampaigns') && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['dollarBuyingRate', 'dollarSellingRate', 'updatedAt'])) ||
             (perm1(em, 'manageClients') && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['clientId', 'clientName', 'updatedAt']))
           )
         );
@@ -387,7 +389,7 @@ service cloud.firestore {
               ((!('createdAt' in resource.data) || !(resource.data.createdAt is timestamp)) && request.resource.data.createdAt == request.time)
             )
           ) || (
-            perm1(request.auth.token.email.lower(), 'manageAdAccounts') &&
+            isAdmin() &&
             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['dollarBuyingRate', 'dollarSellingRate', 'updatedAt']) &&
             'createdAt' in resource.data && request.resource.data.createdAt == resource.data.createdAt
           )
@@ -416,9 +418,9 @@ service cloud.firestore {
           d.createdAt is timestamp && d.updatedAt is timestamp;
       }
 
-      allow get: if isValidId(purchaseId) && hasPermAny('viewDashboard', 'viewAdAccounts', 'manageAdAccounts', 'viewCampaigns', 'manageCampaigns', '');
-      allow list: if hasPermAny('viewDashboard', 'viewAdAccounts', 'manageAdAccounts', 'viewCampaigns', 'manageCampaigns', '');
-      allow create, update: if hasPermAny('manageAdAccounts', 'manageCampaigns', '', '', '', '') &&
+      allow get: if isValidId(purchaseId) && isAdmin();
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() &&
         isValidId(purchaseId) && validPurchase(request.resource.data) && request.resource.data.updatedAt == request.time && (
           (request.method == 'create' && request.resource.data.createdAt == request.time) ||
           (
@@ -428,33 +430,64 @@ service cloud.firestore {
             request.resource.data.createdByEmail == resource.data.createdByEmail
           )
         );
-      allow delete: if hasPermAny('manageAdAccounts', 'manageCampaigns', '', '', '', '') && isValidId(purchaseId);
+      allow delete: if isAdmin() && isValidId(purchaseId);
     }
 
     match /workspace_settings/{settingId} {
-      allow get: if isValidId(settingId) && hasPermAny('viewDashboard', 'viewAdAccounts', 'manageAdAccounts', 'viewCampaigns', 'manageCampaigns', '');
-      allow list: if hasPermAny('viewDashboard', 'viewAdAccounts', 'manageAdAccounts', 'viewCampaigns', 'manageCampaigns', '');
-      allow create, update: if hasPermAny('manageAdAccounts', 'manageCampaigns', '', '', '', '') &&
-        isValidId(settingId) && settingId == 'pricing' &&
-        request.resource.data.keys().hasAll(['id', 'defaultBuyingRate', 'defaultSellingRate', 'currencyCode', 'updatedAt']) &&
-        request.resource.data.keys().hasOnly([
-          'id', 'defaultBuyingRate', 'defaultSellingRate',
-          'campaignBuyingRate', 'campaignSellingRate',
-          'currencyCode', 'updatedByEmail', 'updatedAt'
-        ]) &&
-        request.resource.data.id == 'pricing' &&
-        request.resource.data.defaultBuyingRate is number && request.resource.data.defaultBuyingRate >= 0 &&
-        request.resource.data.defaultSellingRate is number && request.resource.data.defaultSellingRate >= 0 &&
-        optNum(request.resource.data, 'campaignBuyingRate') && optNum(request.resource.data, 'campaignSellingRate') &&
-        request.resource.data.currencyCode is string && request.resource.data.currencyCode.size() >= 1 && request.resource.data.currencyCode.size() <= 10 &&
-        optStr(request.resource.data, 'updatedByEmail', 200) &&
-        request.resource.data.updatedAt is timestamp && request.resource.data.updatedAt == request.time && (
-          request.method == 'create' ||
-          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-            'defaultBuyingRate', 'defaultSellingRate', 'campaignBuyingRate', 'campaignSellingRate',
+      function validPricingSettings(d) {
+        return d.keys().hasAll(['id', 'defaultBuyingRate', 'defaultSellingRate', 'currencyCode', 'updatedAt']) &&
+          d.keys().hasOnly([
+            'id', 'defaultBuyingRate', 'defaultSellingRate',
+            'campaignBuyingRate', 'campaignSellingRate',
             'currencyCode', 'updatedByEmail', 'updatedAt'
-          ])
-        );
+          ]) &&
+          d.id == 'pricing' &&
+          d.defaultBuyingRate is number && d.defaultBuyingRate >= 0 &&
+          d.defaultSellingRate is number && d.defaultSellingRate >= 0 &&
+          optNum(d, 'campaignBuyingRate') && optNum(d, 'campaignSellingRate') &&
+          d.currencyCode is string && d.currencyCode.size() >= 1 && d.currencyCode.size() <= 10 &&
+          optStr(d, 'updatedByEmail', 200) &&
+          d.updatedAt is timestamp && d.updatedAt == request.time;
+      }
+
+      function validEmployeesPaymentSettings(d) {
+        return d.keys().hasAll(['id', 'excludedPageIds', 'updatedAt']) &&
+          d.keys().hasOnly(['id', 'excludedPageIds', 'updatedByEmail', 'updatedAt']) &&
+          d.id == 'employees_payment' &&
+          d.excludedPageIds is list &&
+          d.excludedPageIds.size() <= 200 &&
+          (d.excludedPageIds.size() == 0 || d.excludedPageIds[0] is string) &&
+          optStr(d, 'updatedByEmail', 200) &&
+          d.updatedAt is timestamp && d.updatedAt == request.time;
+      }
+
+      allow get: if isValidId(settingId) && (
+        (settingId == 'pricing' && isAdmin()) ||
+        (settingId == 'employees_payment' && hasPermAny('viewCampaigns', 'manageCampaigns', 'viewDashboard', '', '', ''))
+      );
+      allow list: if isAdmin();
+      allow create, update: if isValidId(settingId) && (
+        (
+          settingId == 'pricing' &&
+          isAdmin() &&
+          validPricingSettings(request.resource.data) && (
+            request.method == 'create' ||
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'defaultBuyingRate', 'defaultSellingRate', 'campaignBuyingRate', 'campaignSellingRate',
+              'currencyCode', 'updatedByEmail', 'updatedAt'
+            ])
+          )
+        ) || (
+          settingId == 'employees_payment' &&
+          (isAdmin() || hasPerm('manageCampaigns')) &&
+          validEmployeesPaymentSettings(request.resource.data) && (
+            request.method == 'create' ||
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'excludedPageIds', 'updatedByEmail', 'updatedAt'
+            ])
+          )
+        )
+      );
       allow delete: if false;
     }
 

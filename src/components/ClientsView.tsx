@@ -50,7 +50,7 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
   sharedLinks,
   searchQuery,
 }) => {
-  const { can } = useAuth();
+  const { can, isStrictAdmin } = useAuth();
   const canManageClients = can('manageClients');
   const canShareLinks = can('manageShareLinks');
   const canLinkAccounts = can('manageAdAccounts') || canManageClients;
@@ -155,7 +155,7 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
         await updateClient(editing.id, {
           name,
           clientType,
-          sellingRateBdt: parsedRate,
+          ...(isStrictAdmin ? { sellingRateBdt: parsedRate } : {}),
           mergedPageIds: pageList,
           phone,
           email,
@@ -165,7 +165,7 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
         await createClient({
           name,
           clientType,
-          sellingRateBdt: parsedRate,
+          ...(isStrictAdmin ? { sellingRateBdt: parsedRate } : {}),
           mergedPageIds: pageList,
           phone,
           email,
@@ -401,10 +401,14 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
                           >
                             {effType === 'campaign_page' ? 'Campaign Page Client' : 'Ad Account Client'}
                           </span>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-mono font-semibold text-slate-700 dark:text-slate-200">
-                            Sell Rate: ৳{sellingRate.toFixed(2)}/$
-                          </span>
+                          {isStrictAdmin && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-mono font-semibold text-slate-700 dark:text-slate-200">
+                                Sell Rate: ৳{sellingRate.toFixed(2)}/$
+                              </span>
+                            </>
+                          )}
                         </div>
                         {(client.phone || client.email) && (
                           <div className="mt-1 flex flex-wrap items-center gap-3 text-xs text-slate-500 dark:text-slate-400">
@@ -627,20 +631,22 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
                   <option value="campaign_page">Ad Campaign Client (By Page)</option>
                 </select>
               </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                  Dollar Selling Rate (৳ / $1)
-                </label>
-                <input
-                  type="number"
-                  min="0"
-                  step="0.01"
-                  value={sellingRateStr}
-                  onChange={(e) => setSellingRateStr(e.target.value)}
-                  placeholder="e.g. 135"
-                  className={`${inputCls} font-mono tabular-nums`}
-                />
-              </div>
+              {isStrictAdmin && (
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Dollar Selling Rate (৳ / $1)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    value={sellingRateStr}
+                    onChange={(e) => setSellingRateStr(e.target.value)}
+                    placeholder="e.g. 135"
+                    className={`${inputCls} font-mono tabular-nums`}
+                  />
+                </div>
+              )}
             </div>
 
             <div>
