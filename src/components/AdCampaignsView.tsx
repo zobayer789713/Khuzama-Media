@@ -26,10 +26,12 @@ import {
   createAdAccount,
   createCampaign,
   createFacebookPage,
+  deleteAdAccount,
   deleteCampaign,
   deleteShareLink,
   fetchMetaAccountSummaryApi,
   fetchMetaCampaignInsightsApi,
+  fetchMetaRangeInsightsApi,
   formatFirestoreActionError,
   isFirestoreQuotaError,
   pruneNonKhuzamaCampaignData,
@@ -40,6 +42,8 @@ import {
   updateCampaignStatus,
   updateFacebookPageSpendingLimit,
   updateMergedLinkSpendingLimit,
+  withFirestoreWriteTimeout,
+  type LiveRangeInsightRow,
   type MetaAccountBillingSummary,
 } from '../services/firestoreService';
 import { PageAvatar } from './PageAvatar';
@@ -261,6 +265,12 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
   const [dueRateBdt, setDueRateBdt] = useState('');
   const [duePaidBdt, setDuePaidBdt] = useState('');
   const [dueCopied, setDueCopied] = useState(false);
+  const [liveRangeLoading, setLiveRangeLoading] = useState(false);
+  const [liveRangeError, setLiveRangeError] = useState<string | null>(null);
+  const [liveRangeKey, setLiveRangeKey] = useState('');
+  const [liveRangeMap, setLiveRangeMap] = useState<Map<string, LiveRangeInsightRow> | null>(null);
+  const [deleteAccountTarget, setDeleteAccountTarget] = useState<CampaignAccountOption | null>(null);
+  const [deleteAccountBusy, setDeleteAccountBusy] = useState(false);
   const [syncingScope, setSyncingScope] = useState<'ALL' | string | null>(null);
   const isSyncingAny = syncingScope !== null;
   const [cleaning, setCleaning] = useState(false);
@@ -651,6 +661,63 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
               ? formattedRangeLabel
               : '';
 
+  const activeRangeTuple = useMemo(
+    () => normalizeDateRange(rangeStartDate, rangeEndDate),
+    [rangeStartDate, rangeEndDate]
+  );
+  const rangeAccountIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (isMergedPagesView) {
+      for (const c of pageAllCampaigns) {
+        if (c.adAccountId) ids.add(c.adAccountId);
+      }
+    }
+    if (selectedCampaignAccount?.actId) ids.add(selectedCampaignAccount.actId);
+    return Array.from(ids).slice(0, 6);
+  }, [isMergedPagesView, pageAllCampaigns, selectedCampaignAccount?.actId]);
+
+  const activeRangeKey = `${rangeAccountIds.join(',')}|${activeRangeTuple[0]}|${activeRangeTuple[1]}`;
+  const isRangeLiveNeeded = listPeriod === 'custom_range' || showDueCalc;
+  const effectiveLiveRangeMap =
+    isRangeLiveNeeded && liveRangeKey === activeRangeKey ? liveRangeMap : null;
+
+  useEffect(() => {
+    if (!isRangeLiveNeeded) return;
+    const [ns, ne] = activeRangeTuple;
+    if (!ns || !ne || rangeAccountIds.length === 0) return;
+    if (liveRangeKey === activeRangeKey && liveRangeMap !== null) return;
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      setLiveRangeLoading(true);
+      setLiveRangeError(null);
+      try {
+        const res = await fetchMetaRangeInsightsApi({
+          adAccountIds: rangeAccountIds,
+          since: ns,
+          until: ne,
+          includeDaily: false,
+        });
+        if (cancelled) return;
+        const map = new Map<string, LiveRangeInsightRow>();
+        for (const r of res.rows || []) {
+          map.set(r.metaCampaignId, r);
+          map.set(`meta_${r.metaCampaignId}`, r);
+        }
+        setLiveRangeMap(map);
+        setLiveRangeKey(activeRangeKey);
+      } catch (err: any) {
+        if (cancelled) return;
+        setLiveRangeError(err?.message || 'Using saved daily data (live Meta server busy).');
+      } finally {
+        if (!cancelled) setLiveRangeLoading(false);
+      }
+    }, 250);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [isRangeLiveNeeded, activeRangeTuple, rangeAccountIds, activeRangeKey, liveRangeKey, liveRangeMap]);
+
   const metrics = useMemo(() => {
     let spent = 0;
     let impressions = 0;
@@ -665,6 +732,35 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
         reach += c.reach;
         results += m.resultCount;
         return c;
+      }
+      if (listPeriod === 'custom_range' && effectiveLiveRangeMap) {
+        const cid = c.metaCampaignId || c.id.replace(/^meta_/, '');
+        const liveRow = effectiveLiveRangeMap.get(cid) || effectiveLiveRangeMap.get(c.id);
+        const pSpent = liveRow?.spend ?? 0;
+        const pImpr = liveRow?.impressions ?? 0;
+        const pReach = liveRow?.reach ?? 0;
+        const pResults = liveRow
+          ? m.mode === 'order'
+            ? liveRow.purchases
+            : m.mode === 'message'
+              ? liveRow.messagingConversations
+              : m.mode === 'lead'
+                ? liveRow.leads
+                : liveRow.results
+          : 0;
+        spent += pSpent;
+        impressions += pImpr;
+        reach += pReach;
+        results += pResults;
+        return {
+          ...c,
+          amountSpent: pSpent,
+          results: pResults,
+          purchases: m.mode === 'order' ? pResults : c.purchases,
+          messagingConversations: m.mode === 'message' ? pResults : c.messagingConversations,
+          leads: m.mode === 'lead' ? pResults : c.leads,
+          costPerResult: pResults > 0 && pSpent > 0 ? pSpent / pResults : 0,
+        };
       }
       const ser = getFilteredSeriesForList(c) || [];
       const pSpent = ser.reduce((s, d) => s + Number(d.spend || 0), 0);
@@ -707,13 +803,18 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
       costSummary,
       activeCampaigns: pageCampaigns.filter((c) => c.status === 'Active').length,
     };
-  }, [pageCampaigns, pageAllCampaigns, currentMonthKey, listPeriod, selectedDayDate, rangeStartDate, rangeEndDate]);
+  }, [pageCampaigns, pageAllCampaigns, currentMonthKey, listPeriod, selectedDayDate, rangeStartDate, rangeEndDate, effectiveLiveRangeMap]);
 
   // Exact Date Range Spend & Per-Page Breakdown for Due Calculator (ignores Active/Paused/Completed filters)
   const dueCalculatorData = useMemo(() => {
     const [ns, ne] = normalizeDateRange(rangeStartDate, rangeEndDate);
     const computeCampaignRangeSpend = (c: Campaign): number => {
       if (!ns || !ne) return 0;
+      if (effectiveLiveRangeMap) {
+        const cid = c.metaCampaignId || c.id.replace(/^meta_/, '');
+        const liveRow = effectiveLiveRangeMap.get(cid) || effectiveLiveRangeMap.get(c.id);
+        return Math.max(0, Number(liveRow?.spend || 0));
+      }
       const pts = filterDailySeriesByPeriod(c.dailySeries || [], 'custom', 'Asia/Dhaka', ns, ne);
       return pts.reduce((s, d) => s + Math.max(0, Number(d.spend || 0)), 0);
     };
@@ -747,7 +848,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
       totalRangeSpend,
       breakdown,
     };
-  }, [pageAllCampaigns, rangeStartDate, rangeEndDate, isMergedPagesView, activeMergedLink, pageById]);
+  }, [pageAllCampaigns, rangeStartDate, rangeEndDate, isMergedPagesView, activeMergedLink, pageById, effectiveLiveRangeMap]);
 
   const handleSyncFromMeta = async (
     targetPage?: FacebookPage | null,
@@ -906,15 +1007,9 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
     }
   };
 
-  const handleRemoveCampaignAccount = async (opt: CampaignAccountOption) => {
+  const handleRemoveFromSwitcher = async (opt: CampaignAccountOption) => {
     if (opt.isDefault || !opt.accountDoc) return;
-    if (
-      !window.confirm(
-        `Remove "${opt.accountName}" (${opt.numericId}) from the Campaign Account switcher?\nIts historical pages and campaigns will stay saved in the database.`
-      )
-    ) {
-      return;
-    }
+    setDeleteAccountBusy(true);
     try {
       await updateAdAccountDetails(opt.accountDoc, { isDesignatedCampaignAccount: false });
       await recordActivityLog({
@@ -926,9 +1021,28 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
       }).catch(() => {});
       setSelectedAccountActId(KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID);
       setSelectedPageId('__ALL__');
+      setDeleteAccountTarget(null);
       setBannerSuccess(`Removed "${opt.accountName}" from Campaign Account switcher.`);
     } catch (err: any) {
       setBannerError(formatFirestoreActionError(err, 'Failed to remove Campaign Account.'));
+    } finally {
+      setDeleteAccountBusy(false);
+    }
+  };
+
+  const handleDeleteAccountPermanently = async (opt: CampaignAccountOption) => {
+    if (opt.isDefault || !opt.accountDoc) return;
+    setDeleteAccountBusy(true);
+    try {
+      await withFirestoreWriteTimeout(deleteAdAccount(opt.accountDoc), 12000);
+      setSelectedAccountActId(KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID);
+      setSelectedPageId('__ALL__');
+      setDeleteAccountTarget(null);
+      setBannerSuccess(`Deleted ad account "${opt.accountName}" (${opt.numericId}).`);
+    } catch (err: any) {
+      setBannerError(formatFirestoreActionError(err, 'Failed to delete ad account.'));
+    } finally {
+      setDeleteAccountBusy(false);
     }
   };
 
@@ -1220,15 +1334,16 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                   </span>
                 </>
               )}
-              {!selectedCampaignAccount.isDefault && canManageCampaigns && (
+              {!selectedCampaignAccount.isDefault && (canManageCampaigns || canManageAdAccounts || isAdmin) && (
                 <button
                   type="button"
-                  onClick={() => void handleRemoveCampaignAccount(selectedCampaignAccount)}
-                  title={`Remove ${selectedCampaignAccount.accountName} from Campaign Account switcher`}
-                  aria-label={`Remove ${selectedCampaignAccount.accountName}`}
-                  className="text-slate-400 hover:text-red-600 dark:hover:text-red-400 transition-colors"
+                  onClick={() => setDeleteAccountTarget(selectedCampaignAccount)}
+                  title={`Remove or Delete ${selectedCampaignAccount.accountName}`}
+                  aria-label={`Delete ${selectedCampaignAccount.accountName}`}
+                  className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-semibold text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/50 transition-colors"
                 >
-                  <Unlink className="h-3.5 w-3.5" />
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>Delete</span>
                 </button>
               )}
               {isAdmin && (
@@ -2399,8 +2514,19 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                         className="rounded-lg border border-blue-300 dark:border-blue-700 bg-white dark:bg-slate-900 px-2 py-1 text-xs font-semibold text-slate-900 dark:text-white focus:border-blue-500 focus:outline-none"
                       />
                     </div>
-                    <span className="text-[11px] font-semibold text-blue-700 dark:text-blue-300 tabular-nums">
-                      All campaigns total: {formatCurrency(dueCalculatorData.totalRangeSpend)}
+                    <span className="text-[11px] font-semibold text-blue-700 dark:text-blue-300 tabular-nums inline-flex items-center gap-1.5">
+                      {liveRangeLoading ? (
+                        <>
+                          <RefreshCw className="h-3 w-3 animate-spin" />
+                          Syncing live Meta…
+                        </>
+                      ) : effectiveLiveRangeMap ? (
+                        `Live Meta total: ${formatCurrency(dueCalculatorData.totalRangeSpend)}`
+                      ) : liveRangeError ? (
+                        `Saved total: ${formatCurrency(dueCalculatorData.totalRangeSpend)}`
+                      ) : (
+                        `All campaigns total: ${formatCurrency(dueCalculatorData.totalRangeSpend)}`
+                      )}
                     </span>
                   </div>
                 )}
@@ -2416,28 +2542,52 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                     const monthSpend = getCampaignMonthlySpend(cmp, currentMonthKey);
                     const resultMetric = resolveCampaignResultMetric(cmp);
                     const filteredSeries = getFilteredSeriesForList(cmp);
+                    const liveRangeRow =
+                      listPeriod === 'custom_range' && effectiveLiveRangeMap
+                        ? effectiveLiveRangeMap.get(cmp.metaCampaignId || cmp.id.replace(/^meta_/, '')) ||
+                          effectiveLiveRangeMap.get(cmp.id)
+                        : undefined;
+                    const useLiveRange = listPeriod === 'custom_range' && Boolean(effectiveLiveRangeMap);
                     const isFiltered = listPeriod !== 'all' && filteredSeries !== null;
-                    const rowSpent = isFiltered
-                      ? filteredSeries.reduce((s, d) => s + Number(d.spend || 0), 0)
-                      : cmp.amountSpent;
-                    const rowResults = isFiltered
-                      ? filteredSeries.reduce((s, d) => s + resolveDailyPointResults(d, resultMetric.mode), 0)
-                      : resultMetric.resultCount;
+                    const rowSpent = useLiveRange
+                      ? liveRangeRow?.spend ?? 0
+                      : isFiltered
+                        ? filteredSeries.reduce((s, d) => s + Number(d.spend || 0), 0)
+                        : cmp.amountSpent;
+                    const rowResults = useLiveRange
+                      ? liveRangeRow
+                        ? resultMetric.mode === 'order'
+                          ? liveRangeRow.purchases
+                          : resultMetric.mode === 'message'
+                            ? liveRangeRow.messagingConversations
+                            : resultMetric.mode === 'lead'
+                              ? liveRangeRow.leads
+                              : liveRangeRow.results
+                        : 0
+                      : isFiltered
+                        ? filteredSeries.reduce((s, d) => s + resolveDailyPointResults(d, resultMetric.mode), 0)
+                        : resultMetric.resultCount;
                     const rowCost =
                       rowResults > 0 && rowSpent > 0
                         ? rowSpent / rowResults
-                        : isFiltered
+                        : isFiltered || useLiveRange
                           ? 0
                           : resultMetric.costValue;
-                    const rowReach = isFiltered
-                      ? filteredSeries.reduce((s, d) => s + Number(d.reach || 0), 0)
-                      : cmp.reach;
-                    const rowImpr = isFiltered
-                      ? filteredSeries.reduce((s, d) => s + Number(d.impressions || 0), 0)
-                      : cmp.impressions;
-                    const rowClicks = isFiltered
-                      ? filteredSeries.reduce((s, d) => s + Number(d.clicks || 0), 0)
-                      : cmp.clicks;
+                    const rowReach = useLiveRange
+                      ? liveRangeRow?.reach ?? 0
+                      : isFiltered
+                        ? filteredSeries.reduce((s, d) => s + Number(d.reach || 0), 0)
+                        : cmp.reach;
+                    const rowImpr = useLiveRange
+                      ? liveRangeRow?.impressions ?? 0
+                      : isFiltered
+                        ? filteredSeries.reduce((s, d) => s + Number(d.impressions || 0), 0)
+                        : cmp.impressions;
+                    const rowClicks = useLiveRange
+                      ? liveRangeRow?.clicks ?? 0
+                      : isFiltered
+                        ? filteredSeries.reduce((s, d) => s + Number(d.clicks || 0), 0)
+                        : cmp.clicks;
                     const rowCtr = isFiltered
                       ? rowImpr > 0
                         ? (rowClicks / rowImpr) * 100
@@ -3999,6 +4149,79 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
           </div>
         );
       })()}
+
+      {/* Delete / Remove Campaign Ad Account Confirmation Modal */}
+      {deleteAccountTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-4"
+          onClick={() => !deleteAccountBusy && setDeleteAccountTarget(null)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6 shadow-2xl space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                  Remove or Delete Ad Account
+                </h3>
+                <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                  <span className="font-semibold text-slate-800 dark:text-slate-200">
+                    {deleteAccountTarget.accountName}
+                  </span>{' '}
+                  <span className="font-mono">({deleteAccountTarget.numericId})</span>
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={deleteAccountBusy}
+                onClick={() => setDeleteAccountTarget(null)}
+                aria-label="Close modal"
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-700 dark:hover:text-slate-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+              Choose whether to simply remove this ad account from the Campaigns switcher (keeping saved pages and history), or permanently delete the ad account record.
+            </p>
+
+            <div className="flex flex-col gap-2 pt-1">
+              <button
+                type="button"
+                disabled={deleteAccountBusy}
+                onClick={() => void handleRemoveFromSwitcher(deleteAccountTarget)}
+                className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 px-4 py-2.5 text-xs font-semibold text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/50 disabled:opacity-50 transition-colors"
+              >
+                <Unlink className="h-3.5 w-3.5" />
+                Remove from Switcher (Keep History)
+              </button>
+              <button
+                type="button"
+                disabled={deleteAccountBusy}
+                onClick={() => void handleDeleteAccountPermanently(deleteAccountTarget)}
+                className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-red-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-50 transition-colors"
+              >
+                {deleteAccountBusy ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Trash2 className="h-3.5 w-3.5" />
+                )}
+                {deleteAccountBusy ? 'Processing…' : 'Delete Ad Account Permanently'}
+              </button>
+              <button
+                type="button"
+                disabled={deleteAccountBusy}
+                onClick={() => setDeleteAccountTarget(null)}
+                className="w-full rounded-xl border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

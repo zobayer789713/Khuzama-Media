@@ -1330,6 +1330,23 @@ function sanitizeDailySeries(raw?: DailyPoint[] | null): DailyPoint[] {
     });
 }
 
+function mergeDailySeriesByDate(existing?: DailyPoint[] | null, incoming?: DailyPoint[] | null): DailyPoint[] {
+  const byDate = new Map<string, DailyPoint>();
+  for (const pt of Array.isArray(existing) ? existing : []) {
+    if (pt && typeof pt.date === 'string' && pt.date.trim()) {
+      byDate.set(pt.date.slice(0, 10), { ...pt, date: pt.date.slice(0, 10) });
+    }
+  }
+  for (const pt of Array.isArray(incoming) ? incoming : []) {
+    if (pt && typeof pt.date === 'string' && pt.date.trim()) {
+      byDate.set(pt.date.slice(0, 10), { ...pt, date: pt.date.slice(0, 10) });
+    }
+  }
+  return Array.from(byDate.values())
+    .sort((a, b) => a.date.localeCompare(b.date))
+    .slice(-90);
+}
+
 function sanitizeOptionalRate(val: unknown): number | null {
   if (val === null || val === undefined || val === '') return null;
   const n = Number(val);
@@ -2017,7 +2034,7 @@ async function buildAccountSnapshotPayload(accountId: string): Promise<AdAccount
             holdRate: Number(c.holdRate || 0),
             startDate: c.startDate || '',
             endDate: c.endDate || '',
-            dailySeries: Array.isArray(c.dailySeries) ? c.dailySeries.slice(-30) : [],
+            dailySeries: Array.isArray(c.dailySeries) ? c.dailySeries.slice(-60) : [],
           }))
         ).slice(0, 60);
         activeCampaignCount = sharedCampaigns.filter((c) => c.status === 'Active').length;
@@ -2072,7 +2089,7 @@ async function buildAccountSnapshotPayload(accountId: string): Promise<AdAccount
             holdRate: Number(v.holdRate || 0),
             startDate: v.startDate || '',
             endDate: v.endDate || '',
-            dailySeries: Array.isArray(v.dailySeries) ? v.dailySeries.slice(-30) : [],
+            dailySeries: Array.isArray(v.dailySeries) ? v.dailySeries.slice(-60) : [],
           };
         })
       ).slice(0, 60);
@@ -2206,7 +2223,7 @@ async function buildCampaignReportPayload(
         holdRate: Number(v.holdRate || 0),
         startDate: v.startDate || '',
         endDate: v.endDate || '',
-        dailySeries: Array.isArray(v.dailySeries) ? v.dailySeries.slice(-30) : [],
+        dailySeries: Array.isArray(v.dailySeries) ? v.dailySeries.slice(-60) : [],
       };
     });
 
@@ -3124,6 +3141,78 @@ export function fetchMetaCampaignInsightsApi(params: {
   });
 }
 
+export interface LiveRangeInsightRow {
+  metaCampaignId: string;
+  adAccountId: string;
+  campaignName: string;
+  objective: string;
+  spend: number;
+  impressions: number;
+  reach: number;
+  clicks: number;
+  linkClicks: number;
+  outboundClicks: number;
+  messagingConversations: number;
+  leads: number;
+  purchases: number;
+  purchaseValue: number;
+  results: number;
+  costPerResult: number;
+  cpm: number;
+  cpc: number;
+  ctr: number;
+  roas: number;
+}
+
+export interface LiveRangeInsightsResponse {
+  ok: boolean;
+  since: string;
+  until: string;
+  fetchedAt: string;
+  rows: LiveRangeInsightRow[];
+  dailyByCampaign: Record<string, DailyPoint[]>;
+}
+
+export function fetchMetaRangeInsightsApi(params: {
+  adAccountIds: string[];
+  since: string;
+  until: string;
+  includeDaily?: boolean;
+}) {
+  return apiFetch<LiveRangeInsightsResponse>(
+    '/api/meta/range-insights',
+    {
+      method: 'POST',
+      body: JSON.stringify(params),
+    },
+    90_000
+  );
+}
+
+export async function fetchShareRangeInsightsApi(params: {
+  token: string;
+  since: string;
+  until: string;
+}): Promise<LiveRangeInsightsResponse> {
+  const targetUrl = buildApiUrl('/api/share/range-insights');
+  const res = await fetch(targetUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  const contentType = res.headers.get('content-type') || '';
+  const rawText = await res.text().catch(() => '');
+  const data = parseJsonResponseSafely<LiveRangeInsightsResponse & { error?: string }>(
+    rawText,
+    contentType,
+    res.status
+  );
+  if (!res.ok || !data?.ok) {
+    throw new Error(data?.error || `Failed to load live range report (HTTP ${res.status}).`);
+  }
+  return data;
+}
+
 export function fetchShareAccountDataApi(adAccountId: string, datePreset = 'maximum') {
   return apiFetch<{
     ok: boolean;
@@ -3767,7 +3856,10 @@ export async function syncAccountCampaignsToFirestore(params: {
           const nextEnd = (mc.endDate || '').slice(0, 40);
           const nextDest = (mc.destinationType || '').slice(0, 60);
           const nextOpt = (mc.optimizationGoal || '').slice(0, 60);
-          const nextSeries = Array.isArray(mc.dailySeries) && mc.dailySeries.length > 0 ? mc.dailySeries : existingCmp.dailySeries;
+          const nextSeries =
+            Array.isArray(mc.dailySeries) && mc.dailySeries.length > 0
+              ? mergeDailySeriesByDate(existingCmp.dailySeries, mc.dailySeries)
+              : existingCmp.dailySeries;
 
           // Keep daily split fields (purchases, messagingConversations, leads) across all campaigns for accurate period filtering
           const isSalesCampaign = metricResolved.mode === 'order';
@@ -4464,5 +4556,6 @@ export async function deleteClientRequest(req: ClientRequest): Promise<void> {
     handleFirestoreError(err, OperationType.DELETE, `client_requests/${req.id}`);
   }
 }
+
 
 

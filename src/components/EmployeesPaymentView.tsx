@@ -22,8 +22,10 @@ import {
 } from '../lib/accountFilters';
 import { formatCurrency } from '../lib/format';
 import {
+  fetchMetaRangeInsightsApi,
   formatFirestoreActionError,
   saveEmployeesPaymentExcludedPages,
+  type LiveRangeInsightRow,
 } from '../services/firestoreService';
 import type { Campaign, FacebookPage } from '../types';
 
@@ -137,6 +139,10 @@ export const EmployeesPaymentView: React.FC<EmployeesPaymentViewProps> = ({
   const [rangeEndDate, setRangeEndDate] = useState<string>(() =>
     formatDateInTimeZone(new Date(), 'Asia/Dhaka')
   );
+  const [liveRangeLoading, setLiveRangeLoading] = useState(false);
+  const [liveRangeError, setLiveRangeError] = useState<string | null>(null);
+  const [liveRangeKey, setLiveRangeKey] = useState('');
+  const [liveRangeMap, setLiveRangeMap] = useState<Map<string, LiveRangeInsightRow> | null>(null);
   const [rowFilter, setRowFilter] = useState<RowFilter>('all');
   const [localSearch, setLocalSearch] = useState('');
   const [saving, setSaving] = useState(false);
@@ -146,6 +152,58 @@ export const EmployeesPaymentView: React.FC<EmployeesPaymentViewProps> = ({
 
   const effectiveExcludedList = optimisticExcluded ?? excludedPageIds;
   const excludedSet = useMemo(() => new Set(effectiveExcludedList), [effectiveExcludedList]);
+
+  const activeRangeTuple = useMemo(
+    () => normalizeDateRange(rangeStartDate, rangeEndDate),
+    [rangeStartDate, rangeEndDate]
+  );
+  const activeRangeKey = `${activeRangeTuple[0]}|${activeRangeTuple[1]}`;
+  const adAccountIdsForRange = useMemo(() => {
+    const ids = new Set<string>();
+    for (const c of campaigns) {
+      if (c.adAccountId) ids.add(c.adAccountId);
+    }
+    return Array.from(ids).slice(0, 6);
+  }, [campaigns]);
+  const effectiveLiveRangeMap =
+    periodMode === 'custom_range' && liveRangeKey === activeRangeKey ? liveRangeMap : null;
+
+  React.useEffect(() => {
+    if (periodMode !== 'custom_range') return;
+    const [ns, ne] = activeRangeTuple;
+    if (!ns || !ne || adAccountIdsForRange.length === 0) return;
+    if (liveRangeKey === activeRangeKey && liveRangeMap !== null) return;
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      setLiveRangeLoading(true);
+      setLiveRangeError(null);
+      try {
+        const res = await fetchMetaRangeInsightsApi({
+          adAccountIds: adAccountIdsForRange,
+          since: ns,
+          until: ne,
+          includeDaily: false,
+        });
+        if (cancelled) return;
+        const map = new Map<string, LiveRangeInsightRow>();
+        for (const r of res.rows || []) {
+          map.set(r.metaCampaignId, r);
+          map.set(`meta_${r.metaCampaignId}`, r);
+        }
+        setLiveRangeMap(map);
+        setLiveRangeKey(activeRangeKey);
+      } catch (err: any) {
+        if (cancelled) return;
+        setLiveRangeError(err?.message || 'Could not reach live Meta API; showing saved daily data.');
+      } finally {
+        if (!cancelled) setLiveRangeLoading(false);
+      }
+    }, 250);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [periodMode, activeRangeTuple, activeRangeKey, adAccountIdsForRange, liveRangeKey, liveRangeMap]);
 
   const periodLabel = useMemo(() => {
     if (periodMode === 'all') return 'All Time';
@@ -218,8 +276,13 @@ export const EmployeesPaymentView: React.FC<EmployeesPaymentViewProps> = ({
     const rows: PageSpendRow[] = [];
     for (const entry of grouped.values()) {
       const cmpList = Array.from(entry.campaigns.values());
-      const spendUsd = cmpList.reduce(
-        (sum, cmp) =>
+      const spendUsd = cmpList.reduce((sum, cmp) => {
+        if (effectiveLiveRangeMap) {
+          const cid = cmp.metaCampaignId || cmp.id.replace(/^meta_/, '');
+          const liveRow = effectiveLiveRangeMap.get(cid) || effectiveLiveRangeMap.get(cmp.id);
+          return sum + (liveRow ? liveRow.spend : 0);
+        }
+        return (
           sum +
           computeCampaignSpendForMode(
             cmp,
@@ -228,9 +291,9 @@ export const EmployeesPaymentView: React.FC<EmployeesPaymentViewProps> = ({
             selectedDay,
             rangeStartDate,
             rangeEndDate
-          ),
-        0
-      );
+          )
+        );
+      }, 0);
       const activeCount = cmpList.filter((c) => c.status === 'Active').length;
       rows.push({
         pageId: entry.pageId,
@@ -249,7 +312,7 @@ export const EmployeesPaymentView: React.FC<EmployeesPaymentViewProps> = ({
       if (b.spendUsd !== a.spendUsd) return b.spendUsd - a.spendUsd;
       return a.pageName.localeCompare(b.pageName);
     });
-  }, [pages, campaigns, periodMode, selectedMonth, selectedDay, rangeStartDate, rangeEndDate, excludedSet]);
+  }, [pages, campaigns, periodMode, selectedMonth, selectedDay, rangeStartDate, rangeEndDate, excludedSet, effectiveLiveRangeMap]);
 
   // Totals across all pages (always calculated cleanly from allRows, ignoring search/filter tab)
   const totals = useMemo(() => {
@@ -548,6 +611,19 @@ export const EmployeesPaymentView: React.FC<EmployeesPaymentViewProps> = ({
                   aria-label="End date"
                   className="rounded-md border border-blue-300 dark:border-blue-700 bg-white dark:bg-slate-900 px-2 py-0.5 text-xs font-semibold text-slate-900 dark:text-white focus:outline-none"
                 />
+                {liveRangeLoading ? (
+                  <span className="text-[11px] font-semibold text-blue-700 dark:text-blue-300 px-1">
+                    Syncing Meta…
+                  </span>
+                ) : effectiveLiveRangeMap ? (
+                  <span className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 px-1">
+                    Live Meta
+                  </span>
+                ) : liveRangeError ? (
+                  <span className="text-[11px] font-medium text-amber-600 dark:text-amber-400 px-1" title={liveRangeError}>
+                    Saved data
+                  </span>
+                ) : null}
               </div>
             )}
           </div>

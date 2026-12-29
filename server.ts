@@ -7,6 +7,27 @@ import { initializeApp, getApps } from 'firebase-admin/app';
 import { getAuth, type DecodedIdToken } from 'firebase-admin/auth';
 import firebaseConfig from './firebase-applet-config.json' with { type: 'json' };
 
+const shareRangeCache = new Map<string, { fetchedAt: number; data: any }>();
+const SHARE_RANGE_TTL_MS = 45_000;
+
+function sanitizeIsoDate(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const s = raw.trim().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return '';
+  const dt = new Date(`${s}T00:00:00Z`);
+  if (!Number.isFinite(dt.getTime())) return '';
+  return s;
+}
+
+function normalizeIsoDateRange(rawSince: unknown, rawUntil: unknown): { since: string; until: string } | null {
+  const a = sanitizeIsoDate(rawSince);
+  const b = sanitizeIsoDate(rawUntil);
+  if (!a && !b) return null;
+  const s = a || b;
+  const u = b || a;
+  return s <= u ? { since: s, until: u } : { since: u, until: s };
+}
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
@@ -1421,7 +1442,7 @@ async function fetchAccountCampaignsFromMeta(
       const scopedDailyVariants = campaignFilterParam
         ? dailyVariants.map((v) => ({ ...v, filtering: campaignFilterParam }))
         : dailyVariants;
-      const insightsPageCap = canFilterInsights ? 4 : 10;
+      const insightsPageCap = canFilterInsights ? 10 : 20;
 
       const [aggRes, dailyRes] = await Promise.all([
         fetchMetaInsightsWithFallback(`/act_${cleanId}/insights`, scopedAggVariants, insightsPageCap),
@@ -1435,10 +1456,10 @@ async function fetchAccountCampaignsFromMeta(
     const [, aggRes, dailyRes] = await Promise.all([
       fetchPagesMetadata(Array.from(pageIdSet)),
       rawCampaigns.length > 0
-        ? fetchMetaInsightsWithFallback(`/act_${cleanId}/insights`, aggVariants, 10)
+        ? fetchMetaInsightsWithFallback(`/act_${cleanId}/insights`, aggVariants, 20)
         : Promise.resolve({ rows: [], failedError: null }),
       rawCampaigns.length > 0
-        ? fetchMetaInsightsWithFallback(`/act_${cleanId}/insights`, dailyVariants, 10)
+        ? fetchMetaInsightsWithFallback(`/act_${cleanId}/insights`, dailyVariants, 20)
         : Promise.resolve({ rows: [], failedError: null }),
     ]);
     bulkAggResult = aggRes;
@@ -1547,8 +1568,8 @@ async function fetchAccountCampaignsFromMeta(
     });
   }
 
-  // Safety fill: if any campaign with spend in aggregate missed bulk daily pagination, fetch its daily rows directly (Active first, max 15 or 8 for single-page)
-  const missingDailyCap = hasPageScope ? 8 : 15;
+  // Safety fill: if any campaign with spend in aggregate missed bulk daily pagination, fetch its daily rows directly (Active first)
+  const missingDailyCap = hasPageScope ? 15 : 30;
   const missingDailySpendIds = scopedRawCampaigns
     .filter((c) => {
       const agg = aggByCampaignId.get(c.id);
@@ -2333,7 +2354,7 @@ async function startServer() {
             ? {
                 campaigns: cmpRes.campaigns.slice(0, 80).map((c) => ({
                   ...c,
-                  dailySeries: c.dailySeries.slice(-60),
+                  dailySeries: c.dailySeries.slice(-90),
                 })),
               }
             : {}),
@@ -2471,7 +2492,7 @@ async function startServer() {
               ...(groupSpendingLimit !== undefined ? { spendingLimit: groupSpendingLimit } : {}),
               campaigns: matched.slice(0, 80).map((c) => ({
                 ...c,
-                dailySeries: c.dailySeries.slice(-60),
+                dailySeries: c.dailySeries.slice(-90),
               })),
             };
           });
@@ -2538,7 +2559,7 @@ async function startServer() {
           ...(singleLimitNotes ? { spendingLimitNotes: singleLimitNotes } : {}),
           campaigns: pageCampaigns.slice(0, 80).map((c) => ({
             ...c,
-            dailySeries: c.dailySeries.slice(-60),
+            dailySeries: c.dailySeries.slice(-90),
           })),
         };
 
@@ -2553,6 +2574,354 @@ async function startServer() {
     }
   });
 
+  // Direct live Meta range insights (aggregate exact totals per campaign for any From – To date range)
+  async function fetchLiveRangeByCampaign(
+    cleanIds: string[],
+    since: string,
+    until: string,
+    includeDaily = false
+  ): Promise<{
+    rows: Array<{
+      metaCampaignId: string;
+      adAccountId: string;
+      campaignName: string;
+      objective: string;
+      spend: number;
+      impressions: number;
+      reach: number;
+      clicks: number;
+      linkClicks: number;
+      outboundClicks: number;
+      messagingConversations: number;
+      leads: number;
+      purchases: number;
+      purchaseValue: number;
+      results: number;
+      costPerResult: number;
+      cpm: number;
+      cpc: number;
+      ctr: number;
+      roas: number;
+    }>;
+    dailyByCampaign: Record<string, ReturnType<typeof mapRawDailyRow>[]>;
+  }> {
+    const baseFields =
+      'campaign_id,campaign_name,objective,spend,impressions,reach,clicks,inline_link_clicks,outbound_clicks,actions,action_values,purchase_roas,cpm,cpc,ctr';
+    const liteFields =
+      'campaign_id,campaign_name,objective,spend,impressions,reach,clicks,inline_link_clicks,actions,action_values,cpm,cpc,ctr';
+    const timeRange = JSON.stringify({ since, until });
+
+    const byCampaign = new Map<string, any>();
+    const dailyByCampaign: Record<string, ReturnType<typeof mapRawDailyRow>[]> = {};
+    let firstErr: any = null;
+    let anySucceeded = false;
+
+    await mapWithConcurrency(cleanIds, 2, async (cleanId) => {
+      try {
+        const aggVariants: Array<Record<string, string>> = [
+          {
+            level: 'campaign',
+            fields: baseFields,
+            time_range: timeRange,
+            use_unified_attribution_setting: 'true',
+            limit: '500',
+          },
+          {
+            level: 'campaign',
+            fields: baseFields,
+            time_range: timeRange,
+            limit: '500',
+          },
+          {
+            level: 'campaign',
+            fields: liteFields,
+            time_range: timeRange,
+            limit: '500',
+          },
+        ];
+
+        const aggRes = await fetchMetaInsightsWithFallback(`/act_${cleanId}/insights`, aggVariants, 20);
+        if (aggRes.failedError && aggRes.rows.length === 0) {
+          throw aggRes.failedError;
+        }
+        anySucceeded = true;
+
+        for (const r of aggRes.rows) {
+          const cid = r?.campaign_id ? String(r.campaign_id) : '';
+          if (!cid) continue;
+          const spend = Math.max(0, Number(r.spend || 0));
+          const impressions = Math.max(0, Number(r.impressions || 0));
+          const reach = Math.max(0, Number(r.reach || 0));
+          const clicks = Math.max(0, Number(r.clicks || 0));
+          const linkClicks = Math.max(0, Number(r.inline_link_clicks || 0));
+          const outboundClicks = Math.max(0, extractOutboundClicks(r));
+          const messagingConversations = Math.max(0, pickActionCount(r.actions, MESSAGE_ACTION_TYPES));
+          const leads = Math.max(0, pickActionCount(r.actions, LEAD_ACTION_TYPES));
+          const purchases = Math.max(0, pickActionCount(r.actions, PURCHASE_ACTION_TYPES));
+          const purchaseValue = Math.max(0, pickActionCount(r.action_values, PURCHASE_ACTION_TYPES));
+          const results = Math.max(
+            0,
+            resolveAccurateCampaignResultCount({
+              objective: r.objective || '',
+              campaignName: r.campaign_name || '',
+              purchases,
+              messagingConversations,
+              leads,
+              linkClicks,
+              clicks,
+            })
+          );
+          const costPerResult = results > 0 && spend > 0 ? Number((spend / results).toFixed(4)) : 0;
+          const cpm = Math.max(0, Number(r.cpm || (impressions > 0 ? (spend / impressions) * 1000 : 0)));
+          const cpc = Math.max(0, Number(r.cpc || (clicks > 0 ? spend / clicks : 0)));
+          const ctr = Math.max(0, Number(r.ctr || (impressions > 0 ? (clicks / impressions) * 100 : 0)));
+          const roasRaw = Array.isArray(r.purchase_roas) ? Number(r.purchase_roas[0]?.value || 0) : 0;
+          const roas = roasRaw > 0 ? roasRaw : spend > 0 && purchaseValue > 0 ? purchaseValue / spend : 0;
+
+          byCampaign.set(cid, {
+            metaCampaignId: cid,
+            adAccountId: `act_${cleanId}`,
+            campaignName: String(r.campaign_name || cid),
+            objective: String(r.objective || ''),
+            spend: Number(spend.toFixed(2)),
+            impressions,
+            reach,
+            clicks,
+            linkClicks,
+            outboundClicks,
+            messagingConversations,
+            leads,
+            purchases,
+            purchaseValue: Number(purchaseValue.toFixed(2)),
+            results,
+            costPerResult,
+            cpm: Number(cpm.toFixed(4)),
+            cpc: Number(cpc.toFixed(4)),
+            ctr: Number(ctr.toFixed(4)),
+            roas: Number(roas.toFixed(4)),
+          });
+        }
+
+        if (includeDaily) {
+          const dayDiff = Math.max(
+            1,
+            Math.round((Date.parse(`${until}T00:00:00Z`) - Date.parse(`${since}T00:00:00Z`)) / 86_400_000) + 1
+          );
+          if (dayDiff <= 95) {
+            const dailyRes = await fetchMetaInsightsWithFallback(
+              `/act_${cleanId}/insights`,
+              [
+                {
+                  level: 'campaign',
+                  fields: liteFields,
+                  time_range: timeRange,
+                  time_increment: '1',
+                  limit: '500',
+                },
+              ],
+              15
+            ).catch(() => ({ rows: [] as any[], failedError: null }));
+            for (const row of dailyRes.rows) {
+              const cid = row?.campaign_id ? String(row.campaign_id) : '';
+              if (!cid || !row?.date_start) continue;
+              if (!dailyByCampaign[cid]) dailyByCampaign[cid] = [];
+              dailyByCampaign[cid].push(mapRawDailyRow(row));
+            }
+          }
+        }
+      } catch (err: any) {
+        if (!firstErr) firstErr = err;
+      }
+    });
+
+    if (!anySucceeded && firstErr) {
+      throw firstErr;
+    }
+
+    for (const cid of Object.keys(dailyByCampaign)) {
+      dailyByCampaign[cid].sort((a, b) => a.date.localeCompare(b.date));
+    }
+
+    return {
+      rows: Array.from(byCampaign.values()),
+      dailyByCampaign,
+    };
+  }
+
+  // Authenticated live From – To Meta insights query (used by Admin Campaigns, Employees Payment & Live AI Monitor)
+  app.post('/api/meta/range-insights', requirePermission(['viewCampaigns', 'manageCampaigns']), async (req, res) => {
+    const range = normalizeIsoDateRange(req.body?.since, req.body?.until);
+    if (!range) {
+      res.status(400).json({ error: 'Provide valid since and until dates (YYYY-MM-DD).' });
+      return;
+    }
+    if (!getMetaAccessToken()) {
+      res.status(503).json({ error: 'Meta API token is not configured on the server.' });
+      return;
+    }
+
+    const rawIds: unknown[] = Array.isArray(req.body?.adAccountIds)
+      ? req.body.adAccountIds
+      : req.body?.adAccountId
+        ? [req.body.adAccountId]
+        : [process.env.META_DEFAULT_AD_ACCOUNT_ID || '1033298969800645'];
+
+    const cleanIds = Array.from(
+      new Set(rawIds.map((id) => sanitizeAdAccountId(String(id || ''))).filter((id): id is string => Boolean(id)))
+    ).slice(0, 6);
+
+    if (cleanIds.length === 0) {
+      res.status(400).json({ error: 'Provide at least one valid Meta Ad Account ID.' });
+      return;
+    }
+
+    const includeDaily = req.body?.includeDaily === true;
+    try {
+      const result = await fetchLiveRangeByCampaign(cleanIds, range.since, range.until, includeDaily);
+      res.json({
+        ok: true,
+        since: range.since,
+        until: range.until,
+        fetchedAt: new Date().toISOString(),
+        ...result,
+      });
+    } catch (err: any) {
+      res.status(err?.status || 500).json({ error: err?.message || 'Failed to fetch live range insights from Meta.' });
+    }
+  });
+
+  // Public live From – To Meta insights query for active client share links
+  app.post('/api/share/range-insights', async (req, res) => {
+    const rawToken = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+    const range = normalizeIsoDateRange(req.body?.since, req.body?.until);
+    if (!/^[a-zA-Z0-9_-]{24,128}$/.test(rawToken)) {
+      res.status(400).json({ error: 'Invalid share token.' });
+      return;
+    }
+    if (!range) {
+      res.status(400).json({ error: 'Provide valid since and until dates (YYYY-MM-DD).' });
+      return;
+    }
+    if (!getMetaAccessToken()) {
+      res.status(503).json({ error: 'Live Meta API is not configured on the server.' });
+      return;
+    }
+
+    const cacheKey = `${rawToken}|${range.since}|${range.until}`;
+    const cached = shareRangeCache.get(cacheKey);
+    if (cached && Date.now() - cached.fetchedAt < SHARE_RANGE_TTL_MS) {
+      res.json(cached.data);
+      return;
+    }
+
+    try {
+      const dbId = firebaseConfig.firestoreDatabaseId || '(default)';
+      const docUrl = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${encodeURIComponent(
+        dbId
+      )}/documents/shared_snapshots/${encodeURIComponent(rawToken)}`;
+
+      const snapResp = await fetch(docUrl);
+      if (!snapResp.ok) {
+        res.status(403).json({ error: 'Share link is invalid, disabled, or expired.' });
+        return;
+      }
+
+      const snapJson = (await snapResp.json().catch(() => null)) as {
+        fields?: Record<string, FirestoreRestValue>;
+      } | null;
+
+      const fields = snapJson?.fields;
+      if (!fields || fields.isActive?.booleanValue !== true) {
+        res.status(403).json({ error: 'Share link is disabled.' });
+        return;
+      }
+
+      const expiresTs = fields.expiresAt?.timestampValue;
+      if (expiresTs && Number.isFinite(Date.parse(expiresTs)) && Date.parse(expiresTs) < Date.now()) {
+        res.status(403).json({ error: 'Share link has expired.' });
+        return;
+      }
+
+      const payloadFields = fields.payload?.mapValue?.fields || {};
+      const accountIdCandidates: string[] = [];
+      const rawAdAccountId = readFsString(payloadFields.adAccountId);
+      const rawMetaAccountId = readFsString(payloadFields.metaAccountId);
+      if (rawAdAccountId) accountIdCandidates.push(rawAdAccountId);
+      if (rawMetaAccountId) accountIdCandidates.push(rawMetaAccountId);
+      for (const item of payloadFields.adAccountIds?.arrayValue?.values || []) {
+        const val = typeof item?.stringValue === 'string' ? item.stringValue.trim() : '';
+        if (val) accountIdCandidates.push(val);
+      }
+      const rawGroups = payloadFields.pageGroups?.arrayValue?.values || [];
+      for (const gv of rawGroups) {
+        const gf = gv?.mapValue?.fields || {};
+        const gAcc = readFsString(gf.adAccountId);
+        if (gAcc) accountIdCandidates.push(gAcc);
+      }
+      if (accountIdCandidates.length === 0) {
+        accountIdCandidates.push(process.env.META_DEFAULT_AD_ACCOUNT_ID || '1033298969800645');
+      }
+
+      const cleanIds = Array.from(
+        new Set(accountIdCandidates.map((id) => sanitizeAdAccountId(id)).filter((id): id is string => Boolean(id)))
+      ).slice(0, 6);
+
+      if (cleanIds.length === 0) {
+        res.status(400).json({ error: 'No Meta Ad Account ID linked to this share link.' });
+        return;
+      }
+
+      // Collect allowed campaign IDs strictly from this share snapshot so clients can never read other accounts' campaigns
+      const allowedCampaignIds = new Set<string>();
+      const pushCmpIds = (arr?: FirestoreRestValue[]) => {
+        for (const cv of arr || []) {
+          const cf = cv?.mapValue?.fields || {};
+          const rawId = readFsString(cf.id) || readFsString(cf.metaCampaignId);
+          if (rawId) {
+            allowedCampaignIds.add(rawId);
+            allowedCampaignIds.add(rawId.replace(/^meta_/, ''));
+          }
+        }
+      };
+      pushCmpIds(payloadFields.campaigns?.arrayValue?.values);
+      for (const gv of rawGroups) {
+        pushCmpIds(gv?.mapValue?.fields?.campaigns?.arrayValue?.values);
+      }
+
+      const liveResult = await fetchLiveRangeByCampaign(cleanIds, range.since, range.until, true);
+      const filteredRows =
+        allowedCampaignIds.size > 0
+          ? liveResult.rows.filter(
+              (r) => allowedCampaignIds.has(r.metaCampaignId) || allowedCampaignIds.has(`meta_${r.metaCampaignId}`)
+            )
+          : liveResult.rows;
+
+      const filteredDaily: Record<string, ReturnType<typeof mapRawDailyRow>[]> = {};
+      for (const r of filteredRows) {
+        if (liveResult.dailyByCampaign[r.metaCampaignId]) {
+          filteredDaily[r.metaCampaignId] = liveResult.dailyByCampaign[r.metaCampaignId];
+        }
+      }
+
+      const payload = {
+        ok: true,
+        since: range.since,
+        until: range.until,
+        fetchedAt: new Date().toISOString(),
+        rows: filteredRows,
+        dailyByCampaign: filteredDaily,
+      };
+      shareRangeCache.set(cacheKey, { fetchedAt: Date.now(), data: payload });
+      if (shareRangeCache.size > 100) {
+        const oldestKey = shareRangeCache.keys().next().value;
+        if (oldestKey) shareRangeCache.delete(oldestKey);
+      }
+      res.json(payload);
+    } catch (err: any) {
+      res.status(err?.status || 500).json({ error: err?.message || 'Failed to fetch live range insights.' });
+    }
+  });
+
   // Live date-range insights query for a single campaign
   app.post('/api/meta/campaign-insights', requirePermission(['manageCampaigns', 'viewCampaigns']), async (req, res) => {
     const campaignId = sanitizeMetaId(req.body?.campaignId);
@@ -2562,8 +2931,9 @@ async function startServer() {
     }
 
     const datePreset = typeof req.body?.datePreset === 'string' ? req.body.datePreset : 'maximum';
-    const since = typeof req.body?.since === 'string' ? req.body.since : '';
-    const until = typeof req.body?.until === 'string' ? req.body.until : '';
+    const normRange = normalizeIsoDateRange(req.body?.since, req.body?.until);
+    const since = normRange ? normRange.since : '';
+    const until = normRange ? normRange.until : '';
 
     const baseFields =
       'spend,impressions,reach,clicks,inline_link_clicks,inline_link_click_ctr,outbound_clicks,actions,action_values,purchase_roas,video_thruplay_watched_actions,cpm,cpc,ctr';

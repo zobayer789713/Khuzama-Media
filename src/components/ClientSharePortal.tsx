@@ -20,7 +20,12 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
-import { fetchPublicShareSnapshot, syncPublicShareSnapshotApi } from '../services/firestoreService';
+import {
+  fetchPublicShareSnapshot,
+  fetchShareRangeInsightsApi,
+  syncPublicShareSnapshotApi,
+  type LiveRangeInsightRow,
+} from '../services/firestoreService';
 import { PageAvatar } from './PageAvatar';
 import { CampaignThumbnail } from './CampaignThumbnail';
 import { ClientRequestPanel } from './ClientRequestPanel';
@@ -112,12 +117,26 @@ function formatCountdown(ms: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
+function lookupLiveRangeRow(
+  liveMap: Map<string, LiveRangeInsightRow> | null,
+  campaign: Pick<SharedCampaignItem, 'id'> & { metaCampaignId?: string }
+): LiveRangeInsightRow | undefined {
+  if (!liveMap || liveMap.size === 0) return undefined;
+  const rawId = campaign.metaCampaignId || campaign.id || '';
+  return (
+    liveMap.get(rawId) ||
+    liveMap.get(rawId.replace(/^meta_/, '')) ||
+    liveMap.get(campaign.id)
+  );
+}
+
 function computePeriodStats(
   campaigns: SharedCampaignItem[],
   period: PeriodFilter,
   singleDayDate = '',
   rangeStart = '',
-  rangeEnd = ''
+  rangeEnd = '',
+  liveRangeMap: Map<string, LiveRangeInsightRow> | null = null
 ) {
   let spent = 0;
   let impressions = 0;
@@ -135,6 +154,37 @@ function computePeriodStats(
       clicks += c.clicks;
       results += metric.resultCount;
       return c;
+    }
+
+    if (period === 'custom_range' && liveRangeMap) {
+      const liveRow = lookupLiveRangeRow(liveRangeMap, c);
+      const pSpent = liveRow ? liveRow.spend : 0;
+      const pImpr = liveRow ? liveRow.impressions : 0;
+      const pReach = liveRow ? liveRow.reach : 0;
+      const pClicks = liveRow ? liveRow.clicks : 0;
+      const pResults = liveRow
+        ? metric.mode === 'order'
+          ? liveRow.purchases
+          : metric.mode === 'message'
+            ? liveRow.messagingConversations
+            : metric.mode === 'lead'
+              ? liveRow.leads
+              : liveRow.results
+        : 0;
+      spent += pSpent;
+      impressions += pImpr;
+      reach += pReach;
+      clicks += pClicks;
+      results += pResults;
+      return {
+        ...c,
+        amountSpent: pSpent,
+        results: pResults,
+        purchases: metric.mode === 'order' ? pResults : c.purchases,
+        messagingConversations: metric.mode === 'message' ? pResults : c.messagingConversations,
+        leads: metric.mode === 'lead' ? pResults : c.leads,
+        costPerResult: pResults > 0 && pSpent > 0 ? pSpent / pResults : 0,
+      };
     }
 
     const filtered =
@@ -224,6 +274,11 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
   const [rangeEndDate, setRangeEndDate] = useState<string>(() =>
     formatDateInTimeZone(new Date(), SHARE_TIMEZONE)
   );
+  const [liveRangeLoading, setLiveRangeLoading] = useState(false);
+  const [liveRangeError, setLiveRangeError] = useState<string | null>(null);
+  const [liveRangeKey, setLiveRangeKey] = useState<string>('');
+  const [liveRangeMap, setLiveRangeMap] = useState<Map<string, LiveRangeInsightRow> | null>(null);
+  const [liveRangeDaily, setLiveRangeDaily] = useState<Record<string, DailyPoint[]>>({});
   const [statusFilter, setStatusFilter] = useState<'All' | CampaignStatus>('Active');
   const [campaignQuery, setCampaignQuery] = useState('');
   const [selectedCampaignId, setSelectedCampaignId] = useState<string | null>(null);
@@ -610,6 +665,48 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
     </div>
   );
 
+  const activeRangeTuple = useMemo(
+    () => normalizeDateRange(rangeStartDate, rangeEndDate),
+    [rangeStartDate, rangeEndDate]
+  );
+  const activeRangeKey = `${activeRangeTuple[0]}|${activeRangeTuple[1]}`;
+  const effectiveLiveRangeMap =
+    period === 'custom_range' && liveRangeKey === activeRangeKey ? liveRangeMap : null;
+
+  // Query Meta live backend whenever the client selects a From – To date range
+  useEffect(() => {
+    if (period !== 'custom_range' || !token) return;
+    const [ns, ne] = activeRangeTuple;
+    if (!ns || !ne) return;
+    if (liveRangeKey === activeRangeKey && liveRangeMap !== null) return;
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      setLiveRangeLoading(true);
+      setLiveRangeError(null);
+      try {
+        const res = await fetchShareRangeInsightsApi({ token, since: ns, until: ne });
+        if (cancelled) return;
+        const map = new Map<string, LiveRangeInsightRow>();
+        for (const row of res.rows || []) {
+          map.set(row.metaCampaignId, row);
+          map.set(`meta_${row.metaCampaignId}`, row);
+        }
+        setLiveRangeMap(map);
+        setLiveRangeDaily(res.dailyByCampaign || {});
+        setLiveRangeKey(activeRangeKey);
+      } catch (err: any) {
+        if (cancelled) return;
+        setLiveRangeError(err?.message || 'Using saved daily data (live Meta server busy).');
+      } finally {
+        if (!cancelled) setLiveRangeLoading(false);
+      }
+    }, 250);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [period, token, activeRangeTuple, activeRangeKey, liveRangeKey, liveRangeMap]);
+
   const getPeriodLabel = () => {
     if (period === 'today') return 'Today';
     if (period === 'yesterday') return 'Yesterday';
@@ -768,8 +865,19 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
                 className="rounded-lg border border-blue-300 dark:border-blue-700 bg-white dark:bg-slate-900 px-2 py-1 text-xs font-semibold text-slate-900 dark:text-white focus:border-blue-500 focus:outline-none"
               />
             </div>
-            <span className="text-[11px] font-semibold text-blue-700 dark:text-blue-300 tabular-nums">
-              Active: {getPeriodLabel()}
+            <span className="text-[11px] font-semibold text-blue-700 dark:text-blue-300 tabular-nums inline-flex items-center gap-1.5">
+              {liveRangeLoading ? (
+                <>
+                  <RefreshCw className="h-3 w-3 animate-spin" />
+                  Syncing live Meta…
+                </>
+              ) : effectiveLiveRangeMap ? (
+                `Live Meta · ${getPeriodLabel()}`
+              ) : liveRangeError ? (
+                `Saved data · ${getPeriodLabel()}`
+              ) : (
+                `Active: ${getPeriodLabel()}`
+              )}
             </span>
           </div>
         )}
@@ -837,16 +945,32 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5">
               {filteredList.map((cmp) => {
                 const metric = resolveCampaignResultMetric(cmp);
+                const liveRangeRow =
+                  period === 'custom_range'
+                    ? lookupLiveRangeRow(effectiveLiveRangeMap, cmp)
+                    : undefined;
                 const periodSeries =
                   period !== 'all' ? filterSeriesForActivePeriod(cmp.dailySeries) : null;
                 const rowSpent =
                   period === 'all'
                     ? cmp.amountSpent
-                    : (periodSeries || []).reduce((s, d) => s + Number(d.spend || 0), 0);
+                    : effectiveLiveRangeMap
+                      ? liveRangeRow?.spend ?? 0
+                      : (periodSeries || []).reduce((s, d) => s + Number(d.spend || 0), 0);
                 const rowResults =
                   period === 'all'
                     ? metric.resultCount
-                    : (periodSeries || []).reduce((s, d) => s + resolveDailyPointResults(d, metric.mode), 0);
+                    : effectiveLiveRangeMap
+                      ? liveRangeRow
+                        ? metric.mode === 'order'
+                          ? liveRangeRow.purchases
+                          : metric.mode === 'message'
+                            ? liveRangeRow.messagingConversations
+                            : metric.mode === 'lead'
+                              ? liveRangeRow.leads
+                              : liveRangeRow.results
+                        : 0
+                      : (periodSeries || []).reduce((s, d) => s + resolveDailyPointResults(d, metric.mode), 0);
                 const rowCost =
                   rowResults > 0 && rowSpent > 0
                     ? rowSpent / rowResults
@@ -856,7 +980,9 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
                 const rowReach =
                   period === 'all'
                     ? cmp.reach
-                    : (periodSeries || []).reduce((s, d) => s + Number(d.reach || 0), 0);
+                    : effectiveLiveRangeMap
+                      ? liveRangeRow?.reach ?? 0
+                      : (periodSeries || []).reduce((s, d) => s + Number(d.reach || 0), 0);
                 const rowImpr =
                   period === 'all'
                     ? cmp.impressions
@@ -1099,7 +1225,14 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
           ? activeCampaignList
           : detailsReportTarget.campaigns);
     const currencyCode = detailsReportTarget.currencyCode || 'USD';
-    const stats = computePeriodStats(targetCampaigns, period, singleDayDate, rangeStartDate, rangeEndDate);
+    const stats = computePeriodStats(
+      targetCampaigns,
+      period,
+      singleDayDate,
+      rangeStartDate,
+      rangeEndDate,
+      effectiveLiveRangeMap
+    );
     const cs = stats.costSummary;
     const currentMonthKey = getCurrentMonthKey();
     const spentThisMonth = targetCampaigns.reduce(
@@ -1152,8 +1285,13 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
     const dailyAgg = new Map<string, { spend: number; results: number }>();
     for (const cmp of targetCampaigns) {
       const metric = resolveCampaignResultMetric(cmp);
+      const rawKey = cmp.id.replace(/^meta_/, '');
       const series =
-        period === 'all' ? cmp.dailySeries || [] : filterSeriesForActivePeriod(cmp.dailySeries);
+        period === 'all'
+          ? cmp.dailySeries || []
+          : period === 'custom_range' && effectiveLiveRangeMap && liveRangeDaily[rawKey]
+            ? liveRangeDaily[rawKey]
+            : filterSeriesForActivePeriod(cmp.dailySeries);
       for (const pt of series) {
         if (!pt.date) continue;
         const prev = dailyAgg.get(pt.date) || { spend: 0, results: 0 };
@@ -1348,15 +1486,20 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
                 const gSpend =
                   period === 'all'
                     ? g.campaigns.reduce((s, c) => s + Math.max(0, Number(c.amountSpent || 0)), 0)
-                    : g.campaigns.reduce(
-                        (s, c) =>
-                          s +
-                          filterSeriesForActivePeriod(c.dailySeries).reduce(
-                            (ds, d) => ds + Number(d.spend || 0),
-                            0
-                          ),
-                        0
-                      );
+                    : effectiveLiveRangeMap
+                      ? g.campaigns.reduce(
+                          (s, c) => s + (lookupLiveRangeRow(effectiveLiveRangeMap, c)?.spend ?? 0),
+                          0
+                        )
+                      : g.campaigns.reduce(
+                          (s, c) =>
+                            s +
+                            filterSeriesForActivePeriod(c.dailySeries).reduce(
+                              (ds, d) => ds + Number(d.spend || 0),
+                              0
+                            ),
+                          0
+                        );
                 return {
                   key: g.pageId || g.metaPageId || `${g.pageName}-${idx}`,
                   pageName: g.pageName,
@@ -2150,15 +2293,20 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
               const groupLeft = groupLimit - groupSpent;
               const groupPeriodSpend =
                 period !== 'all'
-                  ? group.campaigns.reduce(
-                      (s, c) =>
-                        s +
-                        filterSeriesForActivePeriod(c.dailySeries).reduce(
-                          (ds, d) => ds + Number(d.spend || 0),
-                          0
-                        ),
-                      0
-                    )
+                  ? effectiveLiveRangeMap
+                    ? group.campaigns.reduce(
+                        (s, c) => s + (lookupLiveRangeRow(effectiveLiveRangeMap, c)?.spend ?? 0),
+                        0
+                      )
+                    : group.campaigns.reduce(
+                        (s, c) =>
+                          s +
+                          filterSeriesForActivePeriod(c.dailySeries).reduce(
+                            (ds, d) => ds + Number(d.spend || 0),
+                            0
+                          ),
+                        0
+                      )
                   : 0;
               return (
                 <section key={group.pageId || group.metaPageId || `${group.pageName}-${idx}`} className="space-y-4">
