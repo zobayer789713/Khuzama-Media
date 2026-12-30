@@ -1822,6 +1822,10 @@ function readFsNumber(v?: FirestoreRestValue): number | undefined {
 
 const SHARE_SYNC_TTL_MS = 60_000;
 const shareSyncCache = new Map<string, { fetchedAt: number; data: any }>();
+const shareAllowedCampaignsCache = new Map<
+  string,
+  { fetchedAt: number; accountIds: string[]; campaignIds: Set<string> }
+>();
 
 async function startServer() {
   const app = express();
@@ -2394,7 +2398,7 @@ async function startServer() {
               .map((id) => sanitizeAdAccountId(id))
               .filter((id): id is string => Boolean(id))
           )
-        ).slice(0, 6);
+        ).slice(0, 10);
 
         if (uniqueCleanIds.length === 0) {
           res.json({ ok: false, configured: true, syncedAt, message: 'No Meta Ad Account ID linked.' });
@@ -2523,6 +2527,18 @@ async function startServer() {
             campaigns: flattened,
           };
 
+          const matchedIds = new Set<string>();
+          for (const c of flattened) {
+            if (c.id) {
+              matchedIds.add(c.id);
+              matchedIds.add(c.id.replace(/^meta_/, ''));
+            }
+          }
+          shareAllowedCampaignsCache.set(rawToken, {
+            fetchedAt: Date.now(),
+            accountIds: uniqueCleanIds,
+            campaignIds: matchedIds,
+          });
           shareSyncCache.set(rawToken, { fetchedAt: Date.now(), data: resultPayload });
           res.json(resultPayload);
           return;
@@ -2563,6 +2579,18 @@ async function startServer() {
           })),
         };
 
+        const matchedSingleIds = new Set<string>();
+        for (const c of pageCampaigns) {
+          if (c.id) {
+            matchedSingleIds.add(c.id);
+            matchedSingleIds.add(c.id.replace(/^meta_/, ''));
+          }
+        }
+        shareAllowedCampaignsCache.set(rawToken, {
+          fetchedAt: Date.now(),
+          accountIds: uniqueCleanIds,
+          campaignIds: matchedSingleIds,
+        });
         shareSyncCache.set(rawToken, { fetchedAt: Date.now(), data: resultPayload });
         res.json(resultPayload);
         return;
@@ -2716,6 +2744,14 @@ async function startServer() {
                   fields: liteFields,
                   time_range: timeRange,
                   time_increment: '1',
+                  use_unified_attribution_setting: 'true',
+                  limit: '500',
+                },
+                {
+                  level: 'campaign',
+                  fields: liteFields,
+                  time_range: timeRange,
+                  time_increment: '1',
                   limit: '500',
                 },
               ],
@@ -2858,20 +2894,26 @@ async function startServer() {
         const gAcc = readFsString(gf.adAccountId);
         if (gAcc) accountIdCandidates.push(gAcc);
       }
+      const liveCachedScope = shareAllowedCampaignsCache.get(rawToken);
+      if (liveCachedScope) {
+        for (const accId of liveCachedScope.accountIds) {
+          accountIdCandidates.push(accId);
+        }
+      }
       if (accountIdCandidates.length === 0) {
         accountIdCandidates.push(process.env.META_DEFAULT_AD_ACCOUNT_ID || '1033298969800645');
       }
 
       const cleanIds = Array.from(
         new Set(accountIdCandidates.map((id) => sanitizeAdAccountId(id)).filter((id): id is string => Boolean(id)))
-      ).slice(0, 6);
+      ).slice(0, 10);
 
       if (cleanIds.length === 0) {
         res.status(400).json({ error: 'No Meta Ad Account ID linked to this share link.' });
         return;
       }
 
-      // Collect allowed campaign IDs strictly from this share snapshot so clients can never read other accounts' campaigns
+      // Collect allowed campaign IDs strictly from this share snapshot (plus its live-synced scope)
       const allowedCampaignIds = new Set<string>();
       const pushCmpIds = (arr?: FirestoreRestValue[]) => {
         for (const cv of arr || []) {
@@ -2886,6 +2928,12 @@ async function startServer() {
       pushCmpIds(payloadFields.campaigns?.arrayValue?.values);
       for (const gv of rawGroups) {
         pushCmpIds(gv?.mapValue?.fields?.campaigns?.arrayValue?.values);
+      }
+      if (liveCachedScope) {
+        for (const cid of liveCachedScope.campaignIds) {
+          allowedCampaignIds.add(cid);
+          allowedCampaignIds.add(cid.replace(/^meta_/, ''));
+        }
       }
 
       const linkType = readFsString(fields.linkType);

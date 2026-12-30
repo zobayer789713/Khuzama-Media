@@ -18,6 +18,38 @@ export const KHUZAMA_CAMPAIGN_ACCOUNT_ID = '1033298969800645';
 export const KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID = `act_${KHUZAMA_CAMPAIGN_ACCOUNT_ID}`;
 export const KHUZAMA_CAMPAIGN_ACCOUNT_NAME = 'Khuzama Media';
 
+export const CARD_FEE_RATE = 0.01; // $1 deducted per $100 added (1% card cost)
+
+export function computeCardFeeDeduction(grossUsd: number): {
+  gross: number;
+  fee: number;
+  net: number;
+} {
+  const gross = Number.isFinite(grossUsd) && grossUsd > 0 ? Number(grossUsd.toFixed(2)) : 0;
+  const fee = Number((gross * CARD_FEE_RATE).toFixed(2));
+  const net = Number((gross - fee).toFixed(2));
+  return { gross, fee, net };
+}
+
+export function doesCampaignMatchPage(
+  campaign: Pick<Campaign, 'pageId' | 'pageName'> & { metaPageId?: string },
+  page: Pick<FacebookPage, 'id' | 'metaPageId' | 'pageName'>,
+  allPages?: Array<Pick<FacebookPage, 'id' | 'metaPageId'>>
+): boolean {
+  if (campaign.pageId === page.id) return true;
+  const targetMetaId = (page.metaPageId || '').trim();
+  const cmpMetaId = (
+    campaign.metaPageId ||
+    allPages?.find((p) => p.id === campaign.pageId)?.metaPageId ||
+    ''
+  ).trim();
+  if (targetMetaId && cmpMetaId && targetMetaId === cmpMetaId) return true;
+  const targetName = (page.pageName || '').trim().toLowerCase();
+  const cmpName = (campaign.pageName || '').trim().toLowerCase();
+  if (targetName && cmpName && targetName === cmpName) return true;
+  return false;
+}
+
 export interface TargetAccountRule {
   label: string;
   nameTokens: string[];

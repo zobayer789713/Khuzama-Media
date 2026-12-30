@@ -52,7 +52,9 @@ import { TrendAreaChart } from './Charts';
 import { ShareLinkModal } from './ShareLinkModal';
 import { useAuth } from '../lib/authContext';
 import {
+  computeCardFeeDeduction,
   computeWebsiteSalesMetrics,
+  doesCampaignMatchPage,
   filterCampaignsForAccount,
   filterDailySeriesByPeriod,
   filterPagesForAccount,
@@ -301,6 +303,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
   const [limitAction, setLimitAction] = useState<'Increase' | 'Decrease'>('Increase');
   const [limitAmountInput, setLimitAmountInput] = useState('');
   const [limitNoteInput, setLimitNoteInput] = useState('');
+  const [limitApplyCardFee, setLimitApplyCardFee] = useState(true);
   const [limitBusy, setLimitBusy] = useState(false);
 
   const [selectedMergedLinkId, setSelectedMergedLinkId] = useState<string>('');
@@ -321,6 +324,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
   const [mergeClientLabel, setMergeClientLabel] = useState('');
   const [mergeInitialLimit, setMergeInitialLimit] = useState('');
   const [mergeInitialLimitNotes, setMergeInitialLimitNotes] = useState('');
+  const [mergeApplyCardFee, setMergeApplyCardFee] = useState(true);
   const [selectedCampaign, setSelectedCampaign] = useState<Campaign | null>(null);
 
   // Campaign detail date filter
@@ -543,11 +547,17 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
     const joinedNames = orderedPages.map((p) => p.pageName).join(' + ');
     const resolvedClient = mergeClientLabel.trim() || orderedPages[0]?.clientName || joinedNames;
     const parsedLimit = Number(mergeInitialLimit);
-    const initialSpendingLimit =
-      mergeInitialLimit.trim() !== '' && Number.isFinite(parsedLimit) && parsedLimit > 0
-        ? Number(parsedLimit.toFixed(2))
-        : null;
-    const initialSpendingLimitNotes = mergeInitialLimitNotes.trim();
+    const hasMergeLimit = mergeInitialLimit.trim() !== '' && Number.isFinite(parsedLimit) && parsedLimit > 0;
+    const mergeFeeCalc = hasMergeLimit && mergeApplyCardFee ? computeCardFeeDeduction(parsedLimit) : null;
+    const initialSpendingLimit = hasMergeLimit
+      ? mergeFeeCalc
+        ? mergeFeeCalc.net
+        : Number(parsedLimit.toFixed(2))
+      : null;
+    const feeNoteSuffix = mergeFeeCalc
+      ? `Card fee (1%): -$${mergeFeeCalc.fee.toFixed(2)} on $${mergeFeeCalc.gross.toFixed(2)} added (net $${mergeFeeCalc.net.toFixed(2)})`
+      : '';
+    const initialSpendingLimitNotes = [mergeInitialLimitNotes.trim(), feeNoteSuffix].filter(Boolean).join(' · ');
     setShowMergeModal(false);
     setShareConfig({
       targetId: mergeSelectedIds[0],
@@ -562,28 +572,39 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
   const pageAllCampaigns = useMemo(() => {
     if (isMergedPagesView) {
       if (!activeMergedLink || !Array.isArray(activeMergedLink.mergedPageIds)) return [];
+      const targetPages = activeMergedLink.mergedPageIds
+        .map((pid) => rawPagesList.find((p) => p.id === pid))
+        .filter((p): p is FacebookPage => Boolean(p));
       const idSet = new Set(activeMergedLink.mergedPageIds);
       const dedup = new Map<string, Campaign>();
       for (const c of rawCampaignsList) {
-        if (idSet.has(c.pageId) && !dedup.has(c.id)) dedup.set(c.id, c);
+        const matchesMerged =
+          idSet.has(c.pageId) || targetPages.some((tp) => doesCampaignMatchPage(c, tp, rawPagesList));
+        if (!matchesMerged) continue;
+        const key = (c.metaCampaignId || '').trim() || c.id;
+        if (!dedup.has(key)) dedup.set(key, c);
       }
       return sortCampaignsByPriority(Array.from(dedup.values()));
     }
-    return campaigns.filter((c) => {
-      if (activePage && c.pageId !== activePage.id) return false;
-      return true;
-    });
-  }, [isMergedPagesView, activeMergedLink, rawCampaignsList, campaigns, activePage]);
+    if (activePage) {
+      // Combine ads for the SAME Facebook Page running across ALL ad accounts (deduplicated)
+      const dedup = new Map<string, Campaign>();
+      for (const c of rawCampaignsList) {
+        if (!doesCampaignMatchPage(c, activePage, rawPagesList)) continue;
+        const key = (c.metaCampaignId || '').trim() || c.id;
+        if (!dedup.has(key)) dedup.set(key, c);
+      }
+      return sortCampaignsByPriority(Array.from(dedup.values()));
+    }
+    return campaigns;
+  }, [isMergedPagesView, activeMergedLink, rawCampaignsList, rawPagesList, campaigns, activePage]);
 
   const activePageLifetimeSpent = useMemo(() => {
-    if (isMergedPagesView) {
+    if (isMergedPagesView || activePage) {
       return pageAllCampaigns.reduce((s, c) => s + Math.max(0, Number(c.amountSpent || 0)), 0);
     }
-    if (!activePage) return 0;
-    return rawCampaignsList
-      .filter((c) => c.pageId === activePage.id)
-      .reduce((s, c) => s + Math.max(0, Number(c.amountSpent || 0)), 0);
-  }, [isMergedPagesView, pageAllCampaigns, activePage, rawCampaignsList]);
+    return 0;
+  }, [isMergedPagesView, activePage, pageAllCampaigns]);
 
   // Filter + Sort Active campaigns at top, Completed campaigns at bottom
   const pageCampaigns = useMemo(() => {
@@ -667,14 +688,12 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
   );
   const rangeAccountIds = useMemo(() => {
     const ids = new Set<string>();
-    if (isMergedPagesView) {
-      for (const c of pageAllCampaigns) {
-        if (c.adAccountId) ids.add(c.adAccountId);
-      }
+    for (const c of pageAllCampaigns) {
+      if (c.adAccountId) ids.add(c.adAccountId);
     }
     if (selectedCampaignAccount?.actId) ids.add(selectedCampaignAccount.actId);
-    return Array.from(ids).slice(0, 6);
-  }, [isMergedPagesView, pageAllCampaigns, selectedCampaignAccount?.actId]);
+    return Array.from(ids).slice(0, 10);
+  }, [pageAllCampaigns, selectedCampaignAccount?.actId]);
 
   const activeRangeKey = `${rangeAccountIds.join(',')}|${activeRangeTuple[0]}|${activeRangeTuple[1]}`;
   const isRangeLiveNeeded = listPeriod === 'custom_range' || showDueCalc;
@@ -827,7 +846,9 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
     if (isMergedPagesView && activeMergedLink && Array.isArray(activeMergedLink.mergedPageIds)) {
       for (const pid of activeMergedLink.mergedPageIds) {
         const pg = pageById.get(pid);
-        const pgCmps = pageAllCampaigns.filter((c) => c.pageId === pid);
+        const pgCmps = pageAllCampaigns.filter((c) =>
+          pg ? doesCampaignMatchPage(c, pg, rawPagesList) : c.pageId === pid
+        );
         const pgSpend = Number(
           pgCmps.reduce((s, c) => s + computeCampaignRangeSpend(c), 0).toFixed(2)
         );
@@ -1050,6 +1071,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
     setLimitModalTarget({ kind: 'page', page });
     setLimitMode('absolute');
     setLimitAction('Increase');
+    setLimitApplyCardFee(true);
     setLimitAmountInput(page.spendingLimit && page.spendingLimit > 0 ? String(page.spendingLimit) : '');
     setLimitNoteInput(page.spendingLimitNotes || '');
   };
@@ -1059,6 +1081,7 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
     setLimitModalTarget({ kind: 'merged', link, spent, label });
     setLimitMode('absolute');
     setLimitAction('Increase');
+    setLimitApplyCardFee(true);
     setLimitAmountInput(link.spendingLimit && link.spendingLimit > 0 ? String(link.spendingLimit) : '');
     setLimitNoteInput(link.spendingLimitNotes || '');
   };
@@ -1076,12 +1099,25 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
       setBannerError('Please enter a valid spending limit amount.');
       return;
     }
+    const grossAdded =
+      limitMode === 'delta' && limitAction === 'Increase'
+        ? parsed
+        : limitMode === 'absolute' && parsed > currentLimit
+          ? parsed - currentLimit
+          : 0;
+    const feeCalc = grossAdded > 0 && limitApplyCardFee ? computeCardFeeDeduction(grossAdded) : null;
     const nextLimit =
       limitMode === 'absolute'
-        ? parsed
+        ? feeCalc
+          ? Number((currentLimit + feeCalc.net).toFixed(2))
+          : parsed
         : limitAction === 'Increase'
-          ? currentLimit + parsed
-          : Math.max(0, currentLimit - parsed);
+          ? Number((currentLimit + (feeCalc ? feeCalc.net : parsed)).toFixed(2))
+          : Math.max(0, Number((currentLimit - parsed).toFixed(2)));
+    const feeNote = feeCalc
+      ? `Card fee (1%): -$${feeCalc.fee.toFixed(2)} on $${feeCalc.gross.toFixed(2)} added (net +$${feeCalc.net.toFixed(2)})`
+      : '';
+    const finalNotes = [limitNoteInput.trim(), feeNote].filter(Boolean).join(' · ');
 
     setLimitBusy(true);
     setBannerError(null);
@@ -1090,22 +1126,22 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
         await updateFacebookPageSpendingLimit({
           page: limitModalTarget.page,
           spendingLimit: nextLimit > 0 ? Number(nextLimit.toFixed(2)) : null,
-          notes: limitNoteInput,
+          notes: finalNotes,
         });
         setBannerSuccess(
           nextLimit > 0
-            ? `Spending limit for "${limitModalTarget.page.pageName}" set to ${formatCurrency(nextLimit, 'USD')}.`
+            ? `Spending limit for "${limitModalTarget.page.pageName}" set to ${formatCurrency(nextLimit, 'USD')}${feeCalc ? ` (after 1% card fee -$${feeCalc.fee.toFixed(2)})` : ''}.`
             : `Spending limit removed for "${limitModalTarget.page.pageName}".`
         );
       } else {
         await updateMergedLinkSpendingLimit({
           link: limitModalTarget.link,
           spendingLimit: nextLimit > 0 ? Number(nextLimit.toFixed(2)) : null,
-          notes: limitNoteInput,
+          notes: finalNotes,
         });
         setBannerSuccess(
           nextLimit > 0
-            ? `Combined spending limit for "${limitModalTarget.label}" set to ${formatCurrency(nextLimit, 'USD')}.`
+            ? `Combined spending limit for "${limitModalTarget.label}" set to ${formatCurrency(nextLimit, 'USD')}${feeCalc ? ` (after 1% card fee -$${feeCalc.fee.toFixed(2)})` : ''}.`
             : `Combined spending limit removed for "${limitModalTarget.label}".`
         );
       }
@@ -3707,6 +3743,8 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
               const combinedSpent = Array.from(dedup.values()).reduce((s, v) => s + v, 0);
               const parsed = Number(mergeInitialLimit);
               const validLimit = mergeInitialLimit.trim() !== '' && Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+              const mergeFeeCalc = validLimit > 0 && mergeApplyCardFee ? computeCardFeeDeduction(validLimit) : null;
+              const effectiveMergeLimit = mergeFeeCalc ? mergeFeeCalc.net : validLimit;
               return (
                 <div className="rounded-xl border border-violet-200/80 dark:border-violet-900/60 bg-violet-50/50 dark:bg-violet-950/20 p-3.5 space-y-2.5">
                   <div className="flex items-center justify-between gap-2 text-xs">
@@ -3736,18 +3774,34 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                       className={`${inputCls} text-xs`}
                     />
                   </div>
+                  <label className="flex items-center gap-2 text-[11px] font-medium text-slate-700 dark:text-slate-300 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={mergeApplyCardFee}
+                      onChange={(e) => setMergeApplyCardFee(e.target.checked)}
+                      className="h-3.5 w-3.5 rounded border-slate-300 text-violet-600 focus:ring-violet-500"
+                    />
+                    <span>Deduct 1% card fee ($1 per $100 added)</span>
+                  </label>
                   {validLimit > 0 && (
-                    <div className="text-[11px] font-mono tabular-nums text-slate-700 dark:text-slate-300">
-                      Limit {formatCurrency(validLimit)} − Spent {formatCurrency(combinedSpent)} ={' '}
-                      <span
-                        className={`font-bold ${
-                          validLimit - combinedSpent <= 0
-                            ? 'text-red-600 dark:text-red-400'
-                            : 'text-emerald-700 dark:text-emerald-400'
-                        }`}
-                      >
-                        Remaining {formatCurrency(validLimit - combinedSpent)}
-                      </span>
+                    <div className="text-[11px] font-mono tabular-nums text-slate-700 dark:text-slate-300 space-y-0.5">
+                      {mergeFeeCalc && (
+                        <div className="text-amber-700 dark:text-amber-400">
+                          Added {formatCurrency(mergeFeeCalc.gross)} − Card fee (1%): {formatCurrency(mergeFeeCalc.fee)} = Net {formatCurrency(mergeFeeCalc.net)}
+                        </div>
+                      )}
+                      <div>
+                        Limit {formatCurrency(effectiveMergeLimit)} − Spent {formatCurrency(combinedSpent)} ={' '}
+                        <span
+                          className={`font-bold ${
+                            effectiveMergeLimit - combinedSpent <= 0
+                              ? 'text-red-600 dark:text-red-400'
+                              : 'text-emerald-700 dark:text-emerald-400'
+                          }`}
+                        >
+                          Remaining {formatCurrency(effectiveMergeLimit - combinedSpent)}
+                        </span>
+                      </div>
                     </div>
                   )}
                 </div>
@@ -3951,15 +4005,28 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
         const lifetimeSpent = isMerged
           ? limitModalTarget.spent
           : rawCampaignsList
-              .filter((c) => c.pageId === limitModalTarget.page.id)
+              .filter((c) => doesCampaignMatchPage(c, limitModalTarget.page, rawPagesList))
               .reduce((s, c) => s + Math.max(0, Number(c.amountSpent || 0)), 0);
         const parsedAmt = Number(limitAmountInput || 0);
+        const grossAddedPreview = Number.isFinite(parsedAmt) && parsedAmt > 0
+          ? limitMode === 'delta' && limitAction === 'Increase'
+            ? parsedAmt
+            : limitMode === 'absolute' && parsedAmt > currentLimit
+              ? parsedAmt - currentLimit
+              : 0
+          : 0;
+        const limitFeeCalc =
+          grossAddedPreview > 0 && limitApplyCardFee
+            ? computeCardFeeDeduction(grossAddedPreview)
+            : null;
         const previewLimit = Number.isFinite(parsedAmt) && parsedAmt >= 0
           ? limitMode === 'absolute'
-            ? parsedAmt
+            ? limitFeeCalc
+              ? Number((currentLimit + limitFeeCalc.net).toFixed(2))
+              : parsedAmt
             : limitAction === 'Increase'
-              ? currentLimit + parsedAmt
-              : Math.max(0, currentLimit - parsedAmt)
+              ? Number((currentLimit + (limitFeeCalc ? limitFeeCalc.net : parsedAmt)).toFixed(2))
+              : Math.max(0, Number((currentLimit - parsedAmt).toFixed(2)))
           : currentLimit;
         const previewRemaining = previewLimit - lifetimeSpent;
 
@@ -4073,29 +4140,54 @@ export const AdCampaignsView: React.FC<AdCampaignsViewProps> = ({
                 </div>
               </div>
 
-              <div className="grid grid-cols-3 gap-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 p-3 text-xs">
-                <div>
-                  <div className="text-[10px] text-slate-500 dark:text-slate-400">New Limit</div>
-                  <div className="font-mono font-bold text-slate-900 dark:text-white tabular-nums">
-                    {formatCurrency(previewLimit)}
+              {(limitMode === 'absolute' || limitAction === 'Increase') && (
+                <label className="flex items-center gap-2 rounded-xl border border-amber-200/80 dark:border-amber-800/60 bg-amber-50/60 dark:bg-amber-950/30 px-3 py-2 text-xs font-medium text-amber-900 dark:text-amber-200 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={limitApplyCardFee}
+                    onChange={(e) => setLimitApplyCardFee(e.target.checked)}
+                    className="h-4 w-4 rounded border-amber-400 text-amber-600 focus:ring-amber-500"
+                  />
+                  <span>
+                    Deduct 1% card fee (<strong>$1 per $100 added</strong>)
+                  </span>
+                </label>
+              )}
+
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 p-3 text-xs space-y-2">
+                {limitFeeCalc && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200/80 dark:border-slate-700/80 pb-2 text-[11px] font-mono tabular-nums text-amber-800 dark:text-amber-300">
+                    <span>Added: {formatCurrency(limitFeeCalc.gross)}</span>
+                    <span>Card Fee (1%): −{formatCurrency(limitFeeCalc.fee)}</span>
+                    <span className="font-bold text-emerald-700 dark:text-emerald-400">
+                      Net: +{formatCurrency(limitFeeCalc.net)}
+                    </span>
                   </div>
-                </div>
-                <div>
-                  <div className="text-[10px] text-slate-500 dark:text-slate-400">Already Spent</div>
-                  <div className="font-mono font-bold text-slate-900 dark:text-white tabular-nums">
-                    {formatCurrency(lifetimeSpent)}
+                )}
+                <div className="grid grid-cols-3 gap-2">
+                  <div>
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400">New Limit</div>
+                    <div className="font-mono font-bold text-slate-900 dark:text-white tabular-nums">
+                      {formatCurrency(previewLimit)}
+                    </div>
                   </div>
-                </div>
-                <div>
-                  <div className="text-[10px] text-slate-500 dark:text-slate-400">Remaining</div>
-                  <div
-                    className={`font-mono font-bold tabular-nums ${
-                      previewRemaining <= 0
-                        ? 'text-red-600 dark:text-red-400'
-                        : 'text-emerald-700 dark:text-emerald-400'
-                    }`}
-                  >
-                    {formatCurrency(previewRemaining)}
+                  <div>
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400">Already Spent</div>
+                    <div className="font-mono font-bold text-slate-900 dark:text-white tabular-nums">
+                      {formatCurrency(lifetimeSpent)}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400">Remaining</div>
+                    <div
+                      className={`font-mono font-bold tabular-nums ${
+                        previewRemaining <= 0
+                          ? 'text-red-600 dark:text-red-400'
+                          : 'text-emerald-700 dark:text-emerald-400'
+                      }`}
+                    >
+                      {formatCurrency(previewRemaining)}
+                    </div>
                   </div>
                 </div>
               </div>

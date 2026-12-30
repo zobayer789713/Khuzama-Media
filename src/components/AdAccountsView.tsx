@@ -44,7 +44,7 @@ import {
 import { ShareLinkModal } from './ShareLinkModal';
 import { AccountCampaignsModal } from './AccountCampaignsModal';
 import { useAuth } from '../lib/authContext';
-import { findExtraNonTargetAccounts, normalizeMetaAccountId } from '../lib/accountFilters';
+import { computeCardFeeDeduction, findExtraNonTargetAccounts, normalizeMetaAccountId } from '../lib/accountFilters';
 import {
   getAdAccountAutoSyncMinutes,
   setAdAccountAutoSyncMinutes as persistAdAccountAutoSyncMinutes,
@@ -131,6 +131,7 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
   const [formLimit, setFormLimit] = useState('500');
   const [formSpent, setFormSpent] = useState('0');
   const [formNotes, setFormNotes] = useState('');
+  const [formApplyCardFee, setFormApplyCardFee] = useState(true);
   const [formBusy, setFormBusy] = useState(false);
 
   // Import Meta ID form
@@ -142,6 +143,7 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
   const [adjustMode, setAdjustMode] = useState<'delta' | 'absolute'>('delta');
   const [adjustAmount, setAdjustAmount] = useState('');
   const [adjustNotes, setAdjustNotes] = useState('');
+  const [adjustApplyCardFee, setAdjustApplyCardFee] = useState(true);
 
   const handleChangeAutoSyncMinutes = (nextMinutes: number) => {
     setAutoSyncMinutes(nextMinutes);
@@ -269,14 +271,21 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
     setFormBusy(true);
     setBannerError(null);
     try {
+      const rawInitialLimit = Math.max(0, Number(formLimit || 0));
+      const initialFeeCalc =
+        rawInitialLimit > 0 && formApplyCardFee ? computeCardFeeDeduction(rawInitialLimit) : null;
+      const finalInitialLimit = initialFeeCalc ? initialFeeCalc.net : rawInitialLimit;
+      const initialFeeNote = initialFeeCalc
+        ? `Card fee (1%): -$${initialFeeCalc.fee.toFixed(2)} on $${initialFeeCalc.gross.toFixed(2)} added (net $${initialFeeCalc.net.toFixed(2)})`
+        : '';
       await createAdAccount({
         clientId: formClientId || undefined,
         clientName: formClientName,
         accountName: formAccountName,
         metaAccountId: formMetaId,
-        spendingLimit: Number(formLimit || 0),
+        spendingLimit: finalInitialLimit,
         amountSpent: Number(formSpent || 0),
-        notes: formNotes,
+        notes: [formNotes.trim(), initialFeeNote].filter(Boolean).join(' · '),
         sourceType: 'manual',
       });
       setFormClientName('');
@@ -286,8 +295,13 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
       setFormLimit('500');
       setFormSpent('0');
       setFormNotes('');
+      setFormApplyCardFee(true);
       setModal(null);
-      setBannerSuccess('Ad Account registered successfully.');
+      setBannerSuccess(
+        initialFeeCalc
+          ? `Ad Account registered with ${formatCurrency(finalInitialLimit, 'USD')} limit (after 1% card fee -$${initialFeeCalc.fee.toFixed(2)}).`
+          : 'Ad Account registered successfully.'
+      );
     } catch (err: any) {
       setBannerError(err?.message || 'Failed to add ad account.');
     } finally {
@@ -377,8 +391,21 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
 
     const deltaUsd = Number(rawVal.toFixed(2));
     let nextLimit = Number(account.spendingLimit.toFixed(2));
+    let feeCalc: { gross: number; fee: number; net: number } | null = null;
     if (action === 'Increase') {
-      nextLimit = adjustMode === 'delta' ? Number((account.spendingLimit + deltaUsd).toFixed(2)) : deltaUsd;
+      const grossAdded =
+        adjustMode === 'delta'
+          ? deltaUsd
+          : deltaUsd > account.spendingLimit
+            ? deltaUsd - account.spendingLimit
+            : 0;
+      if (grossAdded > 0 && adjustApplyCardFee) {
+        feeCalc = computeCardFeeDeduction(grossAdded);
+        nextLimit = Number((account.spendingLimit + feeCalc.net).toFixed(2));
+      } else {
+        nextLimit =
+          adjustMode === 'delta' ? Number((account.spendingLimit + deltaUsd).toFixed(2)) : deltaUsd;
+      }
     } else if (action === 'Decrease') {
       nextLimit = adjustMode === 'delta' ? Number((account.spendingLimit - deltaUsd).toFixed(2)) : deltaUsd;
     } else if (action === 'Pull Back') {
@@ -408,7 +435,10 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
     setBannerError(null);
     try {
       let syncMode: 'meta_api' | 'internal_allocation' = 'internal_allocation';
-      let extraNote = adjustNotes.trim();
+      const feeNote = feeCalc
+        ? `Card fee (1%): -$${feeCalc.fee.toFixed(2)} on $${feeCalc.gross.toFixed(2)} added (net +$${feeCalc.net.toFixed(2)})`
+        : '';
+      let extraNote = [adjustNotes.trim(), feeNote].filter(Boolean).join(' · ');
       let finalNewLimit = nextLimit;
 
       if (account.sourceType === 'meta_api') {
@@ -432,9 +462,10 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
 
       setAdjustAmount('');
       setAdjustNotes('');
+      setAdjustApplyCardFee(true);
       setModal(null);
       setBannerSuccess(
-        `${action} applied to ${account.accountName} (${account.metaAccountId}): ${formatCurrency(account.spendingLimit, 'USD')} -> ${formatCurrency(finalNewLimit, 'USD')}.`
+        `${action} applied to ${account.accountName} (${account.metaAccountId}): ${formatCurrency(account.spendingLimit, 'USD')} -> ${formatCurrency(finalNewLimit, 'USD')}${feeCalc ? ` (after 1% card fee -$${feeCalc.fee.toFixed(2)})` : ''}.`
       );
     } catch (err: any) {
       setBannerError(err?.message || 'Failed to update spending limit.');
@@ -1455,6 +1486,33 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
               </div>
             </div>
 
+            {(() => {
+              const rawInit = Number(formLimit || 0);
+              const initFee = rawInit > 0 && formApplyCardFee ? computeCardFeeDeduction(rawInit) : null;
+              return (
+                <div className="rounded-xl border border-amber-200/80 dark:border-amber-800/60 bg-amber-50/60 dark:bg-amber-950/30 p-3 space-y-1.5 text-xs">
+                  <label className="flex items-center gap-2 font-medium text-amber-900 dark:text-amber-200 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={formApplyCardFee}
+                      onChange={(e) => setFormApplyCardFee(e.target.checked)}
+                      className="h-3.5 w-3.5 rounded border-amber-400 text-amber-600 focus:ring-amber-500"
+                    />
+                    <span>Deduct 1% card fee ($1 per $100 added)</span>
+                  </label>
+                  {initFee && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] tabular-nums text-amber-800 dark:text-amber-300">
+                      <span>Added: {formatCurrency(initFee.gross, 'USD')}</span>
+                      <span>Fee (1%): −{formatCurrency(initFee.fee, 'USD')}</span>
+                      <span className="font-bold text-emerald-700 dark:text-emerald-400">
+                        Net Limit: {formatCurrency(initFee.net, 'USD')}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
             <div>
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Account Notes</label>
               <textarea
@@ -1590,9 +1648,21 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
           const hasValidVal = Number.isFinite(parsedVal) && parsedVal > 0;
           const deltaPreview = hasValidVal ? Number(parsedVal.toFixed(2)) : 0;
           let previewLimit = targetAcc.spendingLimit;
+          let previewFeeCalc: { gross: number; fee: number; net: number } | null = null;
           if (hasValidVal) {
             if (modal.action === 'Increase') {
-              previewLimit = adjustMode === 'delta' ? targetAcc.spendingLimit + deltaPreview : deltaPreview;
+              const grossAdded =
+                adjustMode === 'delta'
+                  ? deltaPreview
+                  : deltaPreview > targetAcc.spendingLimit
+                    ? deltaPreview - targetAcc.spendingLimit
+                    : 0;
+              if (grossAdded > 0 && adjustApplyCardFee) {
+                previewFeeCalc = computeCardFeeDeduction(grossAdded);
+                previewLimit = targetAcc.spendingLimit + previewFeeCalc.net;
+              } else {
+                previewLimit = adjustMode === 'delta' ? targetAcc.spendingLimit + deltaPreview : deltaPreview;
+              }
             } else if (modal.action === 'Decrease') {
               previewLimit = adjustMode === 'delta' ? targetAcc.spendingLimit - deltaPreview : deltaPreview;
             } else {
@@ -1699,8 +1769,31 @@ export const AdAccountsView: React.FC<AdAccountsViewProps> = ({
                   />
                 </div>
 
+                {modal.action === 'Increase' && (
+                  <label className="flex items-center gap-2 rounded-xl border border-amber-200/80 dark:border-amber-800/60 bg-amber-50/60 dark:bg-amber-950/30 px-3 py-2 text-xs font-medium text-amber-900 dark:text-amber-200 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={adjustApplyCardFee}
+                      onChange={(e) => setAdjustApplyCardFee(e.target.checked)}
+                      className="h-4 w-4 rounded border-amber-400 text-amber-600 focus:ring-amber-500"
+                    />
+                    <span>
+                      Deduct 1% card fee (<strong>$1 per $100 added</strong>)
+                    </span>
+                  </label>
+                )}
+
                 {hasValidVal && (
                   <div className="rounded-xl border border-blue-200/80 dark:border-blue-900/60 bg-blue-50/70 dark:bg-blue-950/30 p-3 text-xs space-y-1">
+                    {previewFeeCalc && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-blue-200/70 dark:border-blue-800/60 pb-1.5 font-mono text-[11px] tabular-nums text-amber-800 dark:text-amber-300">
+                        <span>Gross: {formatCurrency(previewFeeCalc.gross, 'USD')}</span>
+                        <span>Card Fee (1%): −{formatCurrency(previewFeeCalc.fee, 'USD')}</span>
+                        <span className="font-bold text-emerald-700 dark:text-emerald-400">
+                          Net: +{formatCurrency(previewFeeCalc.net, 'USD')}
+                        </span>
+                      </div>
+                    )}
                     <div className="flex items-center justify-between text-slate-600 dark:text-slate-300">
                       <span>Calculation (USD):</span>
                       <span className="font-mono font-semibold tabular-nums">

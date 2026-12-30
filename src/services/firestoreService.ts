@@ -2199,6 +2199,29 @@ async function buildCampaignReportPayload(
   let resolvedClientName = clientNameOverride || '';
   let singlePageLimitNotes = '';
 
+  // Discover all designated campaign ad accounts and sibling page docs once so ads for the
+  // same Facebook Page running from another ad account are included automatically.
+  const allPagesDocs: Array<{ id: string; data: Record<string, any> }> = [];
+  try {
+    const allPagesSnap = await getDocs(collection(db, 'facebook_pages'));
+    for (const d of allPagesSnap.docs) {
+      allPagesDocs.push({ id: d.id, data: d.data() });
+    }
+  } catch {
+    // Fallback to direct doc lookup below
+  }
+  try {
+    const accQ = query(collection(db, 'ad_accounts'), where('isDesignatedCampaignAccount', '==', true));
+    const accSnap = await getDocs(accQ);
+    for (const d of accSnap.docs) {
+      const mId = typeof d.data()?.metaAccountId === 'string' ? d.data().metaAccountId.trim() : '';
+      if (mId) adAccountIdSet.add(mId.startsWith('act_') ? mId : `act_${mId}`);
+    }
+  } catch {
+    // Non-fatal if caller lacks ad_accounts list permission
+  }
+  adAccountIdSet.add(KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID);
+
   for (const pid of orderedIds) {
     const pageSnap = await getDoc(doc(db, 'facebook_pages', pid));
     if (!pageSnap.exists()) continue;
@@ -2213,19 +2236,46 @@ async function buildCampaignReportPayload(
       if (!latestSyncIso || iso > latestSyncIso) latestSyncIso = iso;
     }
 
-    const cmpQ = query(collection(db, 'campaigns'), where('pageId', '==', pid));
-    const cmpSnap = await getDocs(cmpQ);
+    const targetMetaPageId = typeof p.metaPageId === 'string' ? p.metaPageId.trim() : '';
+    const normPageName = typeof p.pageName === 'string' ? p.pageName.trim().toLowerCase() : '';
+    const matchingPageIds = new Set<string>([pid]);
+    for (const other of allPagesDocs) {
+      if (other.id === pid) continue;
+      const oMetaId = typeof other.data.metaPageId === 'string' ? other.data.metaPageId.trim() : '';
+      const oName = typeof other.data.pageName === 'string' ? other.data.pageName.trim().toLowerCase() : '';
+      if (
+        (targetMetaPageId && oMetaId && targetMetaPageId === oMetaId) ||
+        (normPageName && oName && normPageName === oName)
+      ) {
+        matchingPageIds.add(other.id);
+        const oAcc =
+          typeof other.data.designatedAccountId === 'string' ? other.data.designatedAccountId.trim() : '';
+        if (oAcc) adAccountIdSet.add(oAcc.startsWith('act_') ? oAcc : `act_${oAcc}`);
+      }
+    }
 
-    const rawList: SharedCampaignItem[] = cmpSnap.docs.map((d) => {
-      const v = d.data();
+    const cmpDocsById = new Map<string, Record<string, any>>();
+    for (const mpid of matchingPageIds) {
+      const cmpQ = query(collection(db, 'campaigns'), where('pageId', '==', mpid));
+      const cmpSnap = await getDocs(cmpQ);
+      for (const d of cmpSnap.docs) {
+        const v = d.data();
+        const dedupKey = (typeof v.metaCampaignId === 'string' && v.metaCampaignId.trim()) || v.id || d.id;
+        if (!cmpDocsById.has(dedupKey)) {
+          cmpDocsById.set(dedupKey, { ...v, _docId: d.id });
+        }
+      }
+    }
+
+    const rawList: SharedCampaignItem[] = Array.from(cmpDocsById.values()).map((v) => {
       if (typeof v.adAccountId === 'string' && v.adAccountId.trim()) {
         const cmpAccId = v.adAccountId.trim();
-        adAccountIdSet.add(cmpAccId);
+        adAccountIdSet.add(cmpAccId.startsWith('act_') ? cmpAccId : `act_${cmpAccId}`);
         if (!groupAdAccountId) groupAdAccountId = cmpAccId;
         if (!primaryAdAccountId) primaryAdAccountId = cmpAccId;
       }
       return {
-        id: v.id || d.id,
+        id: v.id || v._docId,
         campaignName: v.campaignName,
         thumbnailUrl: sanitizeThumbnailUrl(v.thumbnailUrl) || '',
         pageName: v.pageName || p.pageName || '',
@@ -2277,7 +2327,7 @@ async function buildCampaignReportPayload(
 
     pageGroups.push({
       pageId: pid,
-      metaPageId: p.metaPageId || '',
+      metaPageId: targetMetaPageId,
       adAccountId: groupAdAccountId || primaryAdAccountId || KHUZAMA_CAMPAIGN_ACCOUNT_ACT_ID,
       pageName: p.pageName || '',
       profileImageUrl: p.profileImageUrl || '',

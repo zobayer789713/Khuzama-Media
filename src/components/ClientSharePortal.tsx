@@ -279,6 +279,7 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
   const [liveRangeKey, setLiveRangeKey] = useState<string>('');
   const [liveRangeMap, setLiveRangeMap] = useState<Map<string, LiveRangeInsightRow> | null>(null);
   const [liveRangeDaily, setLiveRangeDaily] = useState<Record<string, DailyPoint[]>>({});
+  const [liveRangeRetryNonce, setLiveRangeRetryNonce] = useState(0);
   const [statusFilter, setStatusFilter] = useState<'All' | CampaignStatus>('Active');
   const [campaignQuery, setCampaignQuery] = useState('');
   const [selectedCampaignId, setSelectedCampaignId] = useState<string | null>(null);
@@ -636,7 +637,53 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [snapshot, isExpired, period, token, activeRangeTuple, activeRangeKey, liveRangeKey, liveRangeMap]);
+  }, [snapshot, isExpired, period, token, activeRangeTuple, activeRangeKey, liveRangeKey, liveRangeMap, liveRangeRetryNonce]);
+
+  const customRangeSummary = useMemo(() => {
+    if (period !== 'custom_range') return null;
+    const [ns, ne] = activeRangeTuple;
+    if (!ns || !ne) return null;
+    const stats = computePeriodStats(
+      activeCampaignList,
+      'custom_range',
+      singleDayDate,
+      ns,
+      ne,
+      effectiveLiveRangeMap
+    );
+    const pageBreakdown =
+      effectiveCampaignPayload?.pageGroups && effectiveCampaignPayload.pageGroups.length > 1
+        ? effectiveCampaignPayload.pageGroups.map((g, idx) => {
+            const gSpend = effectiveLiveRangeMap
+              ? g.campaigns.reduce(
+                  (s, c) => s + (lookupLiveRangeRow(effectiveLiveRangeMap, c)?.spend ?? 0),
+                  0
+                )
+              : g.campaigns.reduce(
+                  (s, c) =>
+                    s +
+                    filterDailySeriesByPeriod(c.dailySeries || [], 'custom', SHARE_TIMEZONE, ns, ne).reduce(
+                      (ds, d) => ds + Number(d.spend || 0),
+                      0
+                    ),
+                  0
+                );
+            return {
+              key: g.pageId || g.metaPageId || `${g.pageName}-${idx}`,
+              pageName: g.pageName,
+              spend: gSpend,
+            };
+          })
+        : [];
+    return { stats, pageBreakdown, ns, ne };
+  }, [
+    period,
+    activeRangeTuple,
+    activeCampaignList,
+    singleDayDate,
+    effectiveLiveRangeMap,
+    effectiveCampaignPayload,
+  ]);
 
   if (loading) {
     return (
@@ -849,42 +896,120 @@ export const ClientSharePortal: React.FC<ClientSharePortalProps> = ({
         </div>
 
         {period === 'custom_range' && (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-blue-200 dark:border-blue-800/70 bg-blue-50/70 dark:bg-blue-950/40 px-3 py-2">
-            <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-200">
-              <span className="inline-flex items-center gap-1.5 text-blue-700 dark:text-blue-300">
-                <Calendar className="h-3.5 w-3.5 shrink-0" />
-                From
-              </span>
-              <input
-                type="date"
-                value={rangeStartDate}
-                onChange={(e) => setRangeStartDate(e.target.value)}
-                aria-label="Start date"
-                className="rounded-lg border border-blue-300 dark:border-blue-700 bg-white dark:bg-slate-900 px-2 py-1 text-xs font-semibold text-slate-900 dark:text-white focus:border-blue-500 focus:outline-none"
-              />
-              <span className="text-slate-500 dark:text-slate-400">to</span>
-              <input
-                type="date"
-                value={rangeEndDate}
-                onChange={(e) => setRangeEndDate(e.target.value)}
-                aria-label="End date"
-                className="rounded-lg border border-blue-300 dark:border-blue-700 bg-white dark:bg-slate-900 px-2 py-1 text-xs font-semibold text-slate-900 dark:text-white focus:border-blue-500 focus:outline-none"
-              />
+          <div className="rounded-xl border border-blue-200 dark:border-blue-800/70 bg-blue-50/70 dark:bg-blue-950/40 px-3 py-2.5 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-200">
+                <span className="inline-flex items-center gap-1.5 text-blue-700 dark:text-blue-300">
+                  <Calendar className="h-3.5 w-3.5 shrink-0" />
+                  From
+                </span>
+                <input
+                  type="date"
+                  value={rangeStartDate}
+                  onChange={(e) => setRangeStartDate(e.target.value)}
+                  aria-label="Start date"
+                  className="rounded-lg border border-blue-300 dark:border-blue-700 bg-white dark:bg-slate-900 px-2 py-1 text-xs font-semibold text-slate-900 dark:text-white focus:border-blue-500 focus:outline-none"
+                />
+                <span className="text-slate-500 dark:text-slate-400">to</span>
+                <input
+                  type="date"
+                  value={rangeEndDate}
+                  onChange={(e) => setRangeEndDate(e.target.value)}
+                  aria-label="End date"
+                  className="rounded-lg border border-blue-300 dark:border-blue-700 bg-white dark:bg-slate-900 px-2 py-1 text-xs font-semibold text-slate-900 dark:text-white focus:border-blue-500 focus:outline-none"
+                />
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="text-[11px] font-semibold text-blue-700 dark:text-blue-300 tabular-nums inline-flex items-center gap-1.5">
+                  {liveRangeLoading ? (
+                    <>
+                      <RefreshCw className="h-3 w-3 animate-spin" />
+                      Syncing live Meta…
+                    </>
+                  ) : effectiveLiveRangeMap ? (
+                    `Live Meta · ${getPeriodLabel()}`
+                  ) : liveRangeError ? (
+                    `Saved data · ${getPeriodLabel()}`
+                  ) : (
+                    `Active: ${getPeriodLabel()}`
+                  )}
+                </span>
+                {liveRangeError && !liveRangeLoading && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLiveRangeKey('');
+                      setLiveRangeMap(null);
+                      setLiveRangeRetryNonce((n) => n + 1);
+                    }}
+                    className="rounded-md border border-blue-300 dark:border-blue-700 bg-white dark:bg-slate-900 px-2 py-0.5 text-[10px] font-bold text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/50 cursor-pointer"
+                  >
+                    Retry
+                  </button>
+                )}
+              </div>
             </div>
-            <span className="text-[11px] font-semibold text-blue-700 dark:text-blue-300 tabular-nums inline-flex items-center gap-1.5">
-              {liveRangeLoading ? (
-                <>
-                  <RefreshCw className="h-3 w-3 animate-spin" />
-                  Syncing live Meta…
-                </>
-              ) : effectiveLiveRangeMap ? (
-                `Live Meta · ${getPeriodLabel()}`
-              ) : liveRangeError ? (
-                `Saved data · ${getPeriodLabel()}`
-              ) : (
-                `Active: ${getPeriodLabel()}`
-              )}
-            </span>
+
+            {customRangeSummary && (
+              <div className="rounded-lg border border-blue-200/80 dark:border-blue-800/60 bg-white/90 dark:bg-slate-900/80 px-3 py-2.5 space-y-2">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+                  <div>
+                    <div className="text-[10px] uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                      Total Spent ({getPeriodLabel()})
+                    </div>
+                    <div className="mt-0.5 text-sm sm:text-base font-mono font-extrabold text-blue-700 dark:text-blue-300 tabular-nums">
+                      {liveRangeLoading
+                        ? 'Calculating…'
+                        : formatCurrency(
+                            customRangeSummary.stats.spent,
+                            effectiveAccount?.currency || 'USD'
+                          )}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                      {customRangeSummary.stats.costSummary.primaryResultLabel}
+                    </div>
+                    <div className="mt-0.5 text-sm font-mono font-bold text-slate-900 dark:text-white tabular-nums">
+                      {liveRangeLoading ? '—' : formatNumber(customRangeSummary.stats.results)}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                      Impressions
+                    </div>
+                    <div className="mt-0.5 text-sm font-mono font-bold text-slate-900 dark:text-white tabular-nums">
+                      {liveRangeLoading ? '—' : formatCompact(customRangeSummary.stats.impressions)}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                      Reach
+                    </div>
+                    <div className="mt-0.5 text-sm font-mono font-bold text-slate-900 dark:text-white tabular-nums">
+                      {liveRangeLoading ? '—' : formatCompact(customRangeSummary.stats.reach)}
+                    </div>
+                  </div>
+                </div>
+                {customRangeSummary.pageBreakdown.length > 1 && (
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-slate-100 dark:border-slate-800 pt-2 text-[11px] tabular-nums">
+                    {customRangeSummary.pageBreakdown.map((pb) => (
+                      <span key={pb.key} className="text-slate-600 dark:text-slate-300">
+                        <span className="font-semibold text-slate-800 dark:text-slate-100">{pb.pageName}:</span>{' '}
+                        <span className="font-mono font-bold text-blue-700 dark:text-blue-400">
+                          {formatCurrency(pb.spend, effectiveAccount?.currency || 'USD')}
+                        </span>
+                      </span>
+                    ))}
+                  </div>
+                )}
+                {liveRangeError && (
+                  <p className="text-[11px] text-amber-700 dark:text-amber-400">
+                    {liveRangeError}
+                  </p>
+                )}
+              </div>
+            )}
           </div>
         )}
       </div>
