@@ -2888,13 +2888,16 @@ async function startServer() {
         pushCmpIds(gv?.mapValue?.fields?.campaigns?.arrayValue?.values);
       }
 
+      const linkType = readFsString(fields.linkType);
       const liveResult = await fetchLiveRangeByCampaign(cleanIds, range.since, range.until, true);
       const filteredRows =
         allowedCampaignIds.size > 0
           ? liveResult.rows.filter(
               (r) => allowedCampaignIds.has(r.metaCampaignId) || allowedCampaignIds.has(`meta_${r.metaCampaignId}`)
             )
-          : liveResult.rows;
+          : linkType === 'ad_account'
+            ? liveResult.rows
+            : [];
 
       const filteredDaily: Record<string, ReturnType<typeof mapRawDailyRow>[]> = {};
       for (const r of filteredRows) {

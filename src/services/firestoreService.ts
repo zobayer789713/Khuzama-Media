@@ -2123,7 +2123,7 @@ async function buildAccountSnapshotPayload(accountId: string): Promise<AdAccount
     };
   }
 
-  return {
+  const payload: AdAccountSharePayload = {
     clientName: a.clientName || '',
     accountName: a.accountName || '',
     metaAccountId: a.metaAccountId || '',
@@ -2140,6 +2140,44 @@ async function buildAccountSnapshotPayload(accountId: string): Promise<AdAccount
     spendingChart: chartPoints,
     campaigns: sharedCampaigns,
   };
+  return fitSharedPayloadSize(payload);
+}
+
+const MAX_SHARED_SNAPSHOT_BYTES = 820_000;
+
+function fitSharedPayloadSize<T extends { campaigns?: SharedCampaignItem[]; pageGroups?: SharedPageGroup[] }>(
+  payload: T
+): T {
+  const estimateSize = (obj: unknown) => {
+    try {
+      return JSON.stringify(obj).length;
+    } catch {
+      return 0;
+    }
+  };
+  if (estimateSize(payload) <= MAX_SHARED_SNAPSHOT_BYTES) return payload;
+  const trimTiers = [30, 14, 7, 0];
+  let current: T = payload;
+  for (const keepDays of trimTiers) {
+    const trimCmp = (c: SharedCampaignItem): SharedCampaignItem => ({
+      ...c,
+      dailySeries: keepDays > 0 && Array.isArray(c.dailySeries) ? c.dailySeries.slice(-keepDays) : [],
+    });
+    current = {
+      ...current,
+      ...(Array.isArray(current.campaigns) ? { campaigns: current.campaigns.map(trimCmp) } : {}),
+      ...(Array.isArray(current.pageGroups)
+        ? {
+            pageGroups: current.pageGroups.map((g) => ({
+              ...g,
+              campaigns: g.campaigns.map(trimCmp),
+            })),
+          }
+        : {}),
+    };
+    if (estimateSize(current) <= MAX_SHARED_SNAPSHOT_BYTES) return current;
+  }
+  return current;
 }
 
 async function buildCampaignReportPayload(
@@ -2265,7 +2303,7 @@ async function buildCampaignReportPayload(
   const mergedGroupNotes =
     typeof groupLimit?.spendingLimitNotes === 'string' ? groupLimit.spendingLimitNotes.trim().slice(0, 500) : '';
 
-  return {
+  const payload: CampaignReportSharePayload = {
     pageName: isMerged ? joinedNames.slice(0, 160) : first.pageName,
     metaPageId: first.metaPageId || '',
     adAccountId: resolvedPrimaryAccount,
@@ -2286,12 +2324,16 @@ async function buildCampaignReportPayload(
           }
         : {}),
     lastSyncedAt: latestSyncIso,
+    // For merged reports, pageGroups is the canonical source for dailySeries; avoid duplicating it in root campaigns.
     campaigns: isMerged
-      ? sortCampaignsByPriority(pageGroups.flatMap((g) => g.campaigns)).slice(0, 150)
+      ? sortCampaignsByPriority(pageGroups.flatMap((g) => g.campaigns))
+          .slice(0, 150)
+          .map((c) => ({ ...c, dailySeries: [] }))
       : first.campaigns,
     isMerged,
     pageGroups,
   };
+  return fitSharedPayloadSize(payload);
 }
 
 export async function syncSnapshotsForTarget(linkType: ShareLinkType, targetId: string) {
